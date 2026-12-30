@@ -1,0 +1,15 @@
+namespace bloody_stoop
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    provide { HardGuard.Strict, AccessPolicy.Safe } {
+        try {
+            serve()?
+            0u8
+        } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("bloody-stoop: stdio failure")
+                1u8
+            },
+        }
+    }
+}

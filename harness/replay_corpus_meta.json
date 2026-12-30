@@ -1,0 +1,48 @@
+{
+  "runs": {
+    "tools": {
+      "exit": 0,
+      "rawSequences": 351,
+      "entries": 335
+    },
+    "partial": {
+      "exit": 0,
+      "rawSequences": 12,
+      "entries": 12
+    },
+    "loop": {
+      "exit": 0,
+      "rawReplies": 895,
+      "uniqueReplies": 326,
+      "entries": 300,
+      "textOnlyUnique": 26
+    },
+    "chat": {
+      "exit": 0,
+      "rawStreams": 59,
+      "uniqueStreams": 21,
+      "entries": 21
+    },
+    "guard": {
+      "entries": 155
+    }
+  },
+  "total": 823,
+  "byKind": {
+    "planner": 335,
+    "unpack": 12,
+    "loop_reply": 300,
+    "sse": 21,
+    "guard_text": 146,
+    "guard_stroke": 9
+  },
+  "counts": {
+    "tools.test.ts planner sequences": 335,
+    "partial.test.ts Items sequences": 12,
+    "loop.test.ts/fake.ts reply sequences": 300,
+    "chat.test.ts SSE streams": 21,
+    "guard.rs text/stroke vectors": 155
+  },
+  "generatedAt": "2026-12-30T00:12:50.395Z",
+  "oracleHead": "b74bb2ea2aaa460c4d8a8e8c2640ae9e245057cc"
+}

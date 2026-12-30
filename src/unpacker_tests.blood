@@ -1,0 +1,219 @@
+namespace bloody_stoop
+
+test "M22 split escapes and exact close" {
+    let fixture = r#"{"note":"mit \"actions\": [{\"falsch\": 1}] im Text","other":[{"x":1}],"actions":[{"action":"type","text":"Er sagt: \"]}\" \\ {[","nested":[{"a":1}]},{"action":"key","keys":"Enter"},{}],"after":[{"y":2}]}"#
+    let expected = unpack("c","act",std.json.Value.parse(fixture)?)
+    assert expected.len()==3
+    let close = fixture.find(r#",{"action":"key""#)?
+    for width in [1u64,2,3,7,fixture.len()] {
+        let stream = new_stream()
+        let got: Vec<str> = []
+        let at: u64 = 0
+        while at<fixture.len() {
+            let end = std.num.min(at+width,fixture.len())
+            let batch = push_items(mut stream,"c","act",fixture[at..end])
+            got.append_move(move batch)
+            if end<close { assert got.len()==0 }
+            if end==close { assert got.len()==1 }
+            at = end
+        }
+        assert got == expected
+    }
+}
+
+test "M23 malformed item halts list and duplicate lists rearm" {
+    for s in [r#"{"actions":[{"x":},{"y":1}]}"#,r#"{"actions":{"action":{"x":1}}}"#,r#"{"actions":"click"}"#,r#"{"actions":[1,"a",null]}"#,r#"[{"actions":[{}]}]"#,""] {
+        let u = new_stream()
+        assert push_items(mut u,"c","act",s).is_empty()
+    assert push_items(mut u,"d","act",s).is_empty()
+    }
+    let u = new_stream()
+    let items = push_items(mut u,"c","act",r#"{"actions":[{"action":"x"}],"actions":[{"action":"y"}]}"#)
+    assert items == [call_json("c","x","{}"),call_json("c","y","{}")]
+}
+
+test "M24 foreign latch and single item coercion" {
+    let u = new_stream()
+    let s = r#"{"actions":[{}]}"#
+    assert push_items(mut u,"f","foreign",s).is_empty()
+    assert push_items(mut u,"c","act",s).is_empty()
+    assert push_items(mut u,"d","act",s).is_empty()
+    assert u.foreign
+    for args in ["null","{}",r#"{"actions":[]}"#,r#"{"actions":"click"}"#,r#"{"actions":[7]}"#,r#"{"actions":[null]}"#] {
+        assert unpack("a","act",std.json.Value.parse(args)?) == [call_json("a","act","")]
+    }
+    assert unpack("a","act",std.json.Value.parse(s)?) == [call_json("a","undefined","{}")]
+    assert unpack("a","other",std.json.Value.parse("5")?) == [call_json("a","other","5")]
+}
+
+test "SSE byte fragments watchdog signature and history" {
+    let msg = "data: {\"choices\":[{\"delta\":{\"content\":\"☃ä\"}}]}\n"
+    let s = new_sse(false)
+    let ignored = sse_push(mut s,": keep-alive\nevent: test\ndata: [DONE]\n")?
+    assert s.refreshes==0 && ignored.contains("\"done\":true")
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(msg)
+    for i in 0u64..bytes.len() {
+        let reply = sse_push(mut s,bytes.view_of()[i..i+1])?
+        assert std.json.Value.parse(obj(reply))?.is_object()
+    }
+    assert s.text=="☃ä" && s.refreshes==1 && s.started
+    let a = sse_push(mut s,r#"data: {"choices":[{"delta":{"tool_calls":[{"id":"a","index":0,"function":{"name":"act","arguments":"{\"actions\":["},"signature":"xyz"}]}}]}
+"#)?
+    assert a.contains("\"calls\":[]")
+    let b = sse_push(mut s,r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"action\":\"key\"}]}"}},{"function":{"name":"act","arguments":"broken"}}]},"finish_reason":"tool_calls"}]}
+data: {"usage":{"prompt_tokens":42,"prompt_tokens_details":{"cached_tokens":3}}}
+"#)?
+    assert b.contains(call_json("a","key","{}"))
+    let final = sse_finish(mut s)?
+    assert final.contains(call_json("","act",""))
+    assert final.contains("\"cached\":3")
+    assert s.parts.get(0)?.signature.contains("xyz")
+    assert s.parts.get(1)?.arguments=="{}"
+}
+
+test "M23 duplicate fields in an item follow JSON last value" {
+    let u = new_stream()
+    let got = push_items(mut u,"c","act",r#"{"actions":[{"action":"key","action":"click","x":1,"x":2}]}"#)
+    assert got==[call_json("c","click",r#"{"x":2}"#)]
+}
+
+test "SSE cut off parse errors and usage optional" {
+    let s = new_sse(false)
+    assert (try sse_finish(mut s)) is .Err(err) && err.code=="stream_cut_off"
+    s = new_sse(false)
+    assert (try sse_push(mut s,"data: garbage\n")) is .Err(err) && err.code=="sse_parse_error"
+    s = new_sse(false)
+    assert (try sse_push(mut s,"data: {\"error\":{\"message\":\"failed\"}}\n")) is .Err(err) && err.message=="failed"
+    s = new_sse(false)
+    let chunk = "data: {\"choices\":[{\"finish_reason\":\"length\"}]}\n"
+    assert sse_push(mut s,chunk)?.contains("length")
+    assert (try sse_finish(mut s)) is .Err(err) && err.code=="stream_cut_off"
+    s = new_sse(true)
+    assert sse_push(mut s,chunk)?.contains("length")
+    assert sse_finish(mut s)?.contains(r#""tokens":{"input":0,"cached":0,"output":0}"#)
+}
+
+test "M-F4 malformed function fails stream" {
+    for suffix in ["",r#","function":null"#,r#","function":[]"#,r#","function":{}"#,r#","function":{"name":5}"#,r#","function":{"arguments":"{}"}"#,r#","function":{"name":"act","arguments":7}"#] {
+        let s = new_sse(true)
+        let chunk = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c\"$suffix}]},\"finish_reason\":\"tool_calls\"}]}\n"
+        assert (try sse_push(mut s,chunk)) is .Err(err) && err.code=="sse_parse_error"
+        assert (try sse_finish(mut s)) is .Err(err) && err.code=="sse_parse_error"
+        assert s.parts.len()==0
+    }
+}
+
+test "M-F4 indexed arguments may follow name" {
+    let s = new_sse(true)
+    assert sse_push(mut s,r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"act"}}]}}]}
+data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{}"}}]},"finish_reason":"tool_calls"}]}
+"#)?.contains("tool_calls")
+    assert sse_finish(mut s)?.contains(call_json("","act","{}"))
+}
+
+test "M-F7 provider error follows JS truthiness" {
+    for value in ["false","0",q(""),"null"] {
+        let s = new_sse(true)
+        assert sse_push(mut s,"data: {\"error\":$value,\"choices\":[{\"finish_reason\":\"stop\"}]}\n")?.contains("stop")
+    }
+    for value in ["true","1","[]","{}",q("false")] {
+        let s = new_sse(true)
+        assert (try sse_push(mut s,"data: {\"error\":$value}\n")) is .Err(err) && err.message=="provider error"
+    }
+}
+
+test "F9 initial BOM split across bytes only" {
+    let s = new_sse(true)
+    let bom = std.text.from_scalar(65279)
+    let line = "${bom}data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n"
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(line)
+    for i in 0u64..bytes.len() {
+        assert sse_push(mut s,bytes.view_of()[i..i+1])?.contains("text_delta")
+    }
+    assert s.text=="ok"
+    assert sse_push(mut s,line)?.contains(r#""text_delta":"""#)
+    assert sse_finish(mut s)?.contains("stop")
+}
+
+test "R2-3 numeric ids cannot merge streamed items" {
+    let s = new_sse(true)
+    let chunk = r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":7,"function":{"name":"act","arguments":"{\"actions\":["}},{"index":1,"id":8,"function":{"name":"act","arguments":"{\"action\":\"key\"}]}"}}]},"finish_reason":"tool_calls"}]}
+"#
+    assert (try sse_push(mut s,chunk)) is .Err(err) && err.code=="sse_parse_error"
+    assert s.parts.len()==0 && s.stream.lists.len()==0
+    assert (try sse_finish(mut s)) is .Err(err) && err.code=="sse_parse_error"
+}
+
+test "R2-3 absent id defaults but nonstrings fail even on continuation" {
+    for id in ["null","8","true","{}","[]"] {
+        let s = new_sse(true)
+        assert sse_push(mut s,"data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"act\",\"arguments\":\"{}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n")?.contains("tool_calls")
+        assert s.parts.get(0)?.id==""
+        let chunk = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":$id,\"function\":{\"arguments\":\"\"}}]}}]}\n"
+        assert (try sse_push(mut s,chunk)) is .Err(err) && err.code=="sse_parse_error"
+        assert (try sse_finish(mut s)) is .Err(err) && err.code=="sse_parse_error"
+    }
+}
+
+test "R2-4 provider and parse errors latch across push and finish" {
+    let stop = "data: {\"choices\":[{\"finish_reason\":\"stop\"}]}\n"
+    for payload in [r#"{"error":true}"#,"garbage"] {
+        let s = new_sse(true)
+        assert (try sse_push(mut s,"data: $payload\n")) is .Err(err) && err.code=="sse_parse_error"
+        assert (try sse_push(mut s,stop)) is .Err(err) && err.code=="sse_parse_error"
+        assert (try sse_finish(mut s)) is .Err(err) && err.code=="sse_parse_error"
+        s = new_sse(true)
+        assert sse_push(mut s,stop)?.contains("stop")
+        assert sse_finish(mut s)?.contains("stop")
+    }
+}
+
+test "R2-4 missing arguments at finish poison the stream" {
+    let s = new_sse(true)
+    assert sse_push(mut s,r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"act"}}]},"finish_reason":"tool_calls"}]}
+"#)?.contains("tool_calls")
+    assert (try sse_finish(mut s)) is .Err(err) && err.code=="sse_parse_error"
+    assert (try sse_push(mut s,"data: [DONE]\n")) is .Err(err) && err.code=="sse_parse_error"
+}
+
+test "R2-5 invalid payload delta and tool_calls shapes fail closed" {
+    for payload in ["null","[]",q("x"),"false","1",r#"{"choices":{}}"#,r#"{"choices":[false]}"#,
+        r#"{"choices":[{"delta":null,"finish_reason":"stop"}]}"#,r#"{"choices":[{"delta":[]}]}"#,
+        r#"{"choices":[{"delta":{"tool_calls":{}}}]}"#,r#"{"choices":[{"delta":{"tool_calls":null}}]}"#,
+        r#"{"choices":[{"delta":{"content":[]}}]}"#,r#"{"choices":[{"finish_reason":4}]}"#,r#"{"usage":[]}"#] {
+        let s = new_sse(true)
+        assert (try sse_push(mut s,"data: $payload\n")) is .Err(err) && err.code=="sse_parse_error"
+        assert (try sse_finish(mut s)) is .Err(err) && err.code=="sse_parse_error"
+    }
+    let s = new_sse(true)
+    assert sse_push(mut s,"data: {}\ndata: {\"choices\":[]}\ndata: {\"choices\":[{\"finish_reason\":\"stop\"}]}\n")?.contains("stop")
+    assert sse_finish(mut s)?.contains("stop")
+}
+
+test "R3-2 integral SSE indices continue the same call" {
+    for index in ["0","0.0","0e0","-0.0"] {
+        let s = new_sse(true)
+        assert sse_push(mut s,r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c","function":{"name":"act"}}]}}]}
+"#)?.contains("text_delta")
+        let chunk = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":$index,\"function\":{\"arguments\":\"{}\"}}]},\"finish_reason\":\"stop\"}]}\n"
+        assert sse_push(mut s,chunk)?.contains("stop")
+        assert s.parts.len()==1
+        assert sse_finish(mut s)?.contains(call_json("c","act","{}"))
+    }
+}
+
+test "R3-2 SSE index bounds and invalid values latch" {
+    for index in ["-1","0.5","1e-1","4294967295","1e400","null","true",q("0"),"4294967294.0"] {
+        let s = new_sse(true)
+        let chunk = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":$index,\"function\":{\"name\":\"act\",\"arguments\":\"{}\"}}]},\"finish_reason\":\"stop\"}]}\n"
+        if index=="4294967294.0" {
+            assert sse_push(mut s,chunk)?.contains("stop")
+            assert s.parts.contains(4294967294)
+        } else {
+            assert (try sse_push(mut s,chunk)) is .Err(err) && err.code=="sse_parse_error"
+            assert (try sse_finish(mut s)) is .Err(err) && err.code=="sse_parse_error"
+        }
+    }
+}

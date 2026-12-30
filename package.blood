@@ -1,0 +1,7 @@
+Package {
+    name: "bloody_stoop"
+    entry: "bloody_stoop.main"
+    toolchain: "0.0.26"
+    caps: [.Stdio]
+    test_caps: [.Stdio]
+}

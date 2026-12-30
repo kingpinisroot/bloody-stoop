@@ -1,0 +1,2259 @@
+namespace bloody_stoop
+
+pub service AccessPolicy default AccessPolicy.Safe {
+    fn is_full() -> bool;
+    fn ask_reason(p: Planner, step: Step) -> str;
+}
+
+pub layer AccessPolicy.Safe: AccessPolicy {
+    fn is_full() -> bool { false }
+    fn ask_reason(p: Planner, step: Step) -> str { objection(p,step) }
+}
+
+pub layer AccessPolicy.Full: AccessPolicy {
+    fn is_full() -> bool { true }
+    fn ask_reason(p: Planner, step: Step) -> str { objection(p,step) }
+}
+
+@derive(Copy)
+priv struct Point { x: f64, y: f64 }
+
+@derive(Copy)
+priv struct Scale { size: Point, image: Point, grid: f64 = 0.0 }
+
+priv struct Focus { point: Point, target: str }
+
+@derive(Eq)
+priv enum Held { Known(str), Unknown(str) }
+
+priv struct Done {
+    spot: Option<Focus> = .None,
+    is_spot: bool = false,
+    inside: Option<bool> = .None,
+    clear_through: u64 = 0,
+    // Keep the chord so a compatible sync can refine its stroke interpretation.
+    chord: Vec<str> = [],
+    // Original keyboard hold for logical warnings if validation or preflight fails.
+    hold_keys: Option<str> = .None,
+    button: str = "",
+    // Apply only on successful completion, even if later steps were planned.
+    hold: bool = false,
+    release: bool = false,
+    text: Option<str> = .None,
+    broken: bool = false,
+    invalid: bool = false,
+}
+
+priv struct Step {
+    label: str,
+    error: str = "",
+    ask: str = "",
+    at: Option<Point> = .None,
+    to: Option<Point> = .None,
+    placed: bool = false,
+    waits: bool = false,
+    seconds: f64 = 0.0,
+    run: Vec<str> = [],
+    flags: Vec<str> = [],
+    reason: str = "",
+    index: u64 = 0,
+    done: Done = Done {},
+}
+
+priv struct Planner {
+    full: bool,
+    guard: Guard,
+    // Predicted state after pending inputs. Only complete commits the real guard.
+    projected: Option<Guard> = .None,
+    poisoned: bool = false,
+    scale: Option<Scale> = .None,
+    grid: f64 = 0.0,
+    focus: Option<Focus> = .None,
+    clicked: Option<Focus> = .None,
+    refusing: bool = false,
+    refused: bool = false,
+    held: Vec<str> = [], // Last daemon report, exposed verbatim by planner_state.
+    // Names stay aligned with presses, including duplicate or unknown sides.
+    // confirmed/labels are committed. Only holding includes rejected keyboard holds.
+    confirmed: Vec<Held> = [],
+    labels: Vec<str> = [],
+    physical: Vec<Held> = [],
+    holding: Vec<str> = [],
+    held_since_sync: bool = false,
+    pending: Vec<Done> = [],
+    ran: u64 = 0,
+    inside: bool = false,
+    lines: Vec<str> = [],
+    cleared: u64 = 0,
+    declined: Vec<Point> = [],
+    texts: Vec<str> = [],
+    was_declined: bool = false,
+}
+
+
+priv fn js_space(c: std.text.Char) -> bool {
+    c==65279 || (c!=133 && std.text.is_whitespace(c))
+}
+
+priv fn single_line(s: str) -> str {
+    let line = ""
+    let space = false
+    for c in s.chars() {
+        if js_space(c) { space = !line.is_empty() }
+        else {
+            if space { line.push(" ") }
+            line.push_char(c)
+            space = false
+        }
+    }
+    line
+}
+
+priv fn js_trim(s: str) -> str { trim_by(s,js_space) }
+
+// input.rs:812 uses Rust White_Space (includes NEL, excludes BOM).
+priv fn rust_trim(s: str) -> str { trim_by(s,std.text.is_whitespace) }
+
+priv fn trim_by(s: str, space: fn(std.text.Char) -> bool) -> str {
+    let start = s.len()
+    let end: u64 = 0
+    let pos: u64 = 0
+    for c in s.chars() {
+        let next = pos+std.text.scalar_len(s.byte(pos))
+        if !space(c) {
+            if start==s.len() { start=pos }
+            end=next
+        }
+        pos=next
+    }
+    if start>=end { "" } else { s[start..end].clone() }
+}
+
+priv fn plain(s: str) -> str { full_lower(single_line(s)) }
+
+priv fn units(s: str) -> u64 {
+    let n: u64 = 0
+    for ch in s.chars() { n += if ch>65535 { 2u64 } else { 1u64 } }
+    n
+}
+
+priv fn short(s: str, max: u64) -> str {
+    let line = single_line(s)
+    let total = units(line)
+    if total<=max { return "“$line”" }
+    let i: u64 = 0
+    let pos: u64 = 0
+    let left: u64 = 0
+    let right: u64 = 0
+    for c in line.chars() {
+        i += std.text.scalar_len(line.byte(i))
+        pos += if c>65535 { 2u64 } else { 1u64 }
+        if pos<=max/2 { left=i }
+        if pos<=total-max/2 { right=i }
+    }
+    "“${line[0..left]} […] ${line[right..line.len()]}” (${units(s)} characters)"
+}
+
+// "+" is neither Cased nor Case_Ignorable, so Rust-trimmed chord names
+// have the same casing context as in the entire JS keys string.
+priv fn key_name(part: str) -> str { key_alias(full_lower(part)) }
+
+priv fn key_alias(part: str) -> str {
+    if part.len()==1 && part.byte(0)==127 { return "delete" }
+    let k = js_trim(part)
+    if k.ends_with("_l") || k.ends_with("_r") { k = k[0..k.len()-2].clone() }
+    match k {
+        "control" | "strg" => "ctrl",
+        "option" => "alt",
+        "win" | "windows" | "meta" | "cmd" => "super",
+        _ => move k,
+    }
+}
+
+priv fn split_keys(s: str) -> Vec<str> {
+    let keys: Vec<str> = []
+    for part in full_lower(s).split("+") { keys.push(key_alias(part)) }
+    keys
+}
+
+priv fn hex_like(name: str) -> bool {
+    let rest = ""
+    if name.starts_with("0x") { rest = name[2..name.len()].clone() }
+    else if name.starts_with("u") { rest = name[1..name.len()].clone() }
+    else { return false }
+    if rest.len()<=1 { return false }
+    for i in 0u64..rest.len() {
+        if !std.text.is_ascii_hexdigit(rest.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn table_row(table: str, key: str) -> str {
+    if key.contains("|") || key.contains("\n") { return "" }
+    let needle = "\n${key}|"
+    let at = table.find(needle) ?? table.len()
+    if at==table.len() { return "" }
+    let start = at+1
+    let rest = table[start..table.len()]
+    let end = rest.find("\n") ?? rest.len()
+    rest[0..end].clone()
+}
+
+// A sync is a report of a physical key, not a request to press one.
+// The only German layout collision between *codes* under XKB's case fold
+// is XF86ScreenSaver (152) vs XF86Screensaver (581). symbol() resolves
+// both chords to 581. Exact daemon names keep 152, including the XF86_ alias.
+priv fn resolve_id(report: str) -> str {
+    if report=="XF86ScreenSaver" || report=="XF86_ScreenSaver" { return "xf86screensaver_152" }
+    let (id,_) = key_spec(report,false)
+    // Keep opaque sync entries distinct, including mouse button reports.
+    if id=="" { full_lower(report) } else { move id }
+}
+
+priv fn key_spec(part: str, lower_single: bool) -> (str, bool) {
+    let name = if lower_single && part.char_count()==1 {
+        let c = std.text.decode_char(part,0).c
+        std.text.from_scalar(std.text.lower_char(c))
+    } else { part.clone() }
+    if name.char_count()==1 {
+        let cp = std.text.decode_char(name,0).c.to_u64()
+        let row = table_row(CHAR_TABLE,"${cp}")
+        if row!="" {
+            let cols = row.split("|")
+            return (cols[1].clone(),cols[2]=="1")
+        }
+        return ("",false)
+    }
+    let lk = full_lower(name)
+    if !hex_like(lk) {
+        // XKB also accepts XF86_<suffix>. Only merge aliases present in
+        // the German keysym table, including their secondary spellings.
+        let lookup = if lk.starts_with("xf86_") { "xf86${lk[5..lk.len()]}" } else { lk.clone() }
+        let row = table_row(KEY_TABLE,lookup)
+        if row!="" {
+            let cols = row.split("|")
+            return (cols[1].clone(),cols[2]=="1")
+        }
+    }
+    ("",false)
+}
+
+priv fn chord_names(keys: str) -> Vec<str> {
+    let modifiers = ""
+    let key = ""
+    if keys.ends_with("+") {
+        modifiers = keys[0..keys.len()-1].clone()
+        key = "plus"
+    } else {
+        let at = keys.rfind("+") ?? keys.len()
+        if at<keys.len() {
+            modifiers = keys[0..at].clone()
+            key = keys[at+1..keys.len()].clone()
+        } else {
+            key = keys.clone()
+        }
+    }
+    let names: Vec<str> = []
+    for part in modifiers.split("+") {
+        if !part.is_empty() { names.push(rust_trim(part)) }
+    }
+    names.push(rust_trim(key))
+    names
+}
+
+priv fn reported_keys(held: Vec<str>) -> Vec<Held> {
+    let keys: Vec<Held> = []
+    for report in held {
+        let k = js_trim(report)
+        let lower = full_lower(k)
+        let alias = key_alias(lower)
+        if !lower.ends_with("_l") && !lower.ends_with("_r") && member(alias,"ctrl shift alt super") {
+            keys.push(.Unknown(move alias))
+        } else {
+            keys.push(.Known(resolve_id(k)))
+        }
+    }
+    keys
+}
+
+priv fn held_family(k: Held) -> str {
+    match k {
+        .Unknown(family) => family.clone(),
+        .Known(code) => match code {
+            "control_l" | "control_r" => "ctrl",
+            "shift_l" | "shift_r" => "shift",
+            "alt_l" | "alt_r" => "alt",
+            "super_l" | "super_r" => "super",
+            _ => code.clone(),
+        },
+    }
+}
+
+priv fn held_name(k: Held) -> str {
+    match k {
+        .Unknown(family) => family.clone(),
+        .Known(code) => match code {
+            "control_l" | "control_r" => "ctrl",
+            "shift_l" | "shift_r" => "shift",
+            "alt_l" | "alt_r" => "alt",
+            "super_l" | "super_r" => "super",
+            _ => {
+                let row = table_row(CODE_TABLE,code)
+                if row=="" { code.clone() } else {
+                    let cols = row.split("|")
+                    let plain = cols[1].clone()
+                    if plain=="" { "NoSymbol" } else { move plain }
+                }
+            },
+        },
+    }
+}
+
+priv fn compatible_held(a: Vec<Held>, b: Vec<Held>) -> bool {
+    if a.len()!=b.len() { return false }
+    let families = a.map { k => held_family(k) }
+    let other = b.map { k => held_family(k) }
+    families.sort()
+    other.sort()
+    if families!=other { return false }
+    for family in ["ctrl","shift","alt","super"] {
+        let total = families.count { k => k==family }
+        if total==0 { continue }
+        // Match identical known codes first. Unknowns fill either side's deficit.
+        let left = resolve_id(family)
+        let required: u64 = 0
+        for code in [left.clone(),left.replace("_l","_r")] {
+            let side: Held = .Known(code.clone())
+            let na = a.count { k => k==side }
+            let nb = b.count { k => k==side }
+            required += std.num.max(na,nb)
+        }
+        if required>total { return false }
+    }
+    true
+}
+
+priv fn apply_held(mut held: Vec<Held>, mut labels: Vec<str>, d: Done) {
+    // Every successful input.release calls release_all (session.rs:693).
+    if d.release {
+        held = []
+        labels = []
+    }
+    if d.hold {
+        for code in d.chord {
+            let key: Held = .Known(code.clone())
+            if held.contains(key) { continue }
+            let family = held_family(key)
+            let unknown_count: u64 = 0
+            let first_unknown: u64 = held.len()
+            for i in 0u64..held.len() {
+                let entry = held[i].clone()
+                match entry {
+                    .Unknown(known_family) => {
+                        if known_family==family {
+                            if unknown_count==0 { first_unknown = i }
+                            unknown_count += 1
+                        }
+                    },
+                    _ => {},
+                }
+            }
+            if unknown_count>=2 {
+                held[first_unknown] = .Known(code.clone())
+            } else {
+                // Only newly pressed keys need a daemon name (input.rs:838).
+                let label = held_name(key)
+                held.push(move key)
+                labels.push(move label)
+            }
+        }
+    }
+}
+
+priv fn has_any(keys: Vec<str>, set: str) -> bool {
+    for k in keys { if member(k,set) { return true } }
+    false
+}
+
+priv fn is_button(k: str) -> bool { k=="left button" || k=="right button" || k=="middle button" }
+
+priv fn held_button(keys: Vec<str>) -> str {
+    for k in keys { if is_button(k) { return k.clone() } }
+    ""
+}
+
+// JS word boundaries are ASCII. All slicing below starts at a UTF-8 boundary.
+priv fn boundary(s: str, i: u64) -> bool { i>=s.len() || !word_byte(s.byte(i)) }
+
+priv fn matches_word(s: str, pattern: str, left: bool, right: bool) -> bool {
+    let start: u64 = 0
+    while start<s.len() {
+        let at = s.find_from(pattern,start) ?? s.len()
+        if at==s.len() { return false }
+        if (!left || at==0 || boundary(s,at-1)) && (!right || boundary(s,at+pattern.len())) { return true }
+        start = at+1
+        while !s.is_char_boundary(start) { start += 1 }
+    }
+    false
+}
+
+priv fn alternatives(s: str, patterns: str, left: bool, right: bool) -> bool {
+    for pattern in patterns.split(" ") { if matches_word(s,pattern,left,right) { return true } }
+    false
+}
+
+priv fn bare(s: str) -> str {
+    let i: u64 = 0
+    let j = s.len()
+    while i<j && boundary(s,i) { i += 1 }
+    while j>i && boundary(s,j-1) { j -= 1 }
+    for prefix in ["button","knopf","schaltfläche"] {
+        if s[i..j].starts_with(prefix) {
+            i += prefix.len()
+            while i<j && boundary(s,i) { i += 1 }
+            break
+        }
+    }
+    s[i..j].clone()
+}
+
+// JS /i without /u never folds a non-ASCII character into an ASCII word.
+// The only non-ASCII letters in the rule vocabulary are German umlauts.
+priv fn rule_text(target: str) -> str {
+    target.ascii_lower_str().replace("Ä","ä").replace("Ö","ö").replace("Ü","ü")
+}
+
+priv fn risky_target(target: str, full: bool) -> bool {
+    let s = rule_text(target)
+    if alternatives(s,"löschen entfernen papierkorb leeren verwerfen überschreiben zurücksetzen formatieren kündigen deinstallieren bestellen bezahlen überweisen",false,false) ||
+        alternatives(s,"kaufen buchen delete remove erase wipe trash discard overwrite reset uninstall buy purchase order pay checkout transfer",true,true) ||
+        bare(s)=="format" { return true }
+    let line = single_line(s)
+    for disk in ["disk","drive","partition","volume","usb","sd"] {
+        if matches_word(line,"format $disk",true,true) { return true }
+    }
+    !full && (alternatives(s,"installieren einreichen veröffentlichen freigeben",false,false) ||
+        alternatives(s,"senden schicken",false,true) ||
+        alternatives(s,"posten teilen send submit publish share install",true,true))
+}
+
+priv fn terminal(target: str) -> bool {
+    let s = target.ascii_lower_str()
+    alternatives(s,"terminal konsole console kommandozeile eingabeaufforderung",false,false) ||
+        matches_word(s,"shell",true,true) || s.contains("command line") || s.contains("command prompt")
+}
+
+priv fn is_place(target: str) -> bool {
+    let s = target.ascii_lower_str()
+    alternatives(s,"ordner verzeichnis laufwerk schreibtisch",false,false) ||
+        alternatives(s,"folder directory drive usb desktop datei file cloud upload",true,false)
+}
+
+priv fn starts_any(s: str, words: str, end: bool) -> bool {
+    for w in words.split(" ") { if s.starts_with(w) && (!end || boundary(s,w.len())) { return true } }
+    false
+}
+
+priv fn command_pair(w: str, rest: str) -> bool {
+    match w {
+        "rm" => !rest.is_empty(),
+        "dd" => {
+            let i: u64 = 0
+            while !boundary(rest,i) { i += 1 }
+            i>0 && i<rest.len() && rest.byte(i)==61
+        },
+        "chmod" | "chown" | "eval" => true,
+        "kill" => {
+            let i: u64 = if rest.starts_with("-") { 1 } else { 0 }
+            rest.len()>i && std.text.is_ascii_digit(rest.byte(i))
+        },
+        "git" => starts_any(rest,"push reset clean restore",false) || rest.starts_with("checkout --") ||
+            rest.starts_with("checkout .") || rest.starts_with("branch -d") || rest.starts_with("stash drop") || rest.starts_with("stash clear"),
+        "drop" => starts_any(rest,"table database schema",true),
+        "delete" => starts_any(rest,"from",true),
+        "truncate" => starts_any(rest,"table",true),
+        "base64" => starts_any(rest,"-d --decode",false),
+        _ => false,
+    }
+}
+
+priv fn commands(text: str) -> bool {
+    let lower = text.ascii_lower_str()
+    // Normalize runs of whitespace but retain where dot-star must stop.
+    let s = ""
+    let breaks: Vec<u64> = []
+    let space = false
+    for c in lower.chars() {
+        if js_space(c) {
+            if !space { s.push(" ") }
+            if c==10 || c==13 || c==8232 || c==8233 { breaks.push(s.len()-1) }
+            space = true
+        } else {
+            s.push_char(c)
+            space = false
+        }
+    }
+    let i: u64 = 0
+    let b: u64 = 0
+    let find = false
+    let mv = false
+    let pkg = false
+    while i<s.len() {
+        let ch = s.byte(i)
+        if ch==32 || ch==124 || ch==62 {
+            let at = if i+1<s.len() && s.byte(i+1)==32 { i+2 } else { i+1 }
+            let rest: view str = s[at..s.len()]
+            if ch==32 {
+                if find && starts_any(rest,"-delete -exec -ok",false) { return true }
+                if mv && rest.starts_with("/dev/") { return true }
+                if pkg && (starts_any(rest,"remove purge uninstall autoremove prune rm rmi",true) || rest.starts_with("-r")) { return true }
+                while b<breaks.len() && breaks[b]==i {
+                    find = false
+                    mv = false
+                    pkg = false
+                    b += 1
+                }
+            } else if ch==124 && starts_any(rest,"sh bash zsh dash fish ksh python python3 perl node",true) { return true }
+            else if ch==62 && (rest.starts_with("/dev/") || rest.starts_with("/etc/")) { return true }
+        }
+        if word_byte(ch) {
+            let start = i
+            while !boundary(s,i) { i += 1 }
+            let w: view str = s[start..i]
+            if member(w,"sudo doas pkexec mkfs wipefs shred shutdown reboot poweroff systemctl killall pkill userdel usermod crontab") { return true }
+            if w=="find" { find = true }
+            if w=="mv" { mv = true }
+            if member(w,"apt dnf pacman snap flatpak pip pip3 npm cargo docker podman") { pkg = true }
+            if i<s.len() && s.byte(i)==32 && command_pair(w,s[i+1..s.len()]) { return true }
+        } else { i += 1 }
+    }
+    false
+}
+
+priv fn js_round(v: f64) -> f64 {
+    let lower = std.f64.floor(v)
+    if v-lower<0.5 { lower } else { lower+1.0 }
+}
+
+priv fn pixel(v: f64, size: f64, shown: f64, grid: f64) -> Option<f64> {
+    if v<0.0 { return .None }
+    if grid>0.0 {
+        if v>grid { return .None }
+        return .Some(std.f64.min(js_round(v*size/grid),size-1.0))
+    }
+    if v>=shown { return .None }
+    .Some(std.f64.floor((v+0.5)*size/shown))
+}
+
+priv fn point(a: std.json.Value, xkey: str, ykey: str, scale: Option<Scale>) -> Option<Point> {
+    let x = number(a,xkey)?
+    let y = number(a,ykey)?
+    if scale is .Some(s) {
+        x = pixel(x,s.size.x,s.image.x,s.grid)?
+        y = pixel(y,s.size.y,s.image.y,s.grid)?
+    }
+    .Some(Point { x:js_round(x),y:js_round(y) })
+}
+
+priv fn num(x: f64) -> str {
+    if x==0.0 { return "0" }
+    if x==std.f64.floor(x) && std.f64.abs(x)<=9007199254740991.0 { return "${x.to_i64()}" }
+    // Ryū already picks the shortest digits. JS uses a wider fixed range.
+    let s=""
+    std.text.push_f64_shortest_compact(mut s,x)
+    let e=s.find("e") ?? s.len()
+    if e==s.len() { return move s }
+    let exponent=std.num.parse_i64(s[e+1..s.len()]) ?? 0
+    if exponent>=21 { return "${s[0..e]}e+$exponent" }
+    if exponent< -6 { return "${s[0..e]}e$exponent" }
+    let sign=if x<0.0 { "-" } else { "" }
+    let digits=s[sign.len()..e].clone().replace(".","")
+    if exponent<0 { return "${sign}0.${"0".repeat((-exponent-1).to_u64())}$digits" }
+    let point=exponent.to_u64()+1
+    if point>=digits.len() { return "$sign$digits${"0".repeat(point-digits.len())}" }
+    "$sign${digits[0..point]}.${digits[point..digits.len()]}"
+}
+
+priv fn coords(pt: Point) -> str { "${num(pt.x)},${num(pt.y)}" }
+
+priv fn unstringifiable(x: std.json.Value) -> bool {
+    if x.is_object() { return has_field(x,"toString") }
+    if x.is_array() {
+        for i in 0u64..x.len() {
+            if x.at_view(i) is .Some(item) && unstringifiable(item) { return true }
+        }
+    }
+    false
+}
+
+priv fn bad_target(name: str) -> Step {
+    let err = bad(name,"the target cannot be turned into text")
+    err.flags.push("unstringifiable")
+    err
+}
+
+priv fn called(s: str) -> str { if s=="" { "an unnamed spot" } else { short(s,60) } }
+priv fn target_text(a: std.json.Value, key: str) -> str {
+    if a.get_view(key) is .Some(v) && !v.is_null() { return js(v) }
+    ""
+}
+
+priv fn bad(name: str, reason: str) -> Step { Step { label:name.clone(),error:reason.clone() } }
+priv const AXES: str = "x and y must both be numbers inside the screenshot. Say where on it this is."
+priv const UNCLEAR: str = "It is not clear where this text goes. Give x and y of the field."
+priv const FLAGGED: str = "The model marks this as critical."
+priv const UNNAMED: str = "The model does not say what is there."
+priv const DESTRUCTIVE: str = "This may be hard to undo."
+
+priv fn ask(mut step: Step, tag: str, reason: str) {
+    if step.ask=="" { step.ask = reason.clone() }
+    if tag!="" && !step.flags.contains(tag) { step.flags.push(tag.clone()) }
+}
+
+priv fn pasted(mut p: Planner, mut step: Step, why: str) {
+    p.lines.push("text that was dropped or pasted there")
+    step.ask = why.clone()
+    step.flags.push("terminal_paste")
+}
+
+priv fn dropped(mut p: Planner, mut step: Step, source: str, dest: str, whole: bool, flagged: bool) {
+    if terminal(dest) { pasted(mut p,mut step,"What is dropped into a terminal is not checked like typed text.") }
+    else if risky_target(source,p.full) || risky_target(dest,p.full) { ask(mut step,"destructive",DESTRUCTIVE) }
+    else if !p.full && is_place(dest) { ask(mut step,"places","This may move or copy files.") }
+    else if !p.full && (dest=="" || (whole && source=="")) { ask(mut step,"unnamed","The model does not say what is dragged where.") }
+    else if flagged && (!p.full || dest=="" || (whole && source=="")) { ask(mut step,"critical",FLAGGED) }
+}
+
+
+priv fn invalidate_batch(mut p: Planner) {
+    // Already issued descriptors cannot be re-authorized against a new state.
+    if p.ran<p.pending.len() { p.poisoned = true }
+    p.projected = .None
+}
+
+priv fn project_held(mut p: Planner, d: Done) {
+    // Logical release happens even if the destination failed validation.
+    // Only a valid descriptor may change projected physical presses.
+    if d.release { p.holding = [] }
+    if !d.invalid && (d.release || d.hold) {
+        let labels: Vec<str> = []
+        apply_held(mut p.physical,mut labels,d)
+    }
+    if d.hold_keys is .Some(keys) {
+        // Filter against the previous list before pushing the whole chord.
+        let added = split_keys(keys).filter { k => !p.holding.contains(k) }
+        p.holding.append_move(move added)
+    } else if d.hold && d.button!="" {
+        let label="${d.button} button"
+        if !p.holding.contains(label) { p.holding.push(move label) }
+    }
+}
+
+priv fn recheck_pending(mut p: Planner) {
+    p.physical = p.confirmed.clone()
+    p.holding = p.labels.clone()
+    p.projected = .Some(p.guard.clone())
+    for i in p.ran..p.pending.len() {
+        let d = p.pending[i].clone()
+        d.invalid = d.broken || (provide { HardGuard.Strict } { preflight(mut p,d) })!=""
+        p.pending[i].invalid = d.invalid
+        project_held(mut p,d)
+    }
+}
+
+priv fn sync_held(mut p: Planner, move held: Vec<str>) {
+    let reported = reported_keys(held)
+    let changed = reported!=p.confirmed
+    if p.ran<p.pending.len() && changed && !compatible_held(p.confirmed,reported) {
+        invalidate_batch(mut p)
+    }
+    p.confirmed = move reported
+    p.labels = held.clone()
+    p.held = move held
+    p.held_since_sync = false
+    if p.poisoned { return }
+    if p.ran==p.pending.len() {
+        p.holding = p.labels.clone()
+        p.physical = p.confirmed.clone()
+    } else {
+        // Same family and count can still change deduplication. Recheck every
+        // outstanding step from scratch under the current held belief.
+        recheck_pending(mut p)
+    }
+}
+
+priv fn begin(mut p: Planner) {
+    if p.pending.len()!=p.ran {
+        p.clicked = .None
+        p.inside = false
+    }
+    p.focus = p.clicked.clone()
+    p.refusing = p.refused
+    if !p.held_since_sync {
+        p.confirmed = reported_keys(p.held)
+        p.labels = p.held.clone()
+    }
+    p.holding = p.labels.clone()
+    p.physical = p.confirmed.clone()
+    p.poisoned = false
+    p.projected = .None
+    p.pending = []
+    p.ran = 0
+}
+
+priv const INVALID_CHORD: str = "A key cannot be pressed directly on this keyboard layout."
+priv const ENTER_KEYS: str = "enter return kp_enter iso_enter linefeed"
+
+@derive(Copy)
+priv struct Modifiers {
+    shift: bool = false,
+    ctrl: bool = false,
+    alt: bool = false,
+    hidden: bool = false,
+}
+
+priv fn modifier(mut m: Modifiers, k: str) -> bool {
+    match k {
+        "shift" => { m.shift = true },
+        "ctrl" => { m.ctrl = true },
+        "alt" | "super" | "hyper" => { m.alt = true },
+        "iso_level3_shift" | "iso_level5_shift" | "mode_switch" | "multi_key" => { m.hidden = true },
+        _ => { return false },
+    }
+    true
+}
+
+// Tables below mirror the German XKB layout built by fake::german in input.rs.
+// Rows: CODE id|plain|g0|g1, KEY lookup|id|shift, CHAR cp|id|shift.
+priv const CODE_TABLE: str = r#"
+0|0|48|61
+1|1|49|33
+2|2|50|34
+3|3|51|167
+4|4|52|36
+5|5|53|37
+6|6|54|38
+7|7|55|47
+8|8|56|40
+9|9|57|41
+a|a|97|65
+adiaeresis|adiaeresis|228|196
+alt_l|Alt_L|0|0
+b|b|98|66
+backspace|BackSpace|0|0
+braille_dot_1|braille_dot_1|0|0
+braille_dot_2|braille_dot_2|0|0
+braille_dot_3|braille_dot_3|0|0
+braille_dot_4|braille_dot_4|0|0
+braille_dot_5|braille_dot_5|0|0
+braille_dot_6|braille_dot_6|0|0
+braille_dot_7|braille_dot_7|0|0
+braille_dot_8|braille_dot_8|0|0
+braille_dot_9|braille_dot_9|0|0
+c|c|99|67
+cancel|Cancel|0|0
+caps_lock|Caps_Lock|0|0
+comma|comma|44|59
+control_l|Control_L|0|0
+control_r|Control_R|0|0
+d|d|100|68
+dead_acute|dead_acute|1114112|1114112
+dead_circumflex|dead_circumflex|1114112|176
+delete|Delete|0|0
+dollar|dollar|36|36
+down|Down|0|0
+e|e|101|69
+end|End|0|0
+escape|Escape|0|0
+eurosign|EuroSign|8364|8364
+f|f|102|70
+f1|F1|0|0
+f10|F10|0|0
+f11|F11|0|0
+f12|F12|0|0
+f2|F2|0|0
+f3|F3|0|0
+f4|F4|0|0
+f5|F5|0|0
+f6|F6|0|0
+f7|F7|0|0
+f8|F8|0|0
+f9|F9|0|0
+find|Find|0|0
+g|g|103|71
+h|h|104|72
+hangul|Hangul|0|0
+hangul_hanja|Hangul_Hanja|0|0
+help|Help|0|0
+henkan_mode|Henkan_Mode|0|0
+hiragana|Hiragana|0|0
+hiragana_katakana|Hiragana_Katakana|0|0
+home|Home|0|0
+hyper_l||0|0
+i|i|105|73
+insert|Insert|0|0
+iso_level3_shift|ISO_Level3_Shift|0|0
+iso_level5_shift|ISO_Level5_Shift|0|0
+iso_next_group|ISO_Next_Group|0|0
+j|j|106|74
+k|k|107|75
+katakana|Katakana|0|0
+kp_add|KP_Add|43|43
+kp_begin|KP_Begin|0|0
+kp_decimal|KP_Decimal|46|46
+kp_delete|KP_Delete|0|0
+kp_divide|KP_Divide|47|47
+kp_down|KP_Down|0|0
+kp_end|KP_End|0|0
+kp_enter|KP_Enter|0|0
+kp_equal|KP_Equal|61|61
+kp_home|KP_Home|0|0
+kp_insert|KP_Insert|0|0
+kp_left|KP_Left|0|0
+kp_multiply|KP_Multiply|42|42
+kp_next|KP_Next|0|0
+kp_prior|KP_Prior|0|0
+kp_right|KP_Right|0|0
+kp_subtract|KP_Subtract|45|45
+kp_up|KP_Up|0|0
+l|l|108|76
+left|Left|0|0
+less|less|60|62
+linefeed|Linefeed|0|0
+m|m|109|77
+menu|Menu|0|0
+meta_l||0|0
+minus|minus|45|95
+muhenkan|Muhenkan|0|0
+n|n|110|78
+next|Next|0|0
+num_lock|Num_Lock|0|0
+numbersign|numbersign|35|39
+o|o|111|79
+odiaeresis|odiaeresis|246|214
+p|p|112|80
+parenleft|parenleft|40|40
+parenright|parenright|41|41
+pause|Pause|0|0
+period|period|46|58
+plus|plus|43|42
+plusminus|plusminus|177|177
+print|Print|0|0
+prior|Prior|0|0
+q|q|113|81
+r|r|114|82
+redo|Redo|0|0
+return|Return|0|0
+right|Right|0|0
+s|s|115|83
+scroll_lock|Scroll_Lock|0|0
+shift_l|Shift_L|0|0
+shift_r|Shift_R|0|0
+space|space|32|32
+ssharp|ssharp|223|63
+sunfront|SunFront|0|0
+sunprops|SunProps|0|0
+super_l|Super_L|0|0
+super_r|Super_R|0|0
+t|t|116|84
+tab|Tab|0|0
+u|u|117|85
+udiaeresis|udiaeresis|252|220
+undo|Undo|0|0
+up|Up|0|0
+v|v|118|86
+w|w|119|87
+x|x|120|88
+xf8610channelsdown|XF8610ChannelsDown|0|0
+xf8610channelsup|XF8610ChannelsUp|0|0
+xf863dmode|XF863DMode|0|0
+xf86accessibility|XF86Accessibility|0|0
+xf86addressbook|XF86Addressbook|0|0
+xf86alstoggle|XF86ALSToggle|0|0
+xf86appselect|XF86AppSelect|0|0
+xf86aspectratio|XF86AspectRatio|0|0
+xf86assistant|XF86Assistant|0|0
+xf86attendantoff|XF86AttendantOff|0|0
+xf86attendanton|XF86AttendantOn|0|0
+xf86attendanttoggle|XF86AttendantToggle|0|0
+xf86audio|XF86Audio|0|0
+xf86audiochannelmode|XF86AudioChannelMode|0|0
+xf86audiodesc|XF86AudioDesc|0|0
+xf86audioforward|XF86AudioForward|0|0
+xf86audiolowervolume|XF86AudioLowerVolume|0|0
+xf86audiomedia|XF86AudioMedia|0|0
+xf86audiomicmute|XF86AudioMicMute|0|0
+xf86audiomute|XF86AudioMute|0|0
+xf86audionext|XF86AudioNext|0|0
+xf86audiopause|XF86AudioPause|0|0
+xf86audioplay|XF86AudioPlay|0|0
+xf86audiopreset|XF86AudioPreset|0|0
+xf86audioprev|XF86AudioPrev|0|0
+xf86audioraisevolume|XF86AudioRaiseVolume|0|0
+xf86audiorandomplay|XF86AudioRandomPlay|0|0
+xf86audiorecord|XF86AudioRecord|0|0
+xf86audiorewind|XF86AudioRewind|0|0
+xf86audiostop|XF86AudioStop|0|0
+xf86autopilotengagetoggle|XF86AutopilotEngageToggle|0|0
+xf86back|XF86Back|0|0
+xf86battery|XF86Battery|0|0
+xf86blue|XF86Blue|0|0
+xf86bluetooth|XF86Bluetooth|0|0
+xf86break|XF86Break|0|0
+xf86brightnessadjust|XF86BrightnessAdjust|0|0
+xf86brightnessauto|XF86BrightnessAuto|0|0
+xf86brightnessmax|XF86BrightnessMax|0|0
+xf86brightnessmin|XF86BrightnessMin|0|0
+xf86buttonconfig|XF86Buttonconfig|0|0
+xf86calculator|XF86Calculator|0|0
+xf86calendar|XF86Calendar|0|0
+xf86cameraaccessdisable|XF86CameraAccessDisable|0|0
+xf86cameraaccessenable|XF86CameraAccessEnable|0|0
+xf86cameraaccesstoggle|XF86CameraAccessToggle|0|0
+xf86cameradown|XF86CameraDown|0|0
+xf86camerafocus|XF86CameraFocus|0|0
+xf86cameraleft|XF86CameraLeft|0|0
+xf86cameraright|XF86CameraRight|0|0
+xf86cameraup|XF86CameraUp|0|0
+xf86camerazoomin|XF86CameraZoomIn|0|0
+xf86camerazoomout|XF86CameraZoomOut|0|0
+xf86cd|XF86CD|0|0
+xf86channeldown|XF86ChannelDown|0|0
+xf86channelup|XF86ChannelUp|0|0
+xf86clear|XF86Clear|0|0
+xf86clearvusonar|XF86ClearvuSonar|0|0
+xf86close|XF86Close|0|0
+xf86contextmenu|XF86ContextMenu|0|0
+xf86controlpanel|XF86ControlPanel|0|0
+xf86copy|XF86Copy|0|0
+xf86cut|XF86Cut|0|0
+xf86cycleangle|XF86CycleAngle|0|0
+xf86data|XF86Data|0|0
+xf86database|XF86Database|0|0
+xf86dictate|XF86Dictate|0|0
+xf86display|XF86Display|0|0
+xf86displayoff|XF86DisplayOff|0|0
+xf86displaytoggle|XF86DisplayToggle|0|0
+xf86documents|XF86Documents|0|0
+xf86donotdisturb|XF86DoNotDisturb|0|0
+xf86dos|XF86DOS|0|0
+xf86dualrangeradar|XF86DualRangeRadar|0|0
+xf86dvd|XF86DVD|0|0
+xf86editor|XF86Editor|0|0
+xf86eject|XF86Eject|0|0
+xf86emojipicker|XF86EmojiPicker|0|0
+xf86excel|XF86Excel|0|0
+xf86explorer|XF86Explorer|0|0
+xf86fastreverse|XF86FastReverse|0|0
+xf86favorites|XF86Favorites|0|0
+xf86finance|XF86Finance|0|0
+xf86fishingchart|XF86FishingChart|0|0
+xf86fn|XF86Fn|0|0
+xf86fn_esc|XF86Fn_Esc|0|0
+xf86fnrightshift|XF86FnRightShift|0|0
+xf86forward|XF86Forward|0|0
+xf86frameback|XF86FrameBack|0|0
+xf86frameforward|XF86FrameForward|0|0
+xf86fullscreen|XF86FullScreen|0|0
+xf86game|XF86Game|0|0
+xf86go|XF86Go|0|0
+xf86goto|XF86GoTo|0|0
+xf86graphicseditor|XF86GraphicsEditor|0|0
+xf86green|XF86Green|0|0
+xf86hangupphone|XF86HangupPhone|0|0
+xf86homepage|XF86HomePage|0|0
+xf86images|XF86Images|0|0
+xf86info|XF86Info|0|0
+xf86journal|XF86Journal|0|0
+xf86kbdbrightnessdown|XF86KbdBrightnessDown|0|0
+xf86kbdbrightnessup|XF86KbdBrightnessUp|0|0
+xf86kbdinputassistaccept|XF86KbdInputAssistAccept|0|0
+xf86kbdinputassistcancel|XF86KbdInputAssistCancel|0|0
+xf86kbdinputassistnext|XF86KbdInputAssistNext|0|0
+xf86kbdinputassistnextgroup|XF86KbdInputAssistNextgroup|0|0
+xf86kbdinputassistprev|XF86KbdInputAssistPrev|0|0
+xf86kbdinputassistprevgroup|XF86KbdInputAssistPrevgroup|0|0
+xf86kbdlcdmenu1|XF86KbdLcdMenu1|0|0
+xf86kbdlcdmenu2|XF86KbdLcdMenu2|0|0
+xf86kbdlcdmenu3|XF86KbdLcdMenu3|0|0
+xf86kbdlcdmenu4|XF86KbdLcdMenu4|0|0
+xf86kbdlcdmenu5|XF86KbdLcdMenu5|0|0
+xf86kbdlightonoff|XF86KbdLightOnOff|0|0
+xf86keyboard|XF86Keyboard|0|0
+xf86launch1|XF86Launch1|0|0
+xf86launch2|XF86Launch2|0|0
+xf86launch3|XF86Launch3|0|0
+xf86launch4|XF86Launch4|0|0
+xf86launch5|XF86Launch5|0|0
+xf86launch6|XF86Launch6|0|0
+xf86launch7|XF86Launch7|0|0
+xf86launch8|XF86Launch8|0|0
+xf86launch9|XF86Launch9|0|0
+xf86launcha|XF86LaunchA|0|0
+xf86launchb|XF86LaunchB|0|0
+xf86leftdown|XF86LeftDown|0|0
+xf86leftup|XF86LeftUp|0|0
+xf86lightstoggle|XF86LightsToggle|0|0
+xf86logoff|XF86LogOff|0|0
+xf86macro1|XF86Macro1|0|0
+xf86macro10|XF86Macro10|0|0
+xf86macro11|XF86Macro11|0|0
+xf86macro12|XF86Macro12|0|0
+xf86macro13|XF86Macro13|0|0
+xf86macro14|XF86Macro14|0|0
+xf86macro15|XF86Macro15|0|0
+xf86macro16|XF86Macro16|0|0
+xf86macro17|XF86Macro17|0|0
+xf86macro18|XF86Macro18|0|0
+xf86macro19|XF86Macro19|0|0
+xf86macro2|XF86Macro2|0|0
+xf86macro20|XF86Macro20|0|0
+xf86macro21|XF86Macro21|0|0
+xf86macro22|XF86Macro22|0|0
+xf86macro23|XF86Macro23|0|0
+xf86macro24|XF86Macro24|0|0
+xf86macro25|XF86Macro25|0|0
+xf86macro26|XF86Macro26|0|0
+xf86macro27|XF86Macro27|0|0
+xf86macro28|XF86Macro28|0|0
+xf86macro29|XF86Macro29|0|0
+xf86macro3|XF86Macro3|0|0
+xf86macro30|XF86Macro30|0|0
+xf86macro4|XF86Macro4|0|0
+xf86macro5|XF86Macro5|0|0
+xf86macro6|XF86Macro6|0|0
+xf86macro7|XF86Macro7|0|0
+xf86macro8|XF86Macro8|0|0
+xf86macro9|XF86Macro9|0|0
+xf86macropreset1|XF86MacroPreset1|0|0
+xf86macropreset2|XF86MacroPreset2|0|0
+xf86macropreset3|XF86MacroPreset3|0|0
+xf86macropresetcycle|XF86MacroPresetCycle|0|0
+xf86macrorecordstart|XF86MacroRecordStart|0|0
+xf86macrorecordstop|XF86MacroRecordStop|0|0
+xf86mail|XF86Mail|0|0
+xf86mailforward|XF86MailForward|0|0
+xf86markwaypoint|XF86MarkWaypoint|0|0
+xf86medialanguagemenu|XF86MediaLanguageMenu|0|0
+xf86mediaplayer|XF86MediaPlayer|0|0
+xf86mediaplayslow|XF86MediaPlaySlow|0|0
+xf86mediarepeat|XF86MediaRepeat|0|0
+xf86mediaselectauxiliary|XF86MediaSelectAuxiliary|0|0
+xf86mediaselectcable|XF86MediaSelectCable|0|0
+xf86mediaselecthome|XF86MediaSelectHome|0|0
+xf86mediaselectpc|XF86MediaSelectPC|0|0
+xf86mediaselectprogramguide|XF86MediaSelectProgramGuide|0|0
+xf86mediaselectradio|XF86MediaSelectRadio|0|0
+xf86mediaselectsatellite|XF86MediaSelectSatellite|0|0
+xf86mediaselecttape|XF86MediaSelectTape|0|0
+xf86mediaselectteletext|XF86MediaSelectTeletext|0|0
+xf86mediaselecttuner|XF86MediaSelectTuner|0|0
+xf86mediaselecttv|XF86MediaSelectTV|0|0
+xf86mediaselectvcr|XF86MediaSelectVCR|0|0
+xf86mediaselectvcrplus|XF86MediaSelectVCRPlus|0|0
+xf86mediatitlemenu|XF86MediaTitleMenu|0|0
+xf86mediatopmenu|XF86MediaTopMenu|0|0
+xf86memo|XF86Memo|0|0
+xf86menukb|XF86MenuKB|0|0
+xf86messenger|XF86Messenger|0|0
+xf86monbrightnesscycle|XF86MonBrightnessCycle|0|0
+xf86monbrightnessdown|XF86MonBrightnessDown|0|0
+xf86monbrightnessup|XF86MonBrightnessUp|0|0
+xf86mycomputer|XF86MyComputer|0|0
+xf86navchart|XF86NavChart|0|0
+xf86navinfo|XF86NavInfo|0|0
+xf86new|XF86New|0|0
+xf86news|XF86News|0|0
+xf86next_vmode|XF86Next_VMode|0|0
+xf86nextelement|XF86NextElement|0|0
+xf86nextfavorite|XF86NextFavorite|0|0
+xf86notificationcenter|XF86NotificationCenter|0|0
+xf86numberentrymode|XF86NumberEntryMode|0|0
+xf86numeric0|XF86Numeric0|0|0
+xf86numeric1|XF86Numeric1|0|0
+xf86numeric11|XF86Numeric11|0|0
+xf86numeric12|XF86Numeric12|0|0
+xf86numeric2|XF86Numeric2|0|0
+xf86numeric3|XF86Numeric3|0|0
+xf86numeric4|XF86Numeric4|0|0
+xf86numeric5|XF86Numeric5|0|0
+xf86numeric6|XF86Numeric6|0|0
+xf86numeric7|XF86Numeric7|0|0
+xf86numeric8|XF86Numeric8|0|0
+xf86numeric9|XF86Numeric9|0|0
+xf86numerica|XF86NumericA|0|0
+xf86numericb|XF86NumericB|0|0
+xf86numericc|XF86NumericC|0|0
+xf86numericd|XF86NumericD|0|0
+xf86numericpound|XF86NumericPound|0|0
+xf86numericstar|XF86NumericStar|0|0
+xf86ok|XF86OK|0|0
+xf86onscreenkeyboard|XF86OnScreenKeyboard|0|0
+xf86open|XF86Open|0|0
+xf86option|XF86Option|0|0
+xf86paste|XF86Paste|0|0
+xf86pauserecord|XF86PauseRecord|0|0
+xf86phone|XF86Phone|0|0
+xf86pickupphone|XF86PickupPhone|0|0
+xf86poweroff|XF86PowerOff|0|0
+xf86presentation|XF86Presentation|0|0
+xf86prev_vmode|XF86Prev_VMode|0|0
+xf86previouselement|XF86PreviousElement|0|0
+xf86privacyscreentoggle|XF86PrivacyScreenToggle|0|0
+xf86radaroverlay|XF86RadarOverlay|0|0
+xf86red|XF86Red|0|0
+xf86refreshratetoggle|XF86RefreshRateToggle|0|0
+xf86reload|XF86Reload|0|0
+xf86reply|XF86Reply|0|0
+xf86rfkill|XF86RFKill|0|0
+xf86rightdown|XF86RightDown|0|0
+xf86rightup|XF86RightUp|0|0
+xf86rootmenu|XF86RootMenu|0|0
+xf86rotatewindows|XF86RotateWindows|0|0
+xf86rotationlocktoggle|XF86RotationLockToggle|0|0
+xf86save|XF86Save|0|0
+xf86screensaver_152|XF86ScreenSaver|0|0
+xf86screensaver|XF86Screensaver|0|0
+xf86scrolldown|XF86ScrollDown|0|0
+xf86scrollup|XF86ScrollUp|0|0
+xf86search|XF86Search|0|0
+xf86select|XF86Select|0|0
+xf86selectivescreenshot|XF86SelectiveScreenshot|0|0
+xf86send|XF86Send|0|0
+xf86shop|XF86Shop|0|0
+xf86sidevusonar|XF86SidevuSonar|0|0
+xf86singlerangeradar|XF86SingleRangeRadar|0|0
+xf86sleep|XF86Sleep|0|0
+xf86slowreverse|XF86SlowReverse|0|0
+xf86sos|XF86Sos|0|0
+xf86spellcheck|XF86SpellCheck|0|0
+xf86stoprecord|XF86StopRecord|0|0
+xf86subtitle|XF86Subtitle|0|0
+xf86suspend|XF86Suspend|0|0
+xf86taskmanager|XF86Taskmanager|0|0
+xf86taskpane|XF86TaskPane|0|0
+xf86time|XF86Time|0|0
+xf86tools|XF86Tools|0|0
+xf86touchpadoff|XF86TouchpadOff|0|0
+xf86touchpadon|XF86TouchpadOn|0|0
+xf86touchpadtoggle|XF86TouchpadToggle|0|0
+xf86traditionalsonar|XF86TraditionalSonar|0|0
+xf86unmute|XF86Unmute|0|0
+xf86uwb|XF86UWB|0|0
+xf86vendorlogo|XF86VendorLogo|0|0
+xf86video|XF86Video|0|0
+xf86videophone|XF86VideoPhone|0|0
+xf86vod|XF86VOD|0|0
+xf86voicecommand|XF86VoiceCommand|0|0
+xf86voicemail|XF86Voicemail|0|0
+xf86wakeup|XF86WakeUp|0|0
+xf86webcam|XF86WebCam|0|0
+xf86wlan|XF86WLAN|0|0
+xf86word|XF86Word|0|0
+xf86wpsbutton|XF86WPSButton|0|0
+xf86wwan|XF86WWAN|0|0
+xf86www|XF86WWW|0|0
+xf86xfer|XF86Xfer|0|0
+xf86yellow|XF86Yellow|0|0
+xf86zoomin|XF86ZoomIn|0|0
+xf86zoomout|XF86ZoomOut|0|0
+xf86zoomreset|XF86ZoomReset|0|0
+y|y|121|89
+z|z|122|90
+"#
+priv const KEY_TABLE: str = r#"
+adiaeresis|adiaeresis|0
+alt|alt_l|0
+alt_l|alt_l|0
+ampersand|6|1
+apostrophe|numbersign|1
+arrowdown|down|0
+arrowleft|left|0
+arrowright|right|0
+arrowup|up|0
+asterisk|plus|1
+backspace|backspace|0
+braille_dot_1|braille_dot_1|0
+braille_dot_2|braille_dot_2|0
+braille_dot_3|braille_dot_3|0
+braille_dot_4|braille_dot_4|0
+braille_dot_5|braille_dot_5|0
+braille_dot_6|braille_dot_6|0
+braille_dot_7|braille_dot_7|0
+braille_dot_8|braille_dot_8|0
+braille_dot_9|braille_dot_9|0
+cancel|cancel|0
+caps_lock|caps_lock|0
+cmd|super_l|0
+colon|period|1
+comma|comma|0
+control|control_l|0
+control_l|control_l|0
+control_r|control_r|0
+ctrl|control_l|0
+dead_acute|dead_acute|0
+dead_circumflex|dead_circumflex|0
+dead_grave|dead_acute|1
+degree|dead_circumflex|1
+del|delete|0
+delete|delete|0
+dollar|dollar|0
+down|down|0
+end|end|0
+enter|return|0
+equal|0|1
+esc|escape|0
+escape|escape|0
+eurosign|eurosign|0
+exclam|1|1
+f1|f1|0
+f10|f10|0
+f11|f11|0
+f12|f12|0
+f2|f2|0
+f3|f3|0
+f4|f4|0
+f5|f5|0
+f6|f6|0
+f7|f7|0
+f8|f8|0
+f9|f9|0
+find|find|0
+greater|less|1
+hangul|hangul|0
+hangul_hanja|hangul_hanja|0
+help|help|0
+henkan|henkan_mode|0
+henkan_mode|henkan_mode|0
+hiragana|hiragana|0
+hiragana_katakana|hiragana_katakana|0
+home|home|0
+hyper_l|hyper_l|1
+insert|insert|0
+iso_left_tab|tab|1
+iso_level3_shift|iso_level3_shift|0
+iso_level5_shift|iso_level5_shift|0
+iso_next_group|iso_next_group|0
+katakana|katakana|0
+kp_add|kp_add|0
+kp_begin|kp_begin|0
+kp_decimal|kp_decimal|0
+kp_delete|kp_delete|0
+kp_divide|kp_divide|0
+kp_down|kp_down|0
+kp_end|kp_end|0
+kp_enter|kp_enter|0
+kp_equal|kp_equal|0
+kp_home|kp_home|0
+kp_insert|kp_insert|0
+kp_left|kp_left|0
+kp_multiply|kp_multiply|0
+kp_next|kp_next|0
+kp_page_down|kp_next|0
+kp_page_up|kp_prior|0
+kp_prior|kp_prior|0
+kp_right|kp_right|0
+kp_subtract|kp_subtract|0
+kp_up|kp_up|0
+l1|f11|0
+l2|f12|0
+left|left|0
+less|less|0
+linefeed|linefeed|0
+menu|menu|0
+meta|super_l|0
+meta_l|meta_l|1
+minus|minus|0
+muhenkan|muhenkan|0
+next|next|0
+num_lock|num_lock|0
+numbersign|numbersign|0
+odiaeresis|odiaeresis|0
+option|alt_l|0
+page_down|next|0
+page_up|prior|0
+pagedown|next|0
+pageup|prior|0
+parenleft|parenleft|0
+parenright|parenright|0
+pause|pause|0
+percent|5|1
+period|period|0
+pgdn|next|0
+pgup|prior|0
+plus|plus|0
+plusminus|plusminus|0
+print|print|0
+prior|prior|0
+question|ssharp|1
+quotedbl|2|1
+quoteright|numbersign|1
+redo|redo|0
+return|return|0
+right|right|0
+scroll_lock|scroll_lock|0
+section|3|1
+semicolon|comma|1
+shift|shift_l|0
+shift_l|shift_l|0
+shift_r|shift_r|0
+slash|7|1
+space|space|0
+ssharp|ssharp|0
+strg|control_l|0
+sunagain|redo|0
+sunfind|find|0
+sunfront|sunfront|0
+sunpagedown|next|0
+sunpageup|prior|0
+sunprint_screen|print|0
+sunprops|sunprops|0
+sunstop|cancel|0
+sunundo|undo|0
+super|super_l|0
+super_l|super_l|0
+super_r|super_r|0
+tab|tab|0
+udiaeresis|udiaeresis|0
+underscore|minus|1
+undo|undo|0
+up|up|0
+win|super_l|0
+windows|super_l|0
+xf8610channelsdown|xf8610channelsdown|0
+xf8610channelsup|xf8610channelsup|0
+xf863dmode|xf863dmode|0
+xf86accessibility|xf86accessibility|0
+xf86addressbook|xf86addressbook|0
+xf86alstoggle|xf86alstoggle|0
+xf86appselect|xf86appselect|0
+xf86aspectratio|xf86aspectratio|0
+xf86assistant|xf86assistant|0
+xf86attendantoff|xf86attendantoff|0
+xf86attendanton|xf86attendanton|0
+xf86attendanttoggle|xf86attendanttoggle|0
+xf86audio|xf86audio|0
+xf86audiochannelmode|xf86audiochannelmode|0
+xf86audiodesc|xf86audiodesc|0
+xf86audioforward|xf86audioforward|0
+xf86audiolowervolume|xf86audiolowervolume|0
+xf86audiomedia|xf86audiomedia|0
+xf86audiomicmute|xf86audiomicmute|0
+xf86audiomute|xf86audiomute|0
+xf86audionext|xf86audionext|0
+xf86audiopause|xf86audiopause|0
+xf86audioplay|xf86audioplay|0
+xf86audiopreset|xf86audiopreset|0
+xf86audioprev|xf86audioprev|0
+xf86audioraisevolume|xf86audioraisevolume|0
+xf86audiorandomplay|xf86audiorandomplay|0
+xf86audiorecord|xf86audiorecord|0
+xf86audiorewind|xf86audiorewind|0
+xf86audiostop|xf86audiostop|0
+xf86autopilotengagetoggle|xf86autopilotengagetoggle|0
+xf86back|xf86back|0
+xf86battery|xf86battery|0
+xf86blue|xf86blue|0
+xf86bluetooth|xf86bluetooth|0
+xf86break|xf86break|0
+xf86brightnessadjust|xf86brightnessadjust|0
+xf86brightnessauto|xf86brightnessauto|0
+xf86brightnessmax|xf86brightnessmax|0
+xf86brightnessmin|xf86brightnessmin|0
+xf86buttonconfig|xf86buttonconfig|0
+xf86calculator|xf86calculator|0
+xf86calendar|xf86calendar|0
+xf86cameraaccessdisable|xf86cameraaccessdisable|0
+xf86cameraaccessenable|xf86cameraaccessenable|0
+xf86cameraaccesstoggle|xf86cameraaccesstoggle|0
+xf86cameradown|xf86cameradown|0
+xf86camerafocus|xf86camerafocus|0
+xf86cameraleft|xf86cameraleft|0
+xf86cameraright|xf86cameraright|0
+xf86cameraup|xf86cameraup|0
+xf86camerazoomin|xf86camerazoomin|0
+xf86camerazoomout|xf86camerazoomout|0
+xf86cd|xf86cd|0
+xf86channeldown|xf86channeldown|0
+xf86channelup|xf86channelup|0
+xf86clear|xf86clear|0
+xf86clearvusonar|xf86clearvusonar|0
+xf86close|xf86close|0
+xf86contextmenu|xf86contextmenu|0
+xf86controlpanel|xf86controlpanel|0
+xf86copy|xf86copy|0
+xf86cut|xf86cut|0
+xf86cycleangle|xf86cycleangle|0
+xf86data|xf86data|0
+xf86database|xf86database|0
+xf86dictate|xf86dictate|0
+xf86display|xf86display|0
+xf86displayoff|xf86displayoff|0
+xf86displaytoggle|xf86displaytoggle|0
+xf86documents|xf86documents|0
+xf86donotdisturb|xf86donotdisturb|0
+xf86dos|xf86dos|0
+xf86dualrangeradar|xf86dualrangeradar|0
+xf86dvd|xf86dvd|0
+xf86editor|xf86editor|0
+xf86eject|xf86eject|0
+xf86emojipicker|xf86emojipicker|0
+xf86excel|xf86excel|0
+xf86explorer|xf86explorer|0
+xf86fastreverse|xf86fastreverse|0
+xf86favorites|xf86favorites|0
+xf86finance|xf86finance|0
+xf86fishingchart|xf86fishingchart|0
+xf86fn|xf86fn|0
+xf86fn_esc|xf86fn_esc|0
+xf86fnrightshift|xf86fnrightshift|0
+xf86forward|xf86forward|0
+xf86frameback|xf86frameback|0
+xf86frameforward|xf86frameforward|0
+xf86fullscreen|xf86fullscreen|0
+xf86game|xf86game|0
+xf86go|xf86go|0
+xf86goto|xf86goto|0
+xf86graphicseditor|xf86graphicseditor|0
+xf86green|xf86green|0
+xf86hangupphone|xf86hangupphone|0
+xf86homepage|xf86homepage|0
+xf86images|xf86images|0
+xf86info|xf86info|0
+xf86journal|xf86journal|0
+xf86kbdbrightnessdown|xf86kbdbrightnessdown|0
+xf86kbdbrightnessup|xf86kbdbrightnessup|0
+xf86kbdinputassistaccept|xf86kbdinputassistaccept|0
+xf86kbdinputassistcancel|xf86kbdinputassistcancel|0
+xf86kbdinputassistnext|xf86kbdinputassistnext|0
+xf86kbdinputassistnextgroup|xf86kbdinputassistnextgroup|0
+xf86kbdinputassistprev|xf86kbdinputassistprev|0
+xf86kbdinputassistprevgroup|xf86kbdinputassistprevgroup|0
+xf86kbdlcdmenu1|xf86kbdlcdmenu1|0
+xf86kbdlcdmenu2|xf86kbdlcdmenu2|0
+xf86kbdlcdmenu3|xf86kbdlcdmenu3|0
+xf86kbdlcdmenu4|xf86kbdlcdmenu4|0
+xf86kbdlcdmenu5|xf86kbdlcdmenu5|0
+xf86kbdlightonoff|xf86kbdlightonoff|0
+xf86keyboard|xf86keyboard|0
+xf86launch1|xf86launch1|0
+xf86launch2|xf86launch2|0
+xf86launch3|xf86launch3|0
+xf86launch4|xf86launch4|0
+xf86launch5|xf86launch5|0
+xf86launch6|xf86launch6|0
+xf86launch7|xf86launch7|0
+xf86launch8|xf86launch8|0
+xf86launch9|xf86launch9|0
+xf86launcha|xf86launcha|0
+xf86launchb|xf86launchb|0
+xf86leftdown|xf86leftdown|0
+xf86leftup|xf86leftup|0
+xf86lightstoggle|xf86lightstoggle|0
+xf86logoff|xf86logoff|0
+xf86macro1|xf86macro1|0
+xf86macro10|xf86macro10|0
+xf86macro11|xf86macro11|0
+xf86macro12|xf86macro12|0
+xf86macro13|xf86macro13|0
+xf86macro14|xf86macro14|0
+xf86macro15|xf86macro15|0
+xf86macro16|xf86macro16|0
+xf86macro17|xf86macro17|0
+xf86macro18|xf86macro18|0
+xf86macro19|xf86macro19|0
+xf86macro2|xf86macro2|0
+xf86macro20|xf86macro20|0
+xf86macro21|xf86macro21|0
+xf86macro22|xf86macro22|0
+xf86macro23|xf86macro23|0
+xf86macro24|xf86macro24|0
+xf86macro25|xf86macro25|0
+xf86macro26|xf86macro26|0
+xf86macro27|xf86macro27|0
+xf86macro28|xf86macro28|0
+xf86macro29|xf86macro29|0
+xf86macro3|xf86macro3|0
+xf86macro30|xf86macro30|0
+xf86macro4|xf86macro4|0
+xf86macro5|xf86macro5|0
+xf86macro6|xf86macro6|0
+xf86macro7|xf86macro7|0
+xf86macro8|xf86macro8|0
+xf86macro9|xf86macro9|0
+xf86macropreset1|xf86macropreset1|0
+xf86macropreset2|xf86macropreset2|0
+xf86macropreset3|xf86macropreset3|0
+xf86macropresetcycle|xf86macropresetcycle|0
+xf86macrorecordstart|xf86macrorecordstart|0
+xf86macrorecordstop|xf86macrorecordstop|0
+xf86mail|xf86mail|0
+xf86mailforward|xf86mailforward|0
+xf86markwaypoint|xf86markwaypoint|0
+xf86medialanguagemenu|xf86medialanguagemenu|0
+xf86mediaplayer|xf86mediaplayer|0
+xf86mediaplayslow|xf86mediaplayslow|0
+xf86mediarepeat|xf86mediarepeat|0
+xf86mediaselectauxiliary|xf86mediaselectauxiliary|0
+xf86mediaselectcable|xf86mediaselectcable|0
+xf86mediaselectcd|xf86cd|0
+xf86mediaselectdvd|xf86dvd|0
+xf86mediaselecthome|xf86mediaselecthome|0
+xf86mediaselectpc|xf86mediaselectpc|0
+xf86mediaselectprogramguide|xf86mediaselectprogramguide|0
+xf86mediaselectradio|xf86mediaselectradio|0
+xf86mediaselectsatellite|xf86mediaselectsatellite|0
+xf86mediaselecttape|xf86mediaselecttape|0
+xf86mediaselectteletext|xf86mediaselectteletext|0
+xf86mediaselecttuner|xf86mediaselecttuner|0
+xf86mediaselecttv|xf86mediaselecttv|0
+xf86mediaselectvcr|xf86mediaselectvcr|0
+xf86mediaselectvcrplus|xf86mediaselectvcrplus|0
+xf86mediatitlemenu|xf86mediatitlemenu|0
+xf86mediatopmenu|xf86mediatopmenu|0
+xf86memo|xf86memo|0
+xf86menukb|xf86menukb|0
+xf86messenger|xf86messenger|0
+xf86monbrightnessauto|xf86brightnessauto|0
+xf86monbrightnesscycle|xf86monbrightnesscycle|0
+xf86monbrightnessdown|xf86monbrightnessdown|0
+xf86monbrightnessup|xf86monbrightnessup|0
+xf86mycomputer|xf86mycomputer|0
+xf86navchart|xf86navchart|0
+xf86navinfo|xf86navinfo|0
+xf86new|xf86new|0
+xf86news|xf86news|0
+xf86next_vmode|xf86next_vmode|0
+xf86nextelement|xf86nextelement|0
+xf86nextfavorite|xf86nextfavorite|0
+xf86notificationcenter|xf86notificationcenter|0
+xf86numberentrymode|xf86numberentrymode|0
+xf86numeric0|xf86numeric0|0
+xf86numeric1|xf86numeric1|0
+xf86numeric11|xf86numeric11|0
+xf86numeric12|xf86numeric12|0
+xf86numeric2|xf86numeric2|0
+xf86numeric3|xf86numeric3|0
+xf86numeric4|xf86numeric4|0
+xf86numeric5|xf86numeric5|0
+xf86numeric6|xf86numeric6|0
+xf86numeric7|xf86numeric7|0
+xf86numeric8|xf86numeric8|0
+xf86numeric9|xf86numeric9|0
+xf86numerica|xf86numerica|0
+xf86numericb|xf86numericb|0
+xf86numericc|xf86numericc|0
+xf86numericd|xf86numericd|0
+xf86numericpound|xf86numericpound|0
+xf86numericstar|xf86numericstar|0
+xf86ok|xf86ok|0
+xf86onscreenkeyboard|xf86onscreenkeyboard|0
+xf86open|xf86open|0
+xf86option|xf86option|0
+xf86paste|xf86paste|0
+xf86pauserecord|xf86pauserecord|0
+xf86phone|xf86phone|0
+xf86pickupphone|xf86pickupphone|0
+xf86poweroff|xf86poweroff|0
+xf86presentation|xf86presentation|0
+xf86prev_vmode|xf86prev_vmode|0
+xf86previouselement|xf86previouselement|0
+xf86privacyscreentoggle|xf86privacyscreentoggle|0
+xf86radaroverlay|xf86radaroverlay|0
+xf86red|xf86red|0
+xf86refreshratetoggle|xf86refreshratetoggle|0
+xf86reload|xf86reload|0
+xf86reply|xf86reply|0
+xf86rfkill|xf86rfkill|0
+xf86rightdown|xf86rightdown|0
+xf86rightup|xf86rightup|0
+xf86rootmenu|xf86rootmenu|0
+xf86rotatewindows|xf86rotatewindows|0
+xf86rotationlocktoggle|xf86rotationlocktoggle|0
+xf86save|xf86save|0
+xf86screensaver|xf86screensaver|0
+xf86scrolldown|xf86scrolldown|0
+xf86scrollup|xf86scrollup|0
+xf86search|xf86search|0
+xf86select|xf86select|0
+xf86selectivescreenshot|xf86selectivescreenshot|0
+xf86send|xf86send|0
+xf86shop|xf86shop|0
+xf86sidevusonar|xf86sidevusonar|0
+xf86singlerangeradar|xf86singlerangeradar|0
+xf86sleep|xf86sleep|0
+xf86slowreverse|xf86slowreverse|0
+xf86sos|xf86sos|0
+xf86spellcheck|xf86spellcheck|0
+xf86stoprecord|xf86stoprecord|0
+xf86subtitle|xf86subtitle|0
+xf86suspend|xf86suspend|0
+xf86taskmanager|xf86taskmanager|0
+xf86taskpane|xf86taskpane|0
+xf86time|xf86time|0
+xf86tools|xf86tools|0
+xf86touchpadoff|xf86touchpadoff|0
+xf86touchpadon|xf86touchpadon|0
+xf86touchpadtoggle|xf86touchpadtoggle|0
+xf86traditionalsonar|xf86traditionalsonar|0
+xf86unmute|xf86unmute|0
+xf86uwb|xf86uwb|0
+xf86vendorlogo|xf86vendorlogo|0
+xf86video|xf86video|0
+xf86videophone|xf86videophone|0
+xf86vod|xf86vod|0
+xf86voicecommand|xf86voicecommand|0
+xf86voicemail|xf86voicemail|0
+xf86wakeup|xf86wakeup|0
+xf86webcam|xf86webcam|0
+xf86wlan|xf86wlan|0
+xf86word|xf86word|0
+xf86wpsbutton|xf86wpsbutton|0
+xf86wwan|xf86wwan|0
+xf86www|xf86www|0
+xf86xfer|xf86xfer|0
+xf86yellow|xf86yellow|0
+xf86zoomin|xf86zoomin|0
+xf86zoomout|xf86zoomout|0
+xf86zoomreset|xf86zoomreset|0
+"#
+// Directly mapped scalars remaining after str::trim (input.rs:812,921).
+priv const CHAR_TABLE: str = r#"
+8|backspace|0
+27|escape|0
+33|1|1
+34|2|1
+35|numbersign|0
+36|dollar|0
+37|5|1
+38|6|1
+39|numbersign|1
+40|parenleft|0
+41|parenright|0
+42|plus|1
+43|plus|0
+44|comma|0
+45|minus|0
+46|period|0
+47|7|1
+48|0|0
+49|1|0
+50|2|0
+51|3|0
+52|4|0
+53|5|0
+54|6|0
+55|7|0
+56|8|0
+57|9|0
+58|period|1
+59|comma|1
+60|less|0
+61|0|1
+62|less|1
+63|ssharp|1
+65|a|1
+66|b|1
+67|c|1
+68|d|1
+69|e|1
+70|f|1
+71|g|1
+72|h|1
+73|i|1
+74|j|1
+75|k|1
+76|l|1
+77|m|1
+78|n|1
+79|o|1
+80|p|1
+81|q|1
+82|r|1
+83|s|1
+84|t|1
+85|u|1
+86|v|1
+87|w|1
+88|x|1
+89|y|1
+90|z|1
+95|minus|1
+97|a|0
+98|b|0
+99|c|0
+100|d|0
+101|e|0
+102|f|0
+103|g|0
+104|h|0
+105|i|0
+106|j|0
+107|k|0
+108|l|0
+109|m|0
+110|n|0
+111|o|0
+112|p|0
+113|q|0
+114|r|0
+115|s|0
+116|t|0
+117|u|0
+118|v|0
+119|w|0
+120|x|0
+121|y|0
+122|z|0
+127|delete|0
+167|3|1
+176|dead_circumflex|1
+177|plusminus|0
+196|adiaeresis|1
+214|odiaeresis|1
+220|udiaeresis|1
+223|ssharp|0
+228|adiaeresis|0
+246|odiaeresis|0
+252|udiaeresis|0
+8364|eurosign|0
+"#
+
+priv fn classify_plain(mut m: Modifiers, plain: str) -> bool {
+    match plain {
+        "Shift_L" | "Shift_R" => { m.shift = true },
+        "Control_L" | "Control_R" => { m.ctrl = true },
+        "Alt_L" | "Alt_R" | "Meta_L" | "Meta_R" | "Super_L" | "Super_R" | "Hyper_L" | "Hyper_R" => { m.alt = true },
+        "ISO_Level3_Shift" | "ISO_Level5_Shift" | "Mode_switch" | "Multi_key" => { m.hidden = true },
+        _ => { return false },
+    }
+    true
+}
+
+priv fn key_stroke(mut m: Modifiers, k: str) -> Stroke {
+    let row = table_row(CODE_TABLE,k)
+    if is_button(k) { return .Other }
+    if row=="" { return .Hidden }
+    let cols = row.split("|")
+    let plain = cols[1].clone()
+    if classify_plain(mut m,plain) { return .Other }
+    if member(plain,"Return KP_Enter ISO_Enter") {
+        if m.ctrl || m.alt || m.shift { return .Char("\n") }
+        return .Enter
+    }
+    if (plain=="BackSpace" && (m.ctrl || m.alt)) || (m.ctrl && plain=="w") { return .Word }
+    if plain=="BackSpace" || (m.ctrl && plain=="h") { return .Back }
+    if member(plain,"Delete KP_Delete") || (m.ctrl && plain=="d") { return .Delete }
+    if (plain=="Tab" && !m.ctrl && !m.alt && !m.shift) || (m.ctrl && plain=="i") { return .Tab }
+    // input.key supplies no clipboard text to check. input.text is checked separately.
+    if (m.shift && member(plain,"Insert KP_Insert")) || plain=="XF86Paste" || (m.ctrl && plain=="v") { return .Paste }
+    if m.ctrl && m.shift && plain=="u" { return .Hidden }
+    if m.ctrl || m.alt { return .Other }
+    let g0: u64 = (try std.num.parse_u64(cols[2].clone())).ok() ?? 0
+    let g1: u64 = (try std.num.parse_u64(cols[3].clone())).ok() ?? 0
+    let typed = if m.shift { g1 } else { g0 }
+    if typed==1114112 { return .Hidden }
+    if typed==0 { return .Other }
+    let c = std.text.ascii_lower_str(std.text.from_scalar(typed.to_u32()))
+    if m.hidden { return .Hidden }
+    .Char(move c)
+}
+
+priv fn physical_chord(keys: str) -> Vec<str> { chord_codes(chord_names(keys)) }
+
+// Every valid chord has a final key. An empty vector means the entire
+// chord failed find(), before strokes or implicit shifts can take effect.
+priv fn chord_codes(names: Vec<str>) -> Vec<str> {
+    let chord: Vec<str> = []
+    for i in 0u64..names.len() {
+        let last = i+1==names.len()
+        let (id, need_shift) = key_spec(names[i].clone(),last && names.len()>1)
+        if id.is_empty() { return [] }
+        if need_shift && !chord.contains("shift_l") { chord.push("shift_l") }
+        chord.push(move id)
+    }
+    chord
+}
+
+priv fn key_strokes(chord: Vec<str>, physical: Vec<Held>) -> Vec<Stroke> {
+    let m = Modifiers {}
+    for held in physical {
+        match held {
+            .Unknown(family) => { let _ = modifier(mut m,family) },
+            .Known(code) => {
+                if chord.contains(code.clone()) { continue }
+                let row = table_row(CODE_TABLE,code)
+                if row=="" {
+                    let _ = modifier(mut m,key_name(code))
+                } else {
+                    let cols = row.split("|")
+                    let _ = classify_plain(mut m,cols[1].clone())
+                }
+            },
+        }
+    }
+    let strokes: Vec<Stroke> = []
+    for k in chord {
+        let stroke = key_stroke(mut m,k)
+        if !(stroke is .Other) { strokes.push(move stroke) }
+    }
+    strokes
+}
+
+priv fn check_inputs(mut g: Guard, d: Done, held: Vec<Held>) -> str needs { HardGuard } {
+    if !d.chord.is_empty() {
+        for stroke in key_strokes(d.chord,held) {
+            let reason = if stroke is .Paste {
+                HardGuard.check_stroke(mut g,.Hidden)
+            } else {
+                HardGuard.check_stroke(mut g,stroke)
+            }
+            if reason!="" { return move reason }
+        }
+    }
+    if d.text is .Some(text) { return HardGuard.check_text(mut g,text) }
+    ""
+}
+
+priv fn preflight(mut p: Planner, d: Done) -> str needs { HardGuard } {
+    let copy = p.guard.clone()
+    let reason = check_inputs(mut copy,d,p.physical)
+    if reason!="" { return move reason }
+    if p.projected is .Some(queued) {
+        copy = queued.clone()
+        reason = check_inputs(mut copy,d,p.physical)
+        if reason!="" { return move reason }
+    }
+    p.projected = .Some(move copy)
+    ""
+}
+
+priv fn complete(mut p: Planner, index: u64) -> bool needs { HardGuard } {
+    if p.poisoned || index!=p.ran+1 || index>p.pending.len() { return false }
+    let d = p.pending[index-1].clone()
+    if d.invalid { return false }
+    let next = p.guard.clone()
+    if check_inputs(mut next,d,p.confirmed)!="" { return false }
+    p.guard = move next
+    if d.release || d.hold { p.held_since_sync = true }
+    apply_held(mut p.confirmed,mut p.labels,d)
+    if p.inside && d.clear_through>p.cleared {
+        let count = d.clear_through-p.cleared
+        p.lines.reverse()
+        p.lines.truncate(p.lines.len()-count)
+        p.lines.reverse()
+        p.cleared = d.clear_through
+    }
+    p.ran += 1
+    if p.ran == p.pending.len() { p.projected = .None }
+    p.clicked = d.spot.clone()
+    if d.is_spot { p.refused = p.refusing }
+    if d.inside is .Some(value) { p.inside = value }
+    true
+}
+
+priv fn objection(p: Planner, step: Step) -> str {
+    for point in [step.at,step.to] {
+        if point is .Some(a) {
+            for b in p.declined {
+                if std.f64.hypot(a.x-b.x,a.y-b.y)<40.0 { return "You declined something at this spot before." }
+            }
+        }
+    }
+    if step.done.text is .Some(text) {
+        if p.was_declined && !step.placed { return "You declined something before, and this does not say where the text goes." }
+        if p.texts.contains(plain(text)) { return "You declined this text before." }
+    }
+    ""
+}
+
+priv fn plan(mut p: Planner, name: str, a: std.json.Value, scale: Option<Scale>) -> Step needs { HardGuard } {
+    if p.poisoned { return bad(name,"Batch invalidated. Call planner_begin first.") }
+    if p.full {
+        provide { AccessPolicy.Full } { plan_with_policy(mut p,name,a,scale) }
+    } else {
+        provide { AccessPolicy.Safe } { plan_with_policy(mut p,name,a,scale) }
+    }
+}
+
+priv fn plan_with_policy(mut p: Planner, name: str, a: std.json.Value, scale: Option<Scale>) -> Step needs { HardGuard, AccessPolicy } {
+    let flagged = raw(a,"critical")!="false"
+    let step = describe(mut p,name,a,scale,AccessPolicy.is_full(),flagged)
+    if step.error=="" && step.ask=="" { step.ask = AccessPolicy.ask_reason(p,step) }
+    if step.ask!="" {
+        let ordered: Vec<str> = []
+        if flagged { ordered.push("critical") }
+        for tag in ["destructive","unnamed","terminal_paste","places","command","linebreak_terminal","delete","send","close_program","alt_f2_prompt","alt_download","hold_mouse"] {
+            if step.flags.contains(tag) { ordered.push(tag.clone()) }
+        }
+        step.flags = move ordered
+    }
+    p.focus = .None
+    if step.at is .Some(pt) && (name=="click" || name=="type") {
+        p.refusing = false
+        step.done.is_spot = true
+        if step.ask=="" { p.focus = .Some(Focus { point:pt,target:string_field(a,"target") ?? "" }) }
+    }
+    step.done.spot = p.focus.clone()
+    if step.at is .Some(_) || name=="type" {
+        step.done.inside = .Some(name=="type" && truthy(a,"terminal"))
+    }
+    if step.ask!="" && (p.confirmed.any { k => is_button(held_family(k)) }) {
+        let logical = step.done.hold_keys.clone()
+        let button = step.done.button.clone()
+        let releasing = step.done.release
+        step = bad(step.label,"The user would have to approve this, but that is not possible while a mouse button is held. Call `release` alone first, then use `drag`.")
+        step.done.hold_keys = move logical
+        step.done.hold = button!=""
+        step.done.button = move button
+        step.done.release = releasing
+    }
+    if !step.done.chord.is_empty() || step.done.text is .Some(_) {
+        step.reason = preflight(mut p,step.done)
+    }
+    let broken = step.error!=""
+    step.done.broken = broken
+    step.done.invalid = broken || step.reason!=""
+    project_held(mut p,step.done)
+    p.pending.push(step.done.clone())
+    step.index = p.pending.len()
+    step
+}
+
+
+priv fn push_input(mut step: Step, method: str, fields: str) {
+    step.run.push("[${q(method)},${obj(fields)}]")
+}
+
+priv fn pointer(action: str, pt: Point) -> str {
+    "\"action\":${q(action)},\"x\":${num(pt.x)},\"y\":${num(pt.y)}"
+}
+
+// Keep the precautionary refusal for literal line breaks (A16). They
+// are never Enter strokes or terminal submissions after segment trimming.
+priv fn refused_line(keys: str) -> bool {
+    keys.split("+").any { k => k=="\n" || k=="\r" }
+}
+
+priv fn key_step(p: Planner, a: std.json.Value, keys: str, flagged: bool, mut step: Step) {
+    let names = chord_names(keys)
+    let parts = names.map { name => key_name(name) }
+    for held in p.holding { parts.push(key_name(held)) }
+    let enter = has_any(parts,ENTER_KEYS)
+    let ctrl = parts.contains("ctrl")
+    let alt = parts.contains("alt")
+    let runs = enter || (ctrl && has_any(parts,"j m o"))
+    if p.refusing && (runs || refused_line(keys)) {
+        step = bad("key",UNCLEAR)
+        return
+    }
+    step.done.chord = chord_codes(names)
+    if step.done.chord.is_empty() {
+        step = bad("key",INVALID_CHORD)
+        return
+    }
+    let command = if runs { std.text.join(p.lines," ") } else { "" }
+    if runs && command!="" && (!p.full || commands(command) || p.lines.contains("text that was dropped or pasted there")) {
+        ask(mut step,"command","Runs in the terminal: ${short(command,200)}")
+    } else if has_any(parts,"delete del kp_delete") && (!p.full || flagged || parts.contains("shift")) {
+        ask(mut step,"delete","This often deletes something.")
+    } else if !p.full {
+        if enter && ctrl { ask(mut step,"send","This often sends something.") }
+        else if (alt && parts.contains("f4")) || (ctrl && parts.contains("q")) { ask(mut step,"close_program","This closes a program.") }
+        else if alt && parts.contains("f2") { ask(mut step,"alt_f2_prompt","This opens a prompt that runs commands.") }
+        else if flagged { ask(mut step,"critical",FLAGGED) }
+    }
+    if enter { step.done.clear_through = p.cleared+p.lines.len() }
+    step.label = "Press $keys"
+    if !p.holding.is_empty() { step.label.push(" while holding ${std.text.join(p.holding,"+")}") }
+    let fields = ""
+    field(mut fields,"keys",raw(a,"keys"))
+    push_input(mut step,"input.key",fields)
+}
+
+priv fn scalar_number(a: std.json.Value, key: str) -> Option<f64> {
+    let v = a.get_view(key)?
+    if v.is_null() { return .Some(0.0) }
+    if v.is_bool() { return .Some(if v.as_bool() ?? false { 1.0 } else { 0.0 }) }
+    if v.is_number() { return (try std.num.parse_f64(v.encode())).ok() }
+    if v.is_object() && v.len()==1 {
+        match string_field(v,"$$nonfinite") ?? "" {
+            "Infinity" => { return .Some(std.f64.INFINITY) },
+            "-Infinity" => { return .Some(std.f64.NEG_INFINITY) },
+            "NaN" => { return .Some(std.f64.NAN) },
+            _ => {},
+        }
+    }
+    let s = js_trim(js(v))
+    if s=="" { return .Some(0.0) }
+    if s=="Infinity" || s=="+Infinity" { return .Some(std.f64.INFINITY) }
+    if s=="-Infinity" { return .Some(std.f64.NEG_INFINITY) }
+    // The std parser also accepts case-insensitive inf, infinity and nan.
+    let start: u64=if s.starts_with("+") || s.starts_with("-") { 1 } else { 0 }
+    if start==s.len() || (!std.text.is_ascii_digit(s.byte(start)) && s.byte(start)!=46) { return .None }
+    if s.len()>2 && s.starts_with("0") {
+        let radix: u8 = match s.byte(1) {
+            88 | 120 => 16,
+            79 | 111 => 8,
+            66 | 98 => 2,
+            _ => 0,
+        }
+        if radix!=0 {
+            let n: f64 = 0.0
+            for i in 2u64..s.len() {
+                let digit = std.num.digit_value(s.byte(i))
+                if digit>=radix { return .None }
+                n = n*radix.to_f64()+digit.to_f64()
+            }
+            return .Some(n)
+        }
+    }
+    (try std.num.parse_f64(s)).ok()
+}
+
+priv fn describe(mut p: Planner, name: str, a: std.json.Value, scale: Option<Scale>, full: bool, flagged: bool) -> Step {
+    if !a.is_object() && !a.is_array() { return bad(name,"The arguments are not a valid JSON object.") }
+    let placed = has_field(a,"x") || has_field(a,"y")
+    let at = point(a,"x","y",scale)
+    let to = point(a,"to_x","to_y",scale)
+    if name=="type" && !placed {
+        let target = string_field(a,"target") ?? ""
+        let field_name = plain(target)
+        let empty = !has_field(a,"target") || raw(a,"target")=="\"\""
+        if p.focus is .Some(focus) {
+            if (field_name!="" && field_name==plain(focus.target)) || (!full && empty) {
+                at = .Some(focus.point)
+            } else {
+                p.refusing = true
+                p.refused = true
+                return bad(name,"The last click was on ${called(focus.target)}, but this text is for ${called(target)}. Give x and y of that field. If it only appears after the click, look at the new screenshot first.")
+            }
+        } else if p.refusing || (has_field(a,"target") && field_name=="") {
+            p.refusing = true
+            p.refused = true
+            if a.get_view("target") is .Some(t) && unstringifiable(t) { return bad_target(name) }
+            return bad(name,UNCLEAR)
+        }
+    }
+    if name=="drag" && (at is .None || to is .None) {
+        return bad(name,"x, y, to_x and to_y must all be numbers inside the screenshot. Say where on it this is.")
+    }
+    if (name=="click" || name=="scroll" || (name=="type" && placed)) && at is .None { return bad(name,AXES) }
+    let button = held_button(p.holding)
+    if button!="" && member(name,"click drag type") { return bad(name,"The $button is still held. Call `release` first.") }
+    if name=="type" && !p.holding.is_empty() {
+        return bad(name,"Text cannot be entered while something is held (${std.text.join(p.holding,", ")}). Call `release` first.")
+    }
+    let mods: Vec<str> = []
+    let down: Vec<str> = []
+    for i in 0u64..p.holding.len() {
+        let key = p.holding[i].clone()
+        if !down.contains(key) { down.push(move key) }
+    }
+    if a.get_view("modifiers") is .Some(m) && !m.is_null() {
+        if m.is_array() {
+            for i in 0u64..m.len() {
+                if m.at_view(i) is .Some(k) { mods.push(split_keys(js(k))[0].clone()) }
+            }
+        } else { mods.push(split_keys(js(m))[0].clone()) }
+    }
+    for k in mods {
+        if !member(k,"ctrl shift alt super") { return bad(name,"modifiers can only be ctrl, shift, alt and super.") }
+        if !down.contains(k) { down.push(k.clone()) }
+    }
+    let with_keys = if down.is_empty() { "" } else { " with ${std.text.join(down,"+")}" }
+    if a.get_view("target") is .Some(t) && unstringifiable(t) { return bad_target(name) }
+    if name=="drag" && a.get_view("to_target") is .Some(t) && unstringifiable(t) { return bad_target(name) }
+    let target = target_text(a,"target")
+    let unnamed = !truthy(a,"target")
+    let place = if unnamed { "an unnamed spot" } else { short(target,60) }
+    let keys = coerce(a,"keys")
+    let step = Step { label:name.clone() }
+    match name {
+        "click" => {
+            let .Some(pt) = at else { return bad(name,AXES) }
+            let kind = coerce(a,"kind")
+            let verb = match kind {
+                "double" => "Double-click", "triple" => "Triple-click", "right" => "Right-click",
+                "middle" => "Middle-click", _ => "Click",
+            }
+            let btn = if member(kind,"right middle") { kind.clone() } else { "left" }
+            let count = if kind=="double" { "2" } else if kind=="triple" { "3" } else { "1" }
+            if risky_target(target,full) { ask(mut step,"destructive",DESTRUCTIVE) }
+            if btn=="middle" && terminal(target) { pasted(mut p,mut step,"The middle button pastes text there that nobody has checked.") }
+            else if !full && (down.any { k => key_name(k)=="alt" }) { ask(mut step,"alt_download","With alt, a click can download something.") }
+            if !full && unnamed { ask(mut step,"unnamed",UNNAMED) }
+            if flagged && (!full || target=="" || member(bare(rule_text(target)),"ok okay yes ja confirm bestätigen continue weiter fortfahren proceed apply anwenden allow erlauben")) {
+                ask(mut step,"critical",FLAGGED)
+            }
+            step.label = "$verb$with_keys on $place at ${coords(pt)}"
+            step.at = at
+            let fields = pointer("click",pt)
+            field(mut fields,"button",q(btn))
+            field(mut fields,"count",count)
+            if !mods.is_empty() { field(mut fields,"modifiers",std.json.encode(mods)) }
+            push_input(mut step,"input.pointer",fields)
+        },
+        "drag" => {
+            let .Some(pt) = at else { return bad(name,AXES) }
+            let .Some(end) = to else { return bad(name,AXES) }
+            let dest = target_text(a,"to_target")
+            let dest_place = if truthy(a,"to_target") { short(dest,60) } else { "an unnamed spot" }
+            dropped(mut p,mut step,target,dest,true,flagged)
+            step.label = "Drag$with_keys $place at ${coords(pt)} to $dest_place at ${coords(end)}"
+            step.at = at
+            step.to = to
+            let fields = pointer("drag",pt)
+            field(mut fields,"to_x",num(end.x))
+            field(mut fields,"to_y",num(end.y))
+            if !mods.is_empty() { field(mut fields,"modifiers",std.json.encode(mods)) }
+            push_input(mut step,"input.pointer",fields)
+        },
+        "hold" => {
+            let lower = full_lower(js_trim(keys))
+            if lower=="mouse left" || lower=="mouse middle" || lower=="mouse right" {
+                if button!="" { return bad(name,"The $button is held already.") }
+                let .Some(pt) = at else { return bad(name,"A mouse button also needs x and y inside the screenshot.") }
+                let btn = lower.strip_prefix("mouse ") ?? ""
+                step.done.hold = true
+                step.done.button = btn.clone()
+                step.done.chord = ["$btn button"]
+                step.label = "Hold the $btn mouse button$with_keys on $place at ${coords(pt)}"
+                step.at = at
+                if full { dropped(mut p,mut step,target,target,true,flagged) }
+                else { ask(mut step,"hold_mouse","The mouse button stays down, so this can become a drag to anywhere.") }
+                let fields = pointer("hold",pt)
+                field(mut fields,"button",q(btn))
+                push_input(mut step,"input.pointer",fields)
+            } else {
+                let names = chord_names(keys)
+                step.done.hold_keys = .Some(keys.clone())
+                if p.refusing && (refused_line(keys) || (names.any { k => member(key_name(k),ENTER_KEYS) })) {
+                    step.error = UNCLEAR
+                    return move step
+                }
+                step.done.chord = chord_codes(names)
+                if step.done.chord.is_empty() {
+                    step.error = INVALID_CHORD
+                    return move step
+                }
+                step.done.hold = true
+                step.label = "Hold $keys"
+                if !full && flagged { ask(mut step,"critical",FLAGGED) }
+                let fields = ""
+                field(mut fields,"keys",raw(a,"keys"))
+                field(mut fields,"action",q("hold"))
+                push_input(mut step,"input.key",fields)
+            }
+            step.waits = true
+        },
+        "release" => {
+            step.label = if p.holding.is_empty() { "Release everything" } else { "Release ${std.text.join(p.holding,", ")}" }
+            step.done.release = true
+            p.holding = []
+            if button!="" && placed {
+                let .Some(pt) = at else {
+                    step.label = name.clone()
+                    step.error = AXES
+                    return move step
+                }
+                step.to = at
+                step.label.push(" on $place at ${coords(pt)}")
+                dropped(mut p,mut step,"",target,false,flagged)
+                let fields = "\"action\":\"release\""
+                field(mut fields,"button",q(button.split(" ")[0]))
+                field(mut fields,"at","[${coords(pt)}]")
+                push_input(mut step,"input.pointer",fields)
+            }
+            push_input(mut step,"input.release","")
+        },
+        "scroll" => {
+            let .Some(pt) = at else { return bad(name,AXES) }
+            let direction = coerce(a,"direction")
+            if !member(direction,"up down left right") { return bad(name,"direction must be up, down, left or right.") }
+            let amount = coerce(a,"amount")
+            if a.get_view("amount") is .Some(value) && value.is_object() && value.len()==1 {
+                let tag = string_field(value,"$$nonfinite") ?? ""
+                if member(tag,"Infinity -Infinity NaN") { amount = move tag }
+            }
+            step.label = "Scroll $direction ${amount}x"
+            let fields = pointer("scroll",pt)
+            let dx = "null"
+            let dy = "null"
+            if scalar_number(a,"amount") is .Some(v) && std.f64.is_finite(v) {
+                dx = num(if direction=="left" { -v } else if direction=="right" { v } else { 0.0 })
+                dy = num(if direction=="up" { -v } else if direction=="down" { v } else { 0.0 })
+            }
+            field(mut fields,"dx",dx)
+            field(mut fields,"dy",dy)
+            push_input(mut step,"input.pointer",fields)
+        },
+        "key" => key_step(p,a,keys,flagged,mut step),
+        "type" => {
+            let text = coerce(a,"text")
+            let term = truthy(a,"terminal")
+            if term { p.lines.push(text.clone()) }
+            if commands(text) { ask(mut step,"command","The text contains a command that can change a lot.") }
+            else if !full && term && (text.contains("\n") || text.contains("\r")) {
+                ask(mut step,"linebreak_terminal","A line break can run the command in the terminal right away.")
+            }
+            if !full && unnamed { ask(mut step,"unnamed",UNNAMED) }
+            if !full && flagged { ask(mut step,"critical",FLAGGED) }
+            step.label = "Type into $place: ${short(text,100)}"
+            step.at = at
+            step.placed = placed
+            step.done.text = .Some(move text)
+            if at is .Some(pt) { push_input(mut step,"input.pointer",pointer("click",pt)) }
+            if truthy(a,"replace") && !term {
+                step.done.chord = physical_chord("ctrl+a")
+                push_input(mut step,"input.key",r#""keys":"ctrl+a""#)
+            }
+            let fields = ""
+            field(mut fields,"text",raw(a,"text"))
+            field(mut fields,"paste_keys",q(if term { "ctrl+shift+v" } else { "ctrl+v" }))
+            push_input(mut step,"input.text",fields)
+        },
+        "wait" => {
+            let v = scalar_number(a,"seconds") ?? 1.0
+            step.seconds = if std.f64.is_nan(v) || v==0.0 { 1.0 } else { std.f64.clamp(v,1.0,10.0) }
+            step.label = "Wait ${num(step.seconds)} s"
+        },
+        _ => { return bad(name,"There is no action named $name.") },
+    }
+    step
+}
+
+priv fn step_json(step: Step) -> str {
+    let body = ""
+    field(mut body,"step_index","${step.index}")
+    field(mut body,"label",q(step.label))
+    optional(mut body,"error",step.error)
+    if step.at is .Some(pt) { field(mut body,"at","[${coords(pt)}]") }
+    if step.to is .Some(pt) { field(mut body,"to","[${coords(pt)}]") }
+    optional(mut body,"ask",step.ask)
+    if step.done.text is .Some(text) {
+        field(mut body,"typed","{\"text\":${q(text)},\"is_placed\":${std.json.encode(step.placed)}}")
+    }
+    if step.waits { field(mut body,"waits","true") }
+    if step.seconds!=0.0 { field(mut body,"seconds",num(step.seconds)) }
+    if !step.run.is_empty() { field(mut body,"run",array(step.run)) }
+    field(mut body,"critical_flags",std.json.encode(step.flags))
+    field(mut body,"hard_guard_blocked",std.json.encode(step.reason!=""))
+    optional(mut body,"hard_guard_reason",step.reason)
+    obj(body)
+}
+
+priv fn planner_state(p: Planner) -> str {
+    let body = ""
+    field(mut body,"held",std.json.encode(p.held))
+    field(mut body,"refusing",std.json.encode(p.refusing))
+    field(mut body,"refused",std.json.encode(p.refused))
+    field(mut body,"planned","${p.pending.len()}")
+    field(mut body,"ran","${p.ran}")
+    field(mut body,"inside",std.json.encode(p.inside))
+    field(mut body,"terminal_lines_count","${p.lines.len()}")
+    field(mut body,"was_declined",std.json.encode(p.was_declined))
+    field(mut body,"declined_spots_count","${p.declined.len()}")
+    field(mut body,"declined_texts_count","${p.texts.len()}")
+    body
+}

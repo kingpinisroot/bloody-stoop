@@ -1,0 +1,681 @@
+namespace bloody_stoop
+
+pub struct Guard {
+    home: str,
+    folder: str,
+    line: str = "",
+}
+
+pub enum Stroke { Char(str), Enter, Back, Word, Delete, Tab, Paste, Hidden, Other }
+
+pub service HardGuard default HardGuard.Strict {
+    fn check_text(mut g: Guard, text: str) -> str;
+    fn check_stroke(mut g: Guard, stroke: Stroke) -> str;
+}
+
+pub layer HardGuard.Strict: HardGuard {
+    fn check_text(mut g: Guard, text: str) -> str { guard_text(mut g,text) }
+    fn check_stroke(mut g: Guard, stroke: Stroke) -> str { guard_stroke(mut g,stroke) }
+}
+priv const NO_PRESERVE: str = "it switches off the protection of the root folder"
+priv const DELETE: str = "it would delete the system or a home folder"
+priv const ACCESS: str = "it would change permissions of the whole system"
+priv const DEVICE: str = "it would write directly to a device"
+priv const ERASE: str = "it would format or erase a disk or destroy a file"
+priv const LOGIN: str = "it would write to SSH keys or to the sudo rules"
+priv const BOMB: str = "it is a fork bomb"
+priv const HIDDEN: str = "it types a character that cannot be checked, use input.text for it"
+priv const LONG: str = "it is nested too deeply to be checked"
+priv const SYSTEM: str = "bin boot dev etc home lib lib32 lib64 libx32 media mnt opt proc root run sbin snap srv sys usr var nix"
+priv const DEEP: str = "boot/efi boot/grub etc/pam.d etc/ssh usr/bin usr/include usr/lib usr/lib64 usr/local usr/sbin usr/share var/lib var/home"
+priv const KEYWORDS: str = "{ } ! if then else elif do while until export declare local readonly typeset alias"
+priv const WRAPPERS: str = "sudo doas pkexec su run0 env nice ionice chrt taskset nohup setsid time timeout watch xargs parallel exec command builtin eval busybox toybox stdbuf unbuffer script strace chroot unshare nsenter systemd-run flatpak-spawn distrobox toolbox ssh"
+priv const ERASERS: str = "mkfs mke2fs mkdosfs mkntfs mkswap newfs wipefs shred blkdiscard lvremove vgremove pvremove srm"
+priv const ERASERS_WITH: str = "cryptsetup/luksformat cryptsetup/lukserase cryptsetup/erase nvme/format nvme/sanitize hdparm/--security-erase hdparm/--trim-sector-ranges zpool/destroy zfs/destroy"
+priv const DEVICE_WRITERS: str = "tee cp mv install ln dd pv truncate sgdisk sfdisk gdisk cfdisk fdisk parted badblocks"
+priv const DEVICES_WITHOUT_HARM: str = "null zero full random urandom stdin stdout stderr tty ptmx pts fd shm tcp udp"
+priv const READERS: str = "ls cat bat less more head tail stat file wc grep diff echo printf test [ du tree realpath readlink sha256sum md5sum ssh-add ssh-keygen"
+priv const FIND_ALL: str = "-delete -exec -execdir -ok -okdir -type -depth -d -mindepth -maxdepth -xdev -mount -print -o -or -f"
+
+priv fn member(s: str, words: str) -> bool {
+    !s.is_empty() && !s.contains(" ") && " $words ".contains(" $s ")
+}
+
+priv fn base(s: str) -> str {
+    let at = s.rfind("/") ?? s.len()
+    if at == s.len() { s.clone() } else { s[at+1..s.len()].clone() }
+}
+
+priv fn word_byte(b: u8) -> bool {
+    b == 95 || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || std.text.is_ascii_digit(b)
+}
+
+priv fn is_name(s: str) -> bool {
+    if s.is_empty() || std.text.is_ascii_digit(s.byte(0)) { return false }
+    for i in 0u64..s.len() {
+        if !word_byte(s.byte(i)) { return false }
+    }
+    true
+}
+
+// Name tables are ASCII. Retry only the last star, never recurse on the input.
+priv fn glob(pattern: str, name: str) -> bool {
+    if pattern.len() > 64 { return false }
+    let i: u64 = 0
+    let j: u64 = 0
+    let star: u64 = 0
+    let retry: u64 = 0
+    while j < name.len() {
+        if i < pattern.len() && pattern.byte(i) == 42 {
+            i += 1
+            star = i
+            retry = j
+        } else if i < pattern.len() && pattern.byte(i) == 91 {
+            while i < pattern.len() && pattern.byte(i) != 93 { i += 1 }
+            if i < pattern.len() { i += 1 }
+            j += 1
+        } else if i < pattern.len() && (pattern.byte(i) == 63 || pattern.byte(i) == name.byte(j)) {
+            i += 1
+            j += 1
+        } else if star != 0 {
+            retry += 1
+            j = retry
+            i = star
+        } else { return false }
+    }
+    while i < pattern.len() && pattern.byte(i) == 42 { i += 1 }
+    i == pattern.len()
+}
+
+priv fn wild(s: str) -> bool {
+    let group = false
+    let any = false
+    for i in 0u64..s.len() {
+        let c = s.byte(i)
+        if c == 91 { group = true }
+        if c == 93 { group = false }
+        if c == 42 || c == 63 || c == 91 { any = true }
+        else if !group && c != 93 && c != 46 { return false }
+    }
+    any
+}
+
+priv struct Shell {
+    home: str,
+    folder: str,
+    vars: Map<str, str>,
+    piped: Vec<str> = [],
+    removes: bool = false,
+    budget: u64 = 16777216,
+}
+
+priv fn absolute(sh: Shell, path: str) -> Vec<str> {
+    let p = path.replace(std.text.from_scalar(1), "")
+    while p.contains("**") { p = p.replace("**", "*") }
+    if p == "~" || p.starts_with("~/") { p = "${sh.home}${p[1..p.len()]}" }
+    else if p.starts_with("~") { p = "/home/${p[1..p.len()]}" }
+    else if !p.starts_with("/") { p = "${sh.folder}/$p" }
+    let parts: Vec<str> = []
+    for part in move p.split("/") {
+        if part == ".." {
+            if !parts.is_empty() { parts.truncate(parts.len()-1) }
+        } else if part != "" && part != "." { parts.push(move part) }
+    }
+    parts
+}
+
+priv fn vital(sh: Shell, path: str, home: bool) -> bool {
+    if path.starts_with("-") || path.replace(std.text.from_scalar(1), "").is_empty() { return false }
+    let p = absolute(sh, path)
+    if !p.is_empty() && wild(p[p.len()-1]) { p.truncate(p.len()-1) }
+    if p.is_empty() { return true }
+    if p.len() == 1 {
+        for name in SYSTEM.split(" ") { if glob(p[0],name) { return true } }
+    }
+    if p.len() == 2 {
+        if glob(p[0],"home") { return home }
+        for pair in DEEP.split(" ") {
+            let names = pair.split("/")
+            if glob(p[0],names[0]) && glob(p[1],names[1]) { return true }
+        }
+    }
+    home && p == absolute(sh, sh.home)
+}
+
+priv fn device(sh: Shell, path: str) -> bool {
+    let p = absolute(sh,path)
+    p.len() >= 2 && ((p[0] == "dev" && !member(p[1], DEVICES_WITHOUT_HARM)) ||
+        (p[0] == "proc" && glob(p[1], "sysrq-trigger")))
+}
+
+priv fn login(sh: Shell, word: str, is_path: bool) -> bool {
+    let mut_at: u64 = 0
+    for i in 0u64..word.len() {
+        if word.byte(i) == 61 || word.byte(i) == 58 { mut_at = i+1 }
+    }
+    let p: view str = word[mut_at..word.len()]
+    if p.contains("authorized_keys") { return true }
+    let slash = is_path || p.contains("/")
+    let ssh = slash || p.is_empty() || !std.text.is_alphabetic(std.text.decode_char(p,0).c)
+    let sudo = slash || sh.folder.starts_with("/etc")
+    if !ssh && !sudo { return false }
+    for part in absolute(sh,p) {
+        let literal = for c in part.chars() {
+            if !"*?[].".contains(std.text.from_scalar(c)) { break true }
+        } else { false }
+        if !literal { continue }
+        if ssh && (glob(part,".ssh") || glob(part,"authorized_keys") || glob(part,"authorized_keys2")) { return true }
+        if sudo && (glob(part,"sudoers") || glob(part,"sudoers.d")) { return true }
+    }
+    false
+}
+
+
+priv fn program(sh: Shell, name: str, rest: [str], runs: bool) -> str {
+    if name == "rm" || (runs && name == "?") || member(name,"chmod chown chgrp setfacl") {
+        let recursive = false
+        for w in rest {
+            if w.starts_with("--") {
+                if w.len()>2 && "recursive".starts_with(w[2..w.len()]) { recursive = true }
+            } else if w.starts_with("-") && (w.contains("r") || w.contains("R")) { recursive = true }
+        }
+        let del = name == "rm" || name == "?"
+        if recursive {
+            for w in rest {
+                if vital(sh,w,del) { return if del { DELETE } else { ACCESS } }
+            }
+        }
+    }
+    if name == "mv" && rest.len() > 1 {
+        for w in rest[0..rest.len()-1] { if vital(sh,w,true) { return DELETE } }
+    }
+    if name == "rsync" && !rest.is_empty() {
+        for w in rest {
+            if w.starts_with("--del") && vital(sh,rest[rest.len()-1],true) { return DELETE }
+        }
+    }
+    if name == "find" {
+        let roots = true
+        let hit = false
+        let all = true
+        let command = false
+        let removing = false
+        for i in 0u64..rest.len() {
+            let w = rest[i].clone()
+            if roots && (w.starts_with("-") || w.starts_with("(") || w.starts_with("!")) {
+                roots = false
+                if i == 0 { hit = vital(sh,".",true) }
+            }
+            if roots && vital(sh,w,true) { hit = true }
+            if w.starts_with("-exec") || w.starts_with("-ok") { command = true }
+            if !command && w.starts_with("-") && !member(w,FIND_ALL) { all = false }
+            if member(base(w),"-delete rm shred unlink") { removing = true }
+        }
+        if removing && hit && all { return DELETE }
+    }
+    if !runs { return "" }
+    if member(name,DEVICE_WRITERS) {
+        let lists = false
+        let dest = false
+        let last = member(name,"cp mv install ln")
+        for w in rest {
+            if member(base(w),"-l --list") { lists = true }
+            if !w.starts_with("-") { dest = (!last && dest) || device(sh,w) }
+        }
+        if dest && (last || !lists) { return DEVICE }
+    }
+    if member(name,ERASERS) || name.starts_with("mkfs.") { return ERASE }
+    if member(name,"cryptsetup nvme hdparm zpool zfs") {
+        for pair in ERASERS_WITH.split(" ") {
+            let parts = pair.split("/")
+            if name == parts[0] {
+                for w in rest { if w.lower().starts_with(parts[1]) { return ERASE } }
+            }
+        }
+    }
+    if name == "ssh-keygen" {
+        let file = false
+        let new_key = true
+        for i in 0u64..rest.len() {
+            if rest[i].starts_with("-l") || rest[i].starts_with("-y") || rest[i].starts_with("-F") { return "" }
+            if !file && rest[i] == "-f" {
+                file = true
+                new_key = i+1 == rest.len() || login(sh,rest[i+1],false)
+            }
+        }
+        if new_key { return LOGIN }
+    }
+    if member(name,"visudo sudoedit ssh-copy-id") { return LOGIN }
+    ""
+}
+
+priv struct Command {
+    words: Vec<str> = [],
+    targets: Vec<str> = [],
+    word: str = "",
+    pending: bool = false,
+    redirected: bool = false,
+}
+
+priv fn braces(word: str, mut list: Vec<str>, depth: u64, mut budget: u64) -> bool {
+    if depth > 64 { return false }
+    if word.len() < 4096 && list.len() < 256 {
+        for i in 0u64..word.len() {
+            if word.byte(i) != 123 { continue }
+            let level: u64 = 1
+            let cuts: Vec<u64> = [i]
+            for j in i+1..word.len() {
+                let b = word.byte(j)
+                if b == 123 { level += 1 }
+                if b == 44 && level == 1 { cuts.push(j) }
+                if b == 125 {
+                    level -= 1
+                    if level == 0 {
+                        if cuts.len() == 1 { break }
+                        cuts.push(j)
+                        for k in 1u64..cuts.len() {
+                            let next = "${word[0..i]}${word[cuts[k-1]+1..cuts[k]]}${word[j+1..word.len()]}"
+                            if !braces(next,mut list,depth+1,mut budget) { return false }
+                        }
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    // Account for expanded strings, including the 24-byte str slots for empty parts.
+    let cost = word.len()+24
+    if cost>budget { return false }
+    budget -= cost
+    list.push(word.clone())
+    true
+}
+
+priv fn end_word(mut cmd: Command, mut budget: u64) -> bool {
+    if !cmd.pending { return true }
+    let word = std.mem.take(mut cmd.word)
+    cmd.pending = false
+    let redirected = cmd.redirected
+    cmd.redirected = false
+    // The 256-part limit applies to one word, including redirection targets.
+    if word.len()<4096 && word.contains("{") && word.contains(",") {
+        let parts: Vec<str> = []
+        if !braces(word,mut parts,0,mut budget) { return false }
+        if redirected { cmd.targets.append_move(move parts) }
+        else { cmd.words.append_move(move parts) }
+    } else if redirected { cmd.targets.push(move word) }
+    else { cmd.words.push(move word) }
+    true
+}
+
+priv fn nested(s: str) -> bool {
+    for c in s.chars() {
+        if std.text.is_whitespace(c) || c == 59 || c == 124 || c == 38 || c == 40 || c == 41 { return true }
+    }
+    false
+}
+
+priv fn check_command(mut sh: Shell, move cmd: Command, pipe: bool, depth: u64) -> str {
+    if !end_word(mut cmd,mut sh.budget) { return LONG }
+    for list in [cmd.words.view_of(),cmd.targets.view_of()] {
+        for w in list {
+            if nested(w) {
+                let saved = sh.folder.clone()
+                let why = shell_run(mut sh,w,depth+1)
+                sh.folder = move saved
+                if why != "" { return move why }
+            }
+        }
+    }
+    for t in cmd.targets {
+        if device(sh,t) { return DEVICE }
+        if login(sh,t,true) { return LOGIN }
+    }
+    let start: u64 = 0
+    for w in cmd.words {
+        let eq = w.find("=") ?? w.len()
+        if eq < w.len() && is_name(w[0..eq]) {
+            sh.vars.insert(w[0..eq].clone(),w[eq+1..w.len()].clone())
+        } else if !member(w,KEYWORDS) { break }
+        start += 1
+    }
+    let n = cmd.words.len()
+    if sh.removes && start < n && vital(sh,cmd.words[start],true) { return DELETE }
+    sh.removes = false
+    if start < n {
+        let last: view str = cmd.words[n-1]
+        sh.removes = last.ends_with("rmtree") || last.ends_with("rmSync") || last.ends_with("rm_rf") || last.ends_with("remove_dir_all")
+    }
+    let feed = false
+    let own: Vec<str> = []
+    for i in start..n {
+        if member(base(cmd.words[i]),"xargs parallel") { feed = true }
+        if pipe { own.push(cmd.words[i].clone()) }
+    }
+    if feed { cmd.words.append_move(std.mem.take(mut sh.piped)) }
+    sh.piped = move own
+    if start == cmd.words.len() { return "" }
+    let words = cmd.words.view_of()[start..cmd.words.len()]
+    let first = base(words[0])
+    let wrapped = member(first, WRAPPERS)
+    for w in words {
+        if w.starts_with("--no-pres") { return NO_PRESERVE }
+    }
+    for w in words {
+        if w.starts_with("of=") && device(sh,w[3..w.len()]) { return DEVICE }
+        if first == "find" && w.starts_with("-exec") { wrapped = true }
+    }
+    let seen: Map<str,bool> = Map.new()
+    for i in 0u64..words.len() {
+        let w = words[i].clone()
+        let name = if w.contains(std.text.from_scalar(1)) || w.contains("*") || w.contains("?") || w.contains("[") { "?" } else { base(w).lower() }
+        if seen.contains(name) { continue }
+        let why = program(sh,name,words[i+1..words.len()],i == 0 || wrapped)
+        if why != "" { return move why }
+        seen.insert(move name,true)
+    }
+    let prog = first.clone()
+    for w in words {
+        let name = base(w)
+        if !member(name,WRAPPERS) && !name.starts_with("-") && !name.contains("=") &&
+            (name.is_empty() || !std.text.is_ascii_digit(name.byte(0))) {
+            prog = move name
+            break
+        }
+    }
+    if !member(prog,READERS) {
+        for i in 0u64..words.len() {
+            if i>0 && member(first,"ssh scp sftp") && member(words[i-1],"-i -F") { continue }
+            if login(sh,words[i],false) { return LOGIN }
+        }
+    }
+    if member(words[0],"cd pushd") {
+        let dest = "~"
+        for w in words[1..words.len()] {
+            if !w.starts_with("-") && !w.contains(std.text.from_scalar(1)) {
+                dest = w.clone()
+                break
+            }
+        }
+        sh.folder = "/${std.text.join(absolute(sh,dest),"/")}"
+    }
+    ""
+}
+
+
+priv fn unescape(s: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < s.len() {
+        let c = std.text.decode_char(s,i)
+        i += c.len
+        if c.c != 92 || i == s.len() {
+            out.push_char(c.c)
+            continue
+        }
+        let ch = std.text.decode_char(s,i)
+        let b = ch.c
+        let oct = b >= 48 && b <= 55
+        if !oct { i += ch.len }
+        let max: u64 = if oct { 3 } else if b == 120 { 2 } else if b == 117 { 4 } else if b == 85 { 8 } else { 0 }
+        let radix: u32 = if oct { 8 } else { 16 }
+        let start = i
+        let value: u32 = 0
+        while i < s.len() && i-start < max {
+            let digit = s.byte(i).to_u32()
+            let d = if digit >= 48 && digit <= 57 { digit-48 }
+                else if digit >= 65 && digit <= 70 { digit-55 }
+                else if digit >= 97 && digit <= 102 { digit-87 } else { 16u32 }
+            if d >= radix { break }
+            value = value*radix+d
+            i += 1
+        }
+        if i>start && value <= 1114111 && (value < 55296 || value > 57343) { out.push_scalar(value) }
+        else if b == 110 || b == 116 || b == 114 || b == 118 || b == 102 { out.push(" ") }
+        else { out.push_char(ch.c) }
+    }
+    out
+}
+
+priv fn variable(sh: Shell, name: str) -> Option<str> {
+    match name.upper() {
+        "HOME" => .Some(sh.home.clone()),
+        "IFS" => .Some(" "),
+        "PWD" => .Some(sh.folder.clone()),
+        "USER" | "LOGNAME" => .Some(base(sh.home)),
+        _ => (try sh.vars.get(name)).ok(),
+    }
+}
+
+priv fn name_end(s: str, pos: u64) -> u64 {
+    let i = pos
+    while i<s.len() {
+        let ch = std.text.decode_char(s,i)
+        if ch.c != 95 && !std.text.is_alphanumeric(ch.c) { break }
+        i += ch.len
+    }
+    i
+}
+
+priv fn expand(mut sh: Shell, s: str, mut i: u64, mut word: str, depth: u64) -> str {
+    let tick = s.byte(i) == 96
+    i += 1
+    let next = if i<s.len() { s.byte(i) } else { 0u8 }
+    let unknown = std.text.from_scalar(1)
+    if tick || next == 40 {
+        if !tick { i += 1 }
+        let start = i
+        let level: u64 = 1
+        while i<s.len() {
+            let b = s.byte(i)
+            if tick && b == 96 { break }
+            if !tick && b == 40 { level += 1 }
+            if !tick && b == 41 {
+                level -= 1
+                if level == 0 { break }
+            }
+            i += 1
+        }
+        let why = shell_run(mut sh,s[start..i],depth+1)
+        if why != "" { return move why }
+        if i<s.len() { i += 1 }
+        word.push(unknown)
+    } else if next == 39 || next == 123 {
+        i += 1
+        let start = i
+        let stop: u8 = if next == 39 { 39 } else { 125 }
+        while i<s.len() && s.byte(i) != stop { i += 1 }
+        if next == 39 { word.push(unescape(s[start..i])) }
+        else {
+            let end = name_end(s,start)
+            let at = end
+            while at<i && s.byte(at)==58 { at += 1 }
+            let fallback = at<i && (s.byte(at)==45 || s.byte(at)==61 || s.byte(at)==43)
+            if (end == i || fallback) && variable(sh,s[start..end]) is .Some(v) { word.push(v) }
+            else if fallback { word.push(s[at+1..i]) }
+            else { word.push(unknown) }
+        }
+        if i<s.len() { i += 1 }
+    } else if i<s.len() && (next == 95 || std.text.is_alphabetic(std.text.decode_char(s,i).c)) {
+        let end = name_end(s,i)
+        word.push(variable(sh,s[i..end]) ?? unknown)
+        i = end
+    } else if std.text.is_ascii_digit(next) || "@*#?!-$$".contains(std.text.from_scalar(next.to_u32())) {
+        word.push(unknown)
+        i += 1
+    } else if next != 34 { word.push(std.text.from_scalar(36)) }
+    ""
+}
+
+priv fn shell_run(mut sh: Shell, s: str, depth: u64) -> str {
+    if depth > 12 || s.len() > sh.budget { return LONG }
+    sh.budget -= s.len()
+    let cmd = Command {}
+    let i: u64 = 0
+    let quoted = false
+    while i < s.len() {
+        let b = s.byte(i)
+        let start = i
+        i += 1
+        if b == 34 {
+            quoted = !quoted
+            cmd.pending = true
+        } else if b == 92 {
+            if i == s.len() {
+                if quoted { cmd.word.push("\\") }
+                break
+            }
+            let c = std.text.decode_char(s,i)
+            if c.c == 10 { i += 1 }
+            else if !quoted || c.c == 36 || c.c == 96 || c.c == 34 || c.c == 92 {
+                cmd.pending = true
+                cmd.word.push_char(c.c)
+                i += c.len
+            } else { cmd.word.push("\\") }
+        } else if b == 36 || b == 96 {
+            i = start
+            cmd.pending = true
+            let before = cmd.word.len()
+            let why = expand(mut sh,s,mut i,mut cmd.word,depth)
+            if why != "" { return move why }
+            let added = cmd.word.len()-before
+            if added > sh.budget { return LONG }
+            sh.budget -= added
+        } else if !quoted && b == 39 {
+            let from = i
+            while i < s.len() && s.byte(i) != 39 { i += 1 }
+            cmd.pending = true
+            cmd.word.push(s[from..i])
+            if i < s.len() { i += 1 }
+        } else if !quoted && b == 62 {
+            let digits = true
+            for j in 0u64..cmd.word.len() {
+                if !std.text.is_ascii_digit(cmd.word.byte(j)) { digits = false }
+            }
+            if digits {
+                cmd.pending = false
+                cmd.word = ""
+            }
+            if !end_word(mut cmd,mut sh.budget) { return LONG }
+            while i < s.len() && (s.byte(i)==62 || s.byte(i)==124 || s.byte(i)==38) { i += 1 }
+            cmd.redirected = true
+        } else if !quoted && (b==59 || b==38 || b==124 || b==40 || b==41 || b==10 || b==13) {
+            let pipe = b==124 && (i==s.len() || s.byte(i)!=124) && (start==0 || s.byte(start-1)!=124)
+            let why = check_command(mut sh,move cmd,pipe,depth)
+            if why != "" { return move why }
+            cmd = Command {}
+        } else {
+            let c = std.text.decode_char(s,start)
+            i = start+c.len
+            if !quoted && (b==60 || std.text.is_whitespace(c.c)) {
+                if !end_word(mut cmd,mut sh.budget) { return LONG }
+            } else {
+                cmd.pending = true
+                cmd.word.push_char(c.c)
+            }
+        }
+    }
+    check_command(mut sh,move cmd,false,depth)
+}
+
+
+priv fn shell(g: Guard) -> Shell {
+    Shell { home:g.home.clone(), folder:g.folder.clone(), vars:Map.new() }
+}
+
+priv fn check_line(g: Guard, s: str) -> str {
+    if s.contains("(") {
+        let compact = std.text.join(s.split_whitespace(),"")
+        let from: u64 = 0
+        for n in 0u64..100 {
+            let at = compact.find_from("(){",from) ?? compact.len()
+            if at == compact.len() { break }
+            let start = at
+            while start>0 {
+                let b = compact.byte(start-1)
+                if b==59 || b==124 || b==38 || b==40 || b==41 || b==123 || b==125 { break }
+                start -= 1
+            }
+            let name: view str = compact[start..at]
+            if !name.is_empty() && compact[at..compact.len()].contains("$name|$name&") { return BOMB }
+            from = at+3
+        }
+    }
+    let sh = shell(g)
+    shell_run(mut sh,s,0)
+}
+
+priv fn keep(mut g: Guard, move s: str) -> str {
+    let why = check_line(g,s)
+    if why != "" { return move why }
+    if s.len()>65536 {
+        let i = s.len()-65536
+        while !s.is_char_boundary(i) { i += 1 }
+        g.line = s[i..s.len()].clone()
+    } else { g.line = move s }
+    ""
+}
+
+priv fn guard_text(mut g: Guard, text: str) -> str {
+    if !g.line.is_empty() {
+        let why = check_line(g,text)
+        if why != "" { return move why }
+        let reverse = check_line(g,"$text${g.line}")
+        if reverse != "" { return move reverse }
+    }
+    let next = "${g.line}$text"
+    keep(mut g,move next)
+}
+
+priv fn guard_stroke(mut g: Guard, stroke: Stroke) -> str {
+    match stroke {
+        .Hidden => HIDDEN,
+        .Paste | .Other => "",
+        .Enter => {
+            let sh = shell(g)
+            let why = shell_run(mut sh,g.line,0)
+            if why != "" { return move why }
+            g.folder = sh.folder.clone()
+            let slash = false
+            let single = false
+            let double = false
+            for c in g.line.chars() {
+                slash = c==92 && !slash
+                if c==39 { single = !single }
+                if c==34 { double = !double }
+            }
+            if slash || single || double { g.line.push("\n") } else { g.line = "" }
+            ""
+        },
+        .Char(c) => {
+            let next = "${g.line}$c"
+            keep(mut g,move next)
+        },
+        .Tab => {
+            let next = "${g.line}*"
+            keep(mut g,move next)
+        },
+        .Back | .Delete => {
+            let end = if g.line.is_empty() { 0u64 } else { g.line.char_start_before(g.line.len()) }
+            let next = g.line[0..end].clone()
+            if stroke is .Delete { check_line(g,next) } else { keep(mut g,move next) }
+        },
+        .Word => {
+            let rest: u64 = 0
+            let start: u64 = 0
+            let i: u64 = 0
+            let in_word = false
+            for c in g.line.trim_end().chars() {
+                if std.text.is_whitespace(c) { rest = i }
+                let alnum = std.text.is_alphanumeric(c)
+                if alnum && !in_word { start = i }
+                in_word = alnum
+                i += std.text.scalar_len(g.line.byte(i))
+            }
+            let why = check_line(g,g.line[0..rest])
+            if why != "" { return move why }
+            let next = g.line[0..start].clone()
+            keep(mut g,move next)
+        },
+    }
+}

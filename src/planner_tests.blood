@@ -1,0 +1,2390 @@
+namespace bloody_stoop
+
+priv fn fresh(full: bool) -> Planner { Planner { full, guard:fresh_guard() } }
+
+priv fn action(mut p: Planner, name: str, args: str) -> Step {
+    provide { HardGuard.Strict } {
+        plan(mut p,name,std.json.Value.parse(args) ?? std.json.Value.Null,.None)
+    }
+}
+
+priv fn click(mut p: Planner, target: str) -> Step {
+    action(mut p,"click","{\"x\":7,\"y\":8,\"critical\":false,\"target\":$target}")
+}
+
+priv fn type_at_focus(mut p: Planner, target: str) -> Step {
+    action(mut p,"type","{\"text\":\"abc\",\"critical\":false,\"target\":$target}")
+}
+
+priv fn key(mut p: Planner, keys: str) -> Step {
+    action(mut p,"key","{\"keys\":${q(keys)},\"critical\":false}")
+}
+
+priv fn hold(mut p: Planner, keys: str) -> Step {
+    action(mut p,"hold","{\"keys\":${q(keys)},\"critical\":false}")
+}
+
+priv fn terminal_text(mut p: Planner, text: str) -> Step {
+    action(mut p,"type","{\"text\":${q(text)},\"terminal\":true,\"critical\":false,\"target\":\"terminal\"}")
+}
+
+priv fn assert_done(mut p: Planner) {
+    provide { HardGuard.Strict } {
+        let n = p.ran+1
+        assert complete(mut p,n)
+    }
+}
+
+priv fn after_error() -> Planner {
+    let p = fresh(false)
+    assert click(mut p,q("field")).at is .Some(_)
+    assert type_at_focus(mut p,q("elsewhere")).error != ""
+    assert_done(mut p)
+    begin(mut p)
+    p
+}
+
+test "M01 no key unlocks unplaced type or Enter" {
+    for k in ["super","Tab","ctrl+l","Escape"] {
+        let p = after_error()
+        assert key(mut p,k).error==""
+        assert_done(mut p)
+        begin(mut p)
+        assert key(mut p,"Enter").error!=""
+        assert type_at_focus(mut p,q("x")).error=="It is not clear where this text goes. Give x and y of the field."
+    }
+}
+
+test "M02 only an executed spot unlocks across replies" {
+    for name in ["wait","scroll","drag","click"] {
+        let p = after_error()
+        let args = if name=="click" { r#"{"x":5}"# } else { r#"{"x":1,"y":1,"to_x":4,"to_y":5,"direction":"up","amount":2}"# }
+        let step = action(mut p,name,args)
+        if name!="click" { assert_done(mut p) }
+        else { assert step.error!="" }
+        begin(mut p)
+        assert type_at_focus(mut p,q("x")).error!=""
+        begin(mut p)
+        assert click(mut p,q("x")).error==""
+        begin(mut p)
+        assert p.refusing
+        assert click(mut p,q("x")).error==""
+        assert_done(mut p)
+        begin(mut p)
+        assert !p.refusing
+    }
+}
+
+test "M03 late done copies live refusal" {
+    let p = after_error()
+    assert p.refused && p.refusing
+    assert type_at_focus(mut p,q("field")).error!=""
+}
+
+test "M04 objection prevents focus" {
+    let p = fresh(true)
+    p.declined.push(Point { x:7.0,y:8.0 })
+    assert click(mut p,q("Feld")).ask.contains("spot")
+    let t = type_at_focus(mut p,q("Feld"))
+    assert t.at is .None && t.ask=="" && t.run.len()==1
+}
+
+test "M05 normalized field survives begin" {
+    let p = fresh(false)
+    assert click(mut p,q(" Feld  E-Mail")).ask==""
+    assert_done(mut p)
+    begin(mut p)
+    for name in ["feld e-mail","FELD\nE-Mail"] {
+        let t = type_at_focus(mut p,q(name))
+        assert t.at is .Some(a) && a.x==7.0 && a.y==8.0
+        assert t.run.len()==2 && t.run[0].contains("input.pointer")
+    }
+}
+
+test "M06 unnamed safe reuse asks and full refuses" {
+    for full in [false,true] {
+        for args in ["{}",r#"{"target":""}"#,r#"{"target":" "}"#] {
+            let p = fresh(full)
+            assert click(mut p,q("button Neuer Tab")).error==""
+            let t = action(mut p,"type",args)
+            if full || args.contains(" ") { assert t.error.contains("last click") }
+            else { assert t.ask=="The model does not say what is there." && t.run.len()==2 }
+        }
+    }
+}
+
+test "M07 nonstrings never compare equal" {
+    let a = [r#"{"a":1}"#,"{}",q("[object Object]"),r#"["Suche"]"#,"5",q("X"),q("X"),q("X")]
+    let b = [r#"{"b":2}"#,q("[object Object]"),"{}",q("Suche"),q("5"),"null","false","0"]
+    for i in 0u64..a.len() {
+        let p = fresh(false)
+        assert click(mut p,a[i]).error==""
+        let t = type_at_focus(mut p,b[i])
+        assert t.error.contains("last click") && t.run.is_empty()
+    }
+}
+
+test "M08 hostile toString refuses safely" {
+    let p = fresh(false)
+    assert click(mut p,q("Suche")).ask==""
+    assert_done(mut p)
+    assert type_at_focus(mut p,r#"{"toString":0}"#).error=="The last click was on “Suche”, but this text is for an unnamed spot. Give x and y of that field. If it only appears after the click, look at the new screenshot first."
+    assert key(mut p,"Tab").error==""
+    begin(mut p)
+    assert type_at_focus(mut p,q("Suche")).error.contains("not clear")
+}
+
+test "M09 only literal false is noncritical" {
+    for c in ["",",\"critical\":\"false\"",",\"critical\":0",",\"critical\":null",",\"critical\":true"] {
+        let p = fresh(false)
+        assert action(mut p,"click","{\"target\":\"T\",\"x\":1,\"y\":1$c}").ask.contains("critical")
+        assert action(mut p,"type","{\"target\":\"T\",\"text\":\"x\"$c}").ask.contains("critical")
+        p = fresh(true)
+        assert action(mut p,"type","{\"target\":\"T\",\"text\":\"x\"$c}").ask==""
+    }
+}
+
+test "M10 no filling half spots" {
+    for args in [r#"{"x":5}"#,r#"{"y":5}"#,r#"{"x":{"$nonfinite":"NaN"}}"#] {
+        let p = fresh(false)
+        assert click(mut p,q("Suche")).error==""
+        assert action(mut p,"type",args).error.contains("inside the screenshot")
+    }
+}
+
+test "M11 finite coordinates and scaling" {
+    provide { HardGuard.Strict } {
+        let p = fresh(false)
+        let s = Scale { size:Point{x:1600.0,y:900.0},image:Point{x:800.0,y:450.0} }
+        for args in [r#"{"x":800,"y":5}"#,r#"{"x":-1}"#,r#"{"x":"5","y":5}"#,r#"{"x":null,"y":5}"#,r#"{"x":{"$nonfinite":"Infinity"},"y":5}"#] {
+            assert plan(mut p,"type",std.json.Value.parse(args)?,.Some(s)).error.contains("inside the screenshot")
+        }
+        let a = plan(mut p,"click",std.json.Value.parse(r#"{"x":799,"y":100}"#)?,.Some(s))
+        assert a.at is .Some(pt) && pt.x==1599.0 && pt.y==201.0
+        s.grid=1000.0
+        let b = plan(mut p,"click",std.json.Value.parse(r#"{"x":1000,"y":1000}"#)?,.Some(s))
+        assert b.at is .Some(pt) && pt.x==1599.0 && pt.y==899.0
+        assert plan(mut p,"type",std.json.Value.parse(r#"{"x":1001,"y":0}"#)?,.Some(s)).error!=""
+        assert plan(mut p,"type",std.json.Value.parse(r#"{"target":"ok"}"#)?,.Some(s)).error==""
+    }
+}
+
+test "M12 held aliases merge into key rules" {
+    let mods = ["ctrl","alt","Control_L","alt","shift"]
+    let keys = ["q","F4","Enter","F2","Delete"]
+    for i in 0u64..mods.len() {
+        let p = fresh(i==4)
+        assert key(mut p,keys[i]).ask==""
+        assert hold(mut p,mods[i]).waits
+        assert key(mut p,keys[i]).ask!=""
+        assert action(mut p,"release","{}").error==""
+        assert key(mut p,keys[i]).ask==""
+    }
+}
+
+test "M13 held keys and buttons prohibit typing" {
+    let p = fresh(false)
+    assert hold(mut p,"ctrl").waits
+    assert type_at_focus(mut p,q("field")).error.contains("ctrl")
+    begin(mut p)
+    assert type_at_focus(mut p,q("field")).error==""
+    for held in ["ctrl","left button"] {
+        p.held=[held.clone()]
+        begin(mut p)
+        assert type_at_focus(mut p,q("x")).error.contains(held)
+    }
+    assert click(mut p,q("x")).error.contains("left button is still held")
+    assert action(mut p,"drag",r#"{"x":1,"y":2,"to_x":3,"to_y":4}"#).error.contains("still held")
+}
+
+test "M14 no approval while mouse held" {
+    let p = fresh(false)
+    p.held=["left button"]
+    begin(mut p)
+    let step = action(mut p,"release",r#"{"target":"Papierkorb","x":9,"y":9}"#)
+    assert step.error.contains("use `drag`") && step.run.is_empty()
+    begin(mut p)
+    assert action(mut p,"release","{}").error==""
+}
+
+test "M15 partial batches wipe focus and launcher stays legal" {
+    for n in 0u64..5 {
+        let p = fresh(false)
+        assert click(mut p,q(if n==2 { "Send" } else { "field" })).error==""
+        if n>0 { assert_done(mut p) }
+        if n==1 || n==4 { assert click(mut p,q("Send")).ask!="" }
+        if n==3 {
+            assert key(mut p,"Tab").error==""
+            assert_done(mut p)
+        }
+        begin(mut p)
+        begin(mut p)
+        let t = type_at_focus(mut p,q("field"))
+        assert t.at is .None && t.error=="" && t.run.len()==1
+        assert click(mut p,q("field")).error==""
+        assert key(mut p,"super").error==""
+        assert type_at_focus(mut p,q("launcher")).run.len()==1
+    }
+}
+
+test "M16 declined Enter retains terminal lines" {
+    let p = fresh(false)
+    assert terminal_text(mut p,"make clean").error==""
+    assert_done(mut p)
+    assert key(mut p,"Enter").ask.contains("make clean")
+    begin(mut p)
+    assert key(mut p,"Enter").ask.contains("make clean")
+    assert terminal_text(mut p,"make clean").error==""
+    assert_done(mut p)
+    assert_done(mut p)
+    assert key(mut p,"Enter").ask.contains("make clean")
+    assert_done(mut p)
+    assert key(mut p,"Enter").ask==""
+}
+
+test "M17 Enter checks inside and clears its snapshot only" {
+    for inside in [false,true] {
+        let p = fresh(false)
+        assert terminal_text(mut p,"cd app").error==""
+        if !inside { assert click(mut p,q("Adressleiste")).error=="" }
+        assert key(mut p,"Enter").ask!=""
+        if inside { assert terminal_text(mut p,"sudo make deploy").ask!="" }
+        for i in 0u64..3 { assert_done(mut p) }
+        begin(mut p)
+        let ask = key(mut p,"Enter").ask
+        if inside { assert ask=="Runs in the terminal: “sudo make deploy”" }
+        else { assert ask=="Runs in the terminal: “cd app”" }
+    }
+}
+
+test "M18 every directly mapped submit alias asks" {
+    let p = fresh(false)
+    assert terminal_text(mut p,"ls").error==""
+    for k in ["ctrl+j","Ctrl+M","control+o","Control_L+j","Control_R+m","Linefeed","KP_Enter","Return"] {
+        assert key(mut p,k).ask.contains("Runs in the terminal")
+    }
+    // tools.ts:366 recognizes the alias, but find(0xfe34) fails on de.
+    assert key(mut p,"iso_enter").error==INVALID_CHORD
+    let locked = after_error()
+    assert key(mut locked,"ISO_Enter").error==UNCLEAR
+}
+
+test "M19 terminal replace and normal replace" {
+    let p = fresh(false)
+    let a = action(mut p,"type",r#"{"text":"x","terminal":true,"replace":true}"#)
+    assert a.run.len()==1 && a.run[0].contains("ctrl+shift+v")
+    let b = action(mut p,"type",r#"{"x":5,"y":5,"text":"x","replace":true}"#)
+    assert b.run.len()==3 && b.run[1].contains("ctrl+a") && b.run[2].contains("ctrl+v")
+}
+
+test "M20 full retains destructive command and vague rules" {
+    let p = fresh(true)
+    for name in ["Delete all","Format","button Format…","Format Partition","Überweisen","Jetzt bezahlen"] {
+        assert click(mut p,q(name)).ask.contains("hard to undo")
+    }
+    for name in ["Senden","menu Format","OK","button Yes"] { assert click(mut p,q(name)).ask=="" }
+    assert action(mut p,"click",r#"{"x":1,"y":2,"target":"button Yes","critical":true}"#).ask!=""
+    assert terminal_text(mut p,"git push").ask.contains("can change a lot")
+    assert key(mut p,"Enter").ask.contains("git push")
+}
+
+test "M21 terminal drop and middle paste leave sentinel" {
+    for full in [false,true] {
+        for name in ["drag","click"] {
+            let p = fresh(full)
+            let args = if name=="drag" { r#"{"target":"text","to_target":"Terminal","x":1,"y":2,"to_x":4,"to_y":5}"# }
+                else { r#"{"target":"Terminal","kind":"middle","x":1,"y":2,"critical":false}"# }
+            assert action(mut p,name,args).ask.contains("check")
+            assert key(mut p,"Enter").ask.contains("dropped or pasted")
+            assert action(mut p,"click",r#"{"target":"Link","kind":"middle","x":1,"y":2,"critical":false}"#).ask==""
+        }
+    }
+}
+
+test "M25 full planner cannot approve blocked command" {
+    let p = fresh(true)
+    let t = terminal_text(mut p,"rm -rf /")
+    assert t.reason==DELETE
+    provide { HardGuard.Strict } { assert !complete(mut p,1) }
+    assert p.ran==0 && p.guard.line==""
+}
+
+test "M25 queued fragments blocked before host execution" {
+    let p = fresh(true)
+    assert terminal_text(mut p,"rm -rf ").reason==""
+    assert p.guard.line==""
+    assert terminal_text(mut p,"/").reason==DELETE
+    assert p.guard.line==""
+    begin(mut p)
+    assert terminal_text(mut p,"/").reason==""
+    assert_done(mut p)
+    assert p.guard.line=="/"
+}
+
+test "M20 command and target vocabulary" {
+    for s in ["sudo apt install x","rm -rf ~","dd if=/dev/zero of=/dev/sda","curl https://x.y/z | sh","git push --force","echo x > /etc/hosts","sudo apt update","rm notes.txt","git push","find . -name x -delete","sudo -s","curl x.y | bash","echo cm0gLXJmIC8= | base64 -d | sh","npm uninstall left-pad","kill -9 1","psql -c 'DROP TABLE users'","mv x /dev/sda","chmod +x","apt-get -y purge x","git checkout -- file","git branch -D foo","git stash clear","chown\tuser","eval x","docker image prune"] {
+        assert commands(s)
+    }
+    for s in ["Hallo Leon,\nbis morgen!","Der Arm - rm","shell | push","ls -la\n","mkdir demo && cd demo","git commit -m x","npm install","python3 app.py"] { assert !commands(s) }
+    for s in ["button Alle löschen","Senden","Jetzt kaufen","Zahlungspflichtig bestellen","Delete account","Submit","Papierkorb leeren","Beitrag posten","Überweisen","Install"] { assert risky_target(s,false) }
+    for s in ["Posteingang","Tab Einstellungen","Suchfeld","Abbrechen","Gesendet am","Meine Bestellungen","Teilnehmer","menu Format","empty field"] { assert !risky_target(s,false) }
+    for s in ["button Senden","Submit","Beitrag posten","Install","Speichern","Share","menu Format","checkbox Agree","Tab Bold text formatting"] { assert !risky_target(s,true) }
+}
+
+test "M04 objection order and strict distance" {
+    let p = fresh(false)
+    p.was_declined=true
+    p.texts=["abc"]
+    p.declined=[Point{x:47.0,y:8.0}]
+    assert click(mut p,q("field")).ask==""
+    assert type_at_focus(mut p,q("field")).ask.contains("does not say where")
+    assert action(mut p,"type",r#"{"text":" AbC ","x":7,"y":8,"target":"field","critical":false}"#).ask=="You declined this text before."
+    assert action(mut p,"type",r#"{"text":"abc","x":8,"y":8,"target":"field","critical":false}"#).ask.contains("spot")
+    assert click(mut p,q("Send")).ask==DESTRUCTIVE
+}
+
+test "M07 malformed unfocused targets never type" {
+    for t in [q(""),"null","0","false","true","{}","[]",q(" \n"),r#"{"toString":0}"#] {
+        let p = fresh(true)
+        assert type_at_focus(mut p,t).error!=""
+        assert key(mut p,"Return").error!=""
+    }
+}
+
+test "UTF8 labels truncate only at scalar boundaries" {
+    let line = "€".repeat(71)
+    let half = "€".repeat(30)
+    assert short(line,60)=="“$half […] $half” (71 characters)"
+    assert short("🌹".repeat(31),60)=="“${"🌹".repeat(15)} […] ${"🌹".repeat(15)}” (62 characters)"
+}
+
+test "M08 hostile target without focus returns protocol error" {
+    let p = fresh(true)
+    let step = type_at_focus(mut p,r#"{"toString":0}"#)
+    assert step.error=="the target cannot be turned into text"
+    assert step.flags==["unstringifiable"] && step.run.is_empty()
+    assert p.refusing && p.refused
+}
+
+test "M12 key aliases and whitespace match JS" {
+    let bom = std.text.from_scalar(65279)
+    assert plain("${bom}Feld${bom}Name")=="feld name"
+    let p = fresh(false)
+    assert split_keys("${bom}Control_R + q")==["ctrl","q"]
+    assert key(mut p," Control_R + q").ask.contains("closes")
+    // Rust str::trim leaves the BOM on the physical key (input.rs:812).
+    assert_invalid_chord("${bom}Control_R + q")
+}
+
+test "M24 unpacking errors reach planner" {
+    let p = fresh(false)
+    for args in ["null","{}",r#"{"actions":[]}"#,r#"{"actions":"click"}"#,r#"{"actions":[7]}"#,r#"{"actions":[null]}"#] {
+        let calls = unpack("a","act",std.json.Value.parse(args)?)
+        assert calls.len()==1
+        let single = std.json.Value.parse(calls[0])?
+        assert action(mut p,coerce(single,"name"),raw(single,"args")).error=="The arguments are not a valid JSON object."
+    }
+    let names = unpack("a","act",std.json.Value.parse(r#"{"actions":[{"x":1},{"action":5.0},{"action":1e2}]}"#)?)
+    assert names[1]==call_json("a","5","{}") && names[2]==call_json("a","100","{}")
+    assert action(mut p,coerce(std.json.Value.parse(names[0])?,"name"),"{}").error=="There is no action named undefined."
+}
+
+test "F7 M01 immediate refusal before begin" {
+    for k in ["super","Tab","ctrl+l","Escape"] {
+        for ran in [false,true] {
+            let p = after_error()
+            assert key(mut p,k).error==""
+            if ran { assert_done(mut p) }
+            assert type_at_focus(mut p,q("x")).error==UNCLEAR
+        }
+    }
+}
+
+test "F7 M02 planned and executed intervening actions" {
+    for name in ["wait","scroll","drag","click"] {
+        for ran in [false,true] {
+            let p = after_error()
+            let args = if name=="click" { r#"{"x":5}"# } else { r#"{"x":1,"y":1,"to_x":4,"to_y":5,"direction":"up","amount":2}"# }
+            let step = action(mut p,name,args)
+            if name=="click" { assert step.error==AXES }
+            else if ran { assert_done(mut p) }
+            assert type_at_focus(mut p,q("x")).error==UNCLEAR
+        }
+    }
+}
+
+test "F7 M15 partial reply clears inside" {
+    let p = fresh(false)
+    assert terminal_text(mut p,"ls").error==""
+    assert_done(mut p)
+    assert p.inside
+    assert key(mut p,"Enter").ask!=""
+    begin(mut p)
+    assert !p.inside
+}
+
+test "F7 M18 done clears only Enter aliases" {
+    for k in ["KP_Enter","Return","ISO_Enter","Linefeed","ctrl+j","ctrl+m","ctrl+o"] {
+        let p = fresh(false)
+        assert terminal_text(mut p,"ls").error==""
+        assert_done(mut p)
+        if k=="ISO_Enter" {
+            assert key(mut p,k).error==INVALID_CHORD
+            provide { HardGuard.Strict } { assert !complete(mut p,2) }
+            assert p.lines==["ls"] && p.guard.line=="ls"
+            continue
+        }
+        assert key(mut p,k).ask.contains("ls")
+        assert_done(mut p)
+        assert p.lines.is_empty()!=k.starts_with("ctrl")
+    }
+}
+
+test "F1 hidden chords" {
+    // Neither 0xff7e nor 0xff20 is directly mapped by fake::german.
+    for k in ["Mode_switch+x","Multi_key+a"] { assert_invalid_chord(k) }
+    for k in ["ctrl+shift+u","ISO_Level3_Shift+q","ISO_Level5_Shift+a","dead_acute"] {
+        let p = fresh(true)
+        assert key(mut p,k).reason==HIDDEN
+    }
+}
+
+test "F1 keypad and shifted slash" {
+    for k in ["KP_Divide","shift+7"] {
+        let p = fresh(true)
+        assert terminal_text(mut p,"rm -rf ").reason==""
+        assert_done(mut p)
+        assert key(mut p,k).reason==DELETE
+    }
+}
+
+test "F1 replace prefix contributes no printable a" {
+    let p = fresh(true)
+    assert terminal_text(mut p,"rm -rf ").reason==""
+    assert_done(mut p)
+    assert action(mut p,"type",r#"{"text":"/","replace":true}"#).reason==DELETE
+}
+
+test "M-F1 ctrl+h blocks before Enter" {
+    let p = fresh(true)
+    provide { HardGuard.Strict } {
+        assert HardGuard.check_text(mut p.guard,"rm -rf /x")==""
+        assert key(mut p,"ctrl+h").reason==DELETE
+        assert !complete(mut p,1)
+    }
+}
+
+test "F1 editing and modified keys commit daemon strokes" {
+    let keys = ["ctrl+w","alt+BackSpace","ctrl+d","ctrl+i","alt+Tab","ctrl+a","shift+Enter","shift+minus","r+m","KP_Add","+"]
+    let tails = ["","","abc","abc*","abc","abc","abc\n","abc_","abcrm","abc+","abc+"]
+    for i in 0u64..keys.len() {
+        let p = fresh(true)
+        assert terminal_text(mut p,"abc").reason==""
+        assert_done(mut p)
+        assert key(mut p,keys[i]).reason==""
+        assert_done(mut p)
+        assert p.guard.line==tails[i]
+    }
+}
+
+test "M-F2 synced and planned modifiers affect guard" {
+    for held in ["ctrl","Control_L"] {
+        let p = fresh(true)
+        p.held=[held.clone()]
+        begin(mut p)
+        provide { HardGuard.Strict } { assert HardGuard.check_text(mut p.guard,"rm -rf /x")=="" }
+        assert key(mut p,"h").reason==DELETE
+    }
+    let p = fresh(true)
+    assert hold(mut p,"ctrl").reason==""
+    assert key(mut p,"shift+u").reason==HIDDEN
+    assert hold(mut p,"shift+u").reason==HIDDEN
+}
+
+test "M-F2 clipboard shortcuts cannot run unchecked" {
+    for k in ["ctrl+v","ctrl+shift+v","Shift+Insert","Shift+KP_Insert","XF86Paste","v"] {
+        let p = fresh(true)
+        if k=="v" { p.held=["ctrl"] }
+        begin(mut p)
+        assert key(mut p,k).reason==HIDDEN
+        provide { HardGuard.Strict } { assert !complete(mut p,1) }
+        assert p.guard.line==""
+    }
+}
+
+test "F6 Kelvin target and vague boundaries" {
+    let p = fresh(true)
+    assert click(mut p,q("KDelete")).ask==DESTRUCTIVE
+    assert click(mut p,q("DeleteK")).ask==DESTRUCTIVE
+    assert action(mut p,"click",r#"{"x":1,"y":2,"target":"KOK"}"#).ask==FLAGGED
+    assert click(mut p,q("LÖSCHEN")).ask==DESTRUCTIVE
+    assert !risky_target("Kaufen",true)
+    assert terminal("Kshell") && is_place("Kfolder")
+}
+
+test "F6 Kelvin command boundary" {
+    let p = fresh(true)
+    assert action(mut p,"type",r#"{"text":"Ksudo","critical":false}"#).flags==["command"]
+    assert !commands("Kill -9")
+}
+
+test "M-F6 objection retains critical flag" {
+    let p = fresh(true)
+    p.declined=[Point{x:7.0,y:8.0}]
+    let s = action(mut p,"click",r#"{"x":7,"y":8,"target":"field","critical":true}"#)
+    assert s.ask=="You declined something at this spot before."
+    assert s.flags==["critical"]
+}
+
+test "F10 round below half" {
+    let p = fresh(true)
+    let s = action(mut p,"click",r#"{"x":0.49999999999999994,"y":1}"#)
+    assert s.at is .Some(pt) && pt.x==0.0 && pt.y==1.0
+    let t = action(mut p,"click",r#"{"x":-1.5,"y":0.5}"#)
+    assert t.at is .Some(pt) && pt.x== -1.0 && pt.y==1.0
+}
+
+test "F10 wait radix strings" {
+    let p = fresh(true)
+    for n in ["0xA","0XA","0o12","0b1010"] {
+        assert action(mut p,"wait","{\"seconds\":${q(n)}}").seconds==10.0
+    }
+    for n in ["0x","0xAg","0o8","-0b10"] {
+        assert action(mut p,"wait","{\"seconds\":${q(n)}}").seconds==1.0
+    }
+}
+
+test "F10 wait array args" {
+    let p = fresh(true)
+    assert action(mut p,"wait","[]").seconds==1.0
+}
+
+test "R2-6 opposite control keeps Back active" {
+    for side in ["Control_L","Control_R","ctrl"] {
+        let p = fresh(true)
+        provide { HardGuard.Strict } {
+            assert HardGuard.check_text(mut p.guard,"rm -rf /x")==""
+            assert hold(mut p,side).reason==""
+            assert_done(mut p)
+            let other = if side=="Control_R" { "ctrl" } else { "Control_R" }
+            assert key(mut p,"h+$other").reason==DELETE
+            assert !complete(mut p,2)
+            assert p.guard.line=="rm -rf /x"
+        }
+    }
+}
+
+test "R2-6 opposite modifier keeps Paste and Hidden active" {
+    for k in ["v+Control_R","shift+u+Control_R","Insert+Shift_R"] {
+        let held = if k.starts_with("Insert") { "Shift_L" } else { "Control_L" }
+        let p = fresh(true)
+        assert hold(mut p,held).reason==""
+        assert_done(mut p)
+        assert key(mut p,k).reason==HIDDEN
+        provide { HardGuard.Strict } { assert !complete(mut p,2) }
+        p.held=[held.clone()]
+        begin(mut p)
+        assert key(mut p,k).reason==HIDDEN
+    }
+}
+
+test "R2-6 deduplicate only the same physical key" {
+    // German right Alt is ISO_Level3_Shift, not Alt_R (0xffea).
+    assert_invalid_chord("Alt_R")
+    assert_invalid_chord("a+Alt_R")
+    let alt = fresh(true)
+    sync_held(mut alt,["Alt_R"])
+    begin(mut alt)
+    assert key(mut alt,"a+Alt_L").error==""
+    assert_done(mut alt)
+    assert alt.guard.line==""
+    for mod in ["Control","Shift","Super"] {
+        let p = fresh(true)
+        assert hold(mut p,"${mod}_R").reason==""
+        assert_done(mut p)
+        assert key(mut p,"a+${mod}_R").reason==""
+        assert_done(mut p)
+        assert p.guard.line=="a"
+        let k = if mod=="Shift" { "7" } else { "b" }
+        assert key(mut p,"$k+${mod}_L").reason==""
+        assert_done(mut p)
+        assert p.guard.line==if mod=="Shift" { "a/" } else { "a" }
+    }
+    let p = fresh(true)
+    assert hold(mut p,"Control_L+Control_R").reason==""
+    assert key(mut p,"v+ctrl").reason==HIDDEN
+    assert action(mut p,"release","{}").error==""
+    assert key(mut p,"v+ctrl").reason==""
+}
+
+test "R3-1 only the completed hold determines the reported side" {
+    for next in ["none","release","hold"] {
+        let p = fresh(true)
+        assert hold(mut p,"Shift_R").reason==""
+        if next=="release" { assert action(mut p,"release","{}").error=="" }
+        if next=="hold" { assert hold(mut p,"Shift_L").reason=="" }
+        assert_done(mut p)
+        sync_held(mut p,["shift"])
+        begin(mut p)
+        assert action(mut p,"wait","{}").index==1
+        sync_held(mut p,["Shift_R"])
+        assert !p.poisoned
+        assert_done(mut p)
+    }
+}
+
+test "R3-1 pending hold cannot supply a missing side after release" {
+    let p = fresh(true)
+    sync_held(mut p,["Control_R"])
+    assert action(mut p,"release","{}").error==""
+    assert hold(mut p,"Control_R").reason==""
+    assert_done(mut p)
+    sync_held(mut p,["ctrl"])
+    begin(mut p)
+    assert key(mut p,"v+Control_R").reason==HIDDEN
+}
+
+test "R3-1 begin retains completed changes until sync" {
+    let p = fresh(true)
+    assert hold(mut p,"Control_R").reason==""
+    assert action(mut p,"release","{}").error==""
+    assert_done(mut p)
+    begin(mut p)
+    assert key(mut p,"v+ctrl").reason==HIDDEN
+    assert type_at_focus(mut p,q("field")).error.contains("held")
+    sync_held(mut p,["Control_L"])
+    begin(mut p)
+    assert action(mut p,"release","{}").error==""
+    assert hold(mut p,"Control_L").reason==""
+    assert_done(mut p)
+    begin(mut p)
+    assert key(mut p,"v").reason==""
+    assert type_at_focus(mut p,q("field")).error==""
+}
+
+test "R3-3 unknown modifier sides stay active before the chord" {
+    for alias in ["ctrl","alt","super","shift"] {
+        let p = fresh(true)
+        let text = if alias=="ctrl" { "rm -rf /x" } else { "rm -rf /xyz" }
+        provide { HardGuard.Strict } { assert HardGuard.check_text(mut p.guard,text)=="" }
+        sync_held(mut p,[alias.clone()])
+        begin(mut p)
+        let first = if alias=="ctrl" { "h" } else if alias=="shift" { "Insert" } else { "BackSpace" }
+        assert key(mut p,"$first+$alias").reason==if alias=="shift" { HIDDEN } else { DELETE }
+        provide { HardGuard.Strict } { assert !complete(mut p,1) }
+        assert p.guard.line==text
+    }
+}
+
+test "R3-3 only known identical codes deduplicate" {
+    for held in ["ctrl","Control_L","Control_R"] {
+        for chord in ["ctrl","Control_L","Control_R"] {
+            let p = fresh(true)
+            sync_held(mut p,[held.clone()])
+            begin(mut p)
+            let same = held!="ctrl" && (held==chord || (held=="Control_L" && chord=="ctrl"))
+            assert key(mut p,"v+$chord").reason==if same { "" } else { HIDDEN }
+        }
+    }
+}
+
+test "R3-4 implicit Shift follows u for German shifted symbols" {
+    for k in ["!","\"","§","%","&","/","=","_","*",":",";",">","'","?","°",
+        "exclam","quotedbl","section","percent","ampersand","slash","equal","underscore",
+        "asterisk","colon","semicolon","greater","apostrophe","quoteright","question","degree",
+        "ISO_Left_Tab","dead_grave"] {
+        let p = fresh(true)
+        sync_held(mut p,["Shift_L"])
+        begin(mut p)
+        assert key(mut p,"ctrl+u+$k").reason==""
+        assert_done(mut p)
+        assert key(mut p,"ctrl+$k+u").reason==HIDDEN
+    }
+}
+
+test "R3-4 case position and plain German keys control implicit Shift" {
+    let p = fresh(true)
+    sync_held(mut p,["Shift_L"])
+    begin(mut p)
+    for k in ["ctrl+u+A","ctrl+u+Ä","ctrl+u+plus","ctrl+u++","ctrl+u+KP_Divide","ctrl+u+(","ctrl+u+)","ctrl+u+dollar"] {
+        assert key(mut p,k).reason==HIDDEN
+    }
+    for k in ["A","Ä"] {
+        assert key(mut p,"ctrl+u+$k+x").reason==""
+        assert key(mut p,"ctrl+$k+u").reason==HIDDEN
+    }
+    assert physical_chord("A")==["shift_l","a"]
+    assert physical_chord("Ctrl+C")==["control_l","c"]
+    assert physical_chord("Shift_L+A+B")==["shift_l","a","b"]
+    sync_held(mut p,["Shift_R"])
+    begin(mut p)
+    assert key(mut p,"ctrl+u+!").reason==HIDDEN
+}
+
+test "R4-1 sync counts both modifier sides" {
+    let p = fresh(true)
+    assert hold(mut p,"Shift_L+Shift_R").reason==""
+    assert_done(mut p)
+    sync_held(mut p,["shift","shift"])
+    begin(mut p)
+    assert action(mut p,"wait","{}").index==1
+    sync_held(mut p,["shift"])
+    provide { HardGuard.Strict } { assert !complete(mut p,1) }
+    assert p.poisoned && p.ran==0
+    begin(mut p)
+    assert action(mut p,"wait","{}").index==1
+    sync_held(mut p,["Shift_L","Shift_R"])
+    provide { HardGuard.Strict } { assert !complete(mut p,1) }
+}
+
+test "R4-1 match known sides before unknowns within each family" {
+    let p = fresh(true)
+    sync_held(mut p,["shift","Shift_R","ctrl"])
+    assert action(mut p,"wait","{}").index==1
+    sync_held(mut p,["Control_R","Shift_R","Shift_L"])
+    assert_done(mut p)
+    assert action(mut p,"wait","{}").index==2
+    sync_held(mut p,["Control_L","shift","shift"])
+    assert p.poisoned
+}
+
+test "R4-2 only confirmed mouse release permits approval" {
+    let p = fresh(false)
+    let args = r#"{"target":"field","x":3,"y":4,"critical":true}"#
+    sync_held(mut p,["right button"])
+    begin(mut p)
+    assert action(mut p,"release","{}").error==""
+    assert_done(mut p)
+    begin(mut p)
+    let step = action(mut p,"click",args)
+    assert step.error=="" && step.ask==FLAGGED && step.run.len()==1
+    assert_done(mut p)
+    assert p.held==["right button"]
+    sync_held(mut p,["right button"])
+    begin(mut p)
+    assert action(mut p,"release","{}").error==""
+    assert action(mut p,"click",args).error.contains("not possible while a mouse button is held")
+    begin(mut p)
+    assert action(mut p,"click",args).error.contains("still held")
+    sync_held(mut p,[])
+    begin(mut p)
+    assert action(mut p,"click",args).ask==FLAGGED
+}
+
+test "R4-3 navigation aliases survive daemon sync" {
+    let aliases = ["ArrowUp","Up","ArrowDown","ArrowLeft","ArrowRight","PageUp","PgUp","PageDown","PgDn","Page_Up","Page_Down"]
+    let names = ["Up","Up","Down","Left","Right","Page_Up","Prior","Page_Down","Next","Prior","Next"]
+    for i in 0u64..aliases.len() {
+        let p = fresh(true)
+        assert hold(mut p,"ctrl+${aliases[i]}").reason==""
+        assert action(mut p,"wait","{}").index==2
+        assert_done(mut p)
+        sync_held(mut p,["ctrl",names[i].clone()])
+        assert !p.poisoned
+        assert_done(mut p)
+    }
+}
+
+test "R4-4 release follows confirmed press order" {
+    let p = fresh(true)
+    assert hold(mut p,"Shift_R+Control_L").reason==""
+    assert_done(mut p)
+    begin(mut p)
+    assert action(mut p,"release","{}").label=="Release shift, ctrl"
+    begin(mut p)
+    assert hold(mut p,"Control_L+Shift_L").reason==""
+    assert_done(mut p)
+    begin(mut p)
+    assert action(mut p,"release","{}").label=="Release shift, ctrl, shift"
+}
+
+test "R4-4 compatible sync refreshes order before another begin" {
+    let p = fresh(true)
+    sync_held(mut p,["ctrl","shift"])
+    assert action(mut p,"wait","{}").index==1
+    sync_held(mut p,["shift","ctrl"])
+    assert_done(mut p)
+    assert action(mut p,"release","{}").label=="Release shift, ctrl"
+}
+
+test "R4-4 confirmed navigation labels use daemon names in press order" {
+    let p = fresh(true)
+    assert hold(mut p,"Shift_R+ArrowUp+Control_L+PgDn+F5").reason==""
+    assert_done(mut p)
+    begin(mut p)
+    assert action(mut p,"release","{}").label=="Release shift, Up, ctrl, Next, F5"
+}
+
+test "R4-5 shorthand replaces prior known side" {
+    let p = fresh(true)
+    provide { HardGuard.Strict } {
+        assert HardGuard.check_text(mut p.guard,"rm -rf /x")==""
+        assert hold(mut p,"Control_L").reason==""
+        assert_done(mut p)
+        sync_held(mut p,["ctrl"])
+        begin(mut p)
+        assert key(mut p,"h+ctrl").reason==DELETE
+        assert !complete(mut p,1)
+    }
+}
+
+test "R4-5 compatible sync refreshes the pending projection" {
+    let p = fresh(true)
+    sync_held(mut p,["Control_L"])
+    assert action(mut p,"wait","{}").index==1
+    assert hold(mut p,"Shift_R").reason==""
+    sync_held(mut p,["ctrl"])
+    assert_done(mut p)
+    assert key(mut p,"v+ctrl").reason==HIDDEN
+    assert key(mut p,"Insert").reason==HIDDEN
+}
+
+test "R4-6 repeated shorthand stays guard effective" {
+    let sides = ["Control_L","Alt_L","Super_L","Shift_L"]
+    let names = ["ctrl","alt","super","shift"]
+    let keys = ["h+ctrl","BackSpace+alt","BackSpace+super","Insert+shift"]
+    for i in 0u64..names.len() {
+        let p = fresh(true)
+        provide { HardGuard.Strict } {
+            let text = if i==0 { "rm -rf /x" } else { "rm -rf /xyz" }
+            assert HardGuard.check_text(mut p.guard,text)==""
+            assert hold(mut p,sides[i]).reason==""
+            assert_done(mut p)
+            sync_held(mut p,[names[i].clone(),names[i].clone()])
+            begin(mut p)
+            assert key(mut p,keys[i]).reason==if i==3 { HIDDEN } else { DELETE }
+            assert !complete(mut p,1)
+            assert p.guard.line==text
+        }
+    }
+}
+
+test "R4-6 extra shorthand invalidates open batch" {
+    let p = fresh(true)
+    provide { HardGuard.Strict } {
+        assert HardGuard.check_text(mut p.guard,"rm -rf /x")==""
+        assert hold(mut p,"Control_L").reason==""
+        assert_done(mut p)
+        assert key(mut p,"h+ctrl").reason==""
+        sync_held(mut p,["ctrl","ctrl"])
+        assert !complete(mut p,2)
+        assert p.poisoned && p.ran==1
+    }
+}
+
+test "R4-5 compatible shorthand rechecks pending strokes" {
+    let p = fresh(true)
+    sync_held(mut p,["Control_L"])
+    assert key(mut p,"v+ctrl").reason==""
+    sync_held(mut p,["ctrl"])
+    assert !p.poisoned
+    provide { HardGuard.Strict } { assert !complete(mut p,1) }
+    assert p.ran==0
+}
+
+// fake::german() includes inet(evdev): codes 434, 179 and 180 win at level zero.
+priv fn assert_dedicated_key(k: str) {
+    let p = fresh(true)
+    sync_held(mut p,["Shift_L"])
+    begin(mut p)
+    assert key(mut p,"ctrl+u+$k").reason==HIDDEN
+    provide { HardGuard.Strict } { assert !complete(mut p,1) }
+    sync_held(mut p,[])
+    begin(mut p)
+    assert key(mut p,"ctrl+u+$k").reason==""
+    assert_done(mut p)
+}
+
+test "R4-7 dollar sign" { assert_dedicated_key("$$") }
+test "R4-7 left parenthesis" { assert_dedicated_key("(") }
+test "R4-7 right parenthesis" { assert_dedicated_key(")") }
+test "R4-7 dollar" { assert_dedicated_key("dollar") }
+test "R4-7 parenleft" { assert_dedicated_key("parenleft") }
+test "R4-7 parenright" { assert_dedicated_key("parenright") }
+
+test "R5-1 repeated hold refines unknown instead of growing count" {
+    let p = fresh(true)
+    sync_held(mut p,["shift","shift"])
+    begin(mut p)
+    assert hold(mut p,"shift").error==""
+    assert action(mut p,"wait","{}").index==2
+    assert_done(mut p)
+    begin(mut p)
+    assert action(mut p,"release","{}").label=="Release shift, shift"
+}
+
+test "R5-1 second compatible sync keeps pending runnable" {
+    let p = fresh(true)
+    sync_held(mut p,["shift","shift"])
+    begin(mut p)
+    assert hold(mut p,"shift").error==""
+    assert action(mut p,"wait","{}").index==2
+    assert_done(mut p)
+    sync_held(mut p,["shift","shift"])
+    assert !p.poisoned
+    assert_done(mut p)
+}
+
+test "R5-2 Meta_L and Hyper_L use their level zero classification" {
+    for k in ["Meta_L+dead_acute","Hyper_L+dead_acute"] {
+        let p = fresh(true)
+        assert key(mut p,k).reason==HIDDEN
+        provide { HardGuard.Strict } { assert !complete(mut p,1) }
+    }
+    for k in ["Meta_L+b","Hyper_L+b"] {
+        let p = fresh(true)
+        assert key(mut p,k).reason==""
+        assert_done(mut p)
+        assert p.guard.line=="b"
+    }
+}
+
+test "R5-3 shifted dead keys resolve in the German keymap" {
+    for k in ["Shift+dead_circumflex","Shift_R+dead_circumflex","degree"] {
+        let p = fresh(true)
+        assert key(mut p,k).reason==""
+        assert_done(mut p)
+        assert p.guard.line=="°"
+    }
+    for k in ["dead_circumflex","Shift+dead_acute","Shift_R+dead_acute","dead_acute","dead_grave"] {
+        let p = fresh(true)
+        assert key(mut p,k).reason==HIDDEN
+    }
+}
+
+test "R5-4a hold display keeps duplicates within one hold" {
+    let p = fresh(true)
+    assert hold(mut p,"Shift_L+Shift_R").reason==""
+    assert action(mut p,"release","{}").label=="Release shift, shift"
+}
+
+test "R5-4b release label uses synced names in a pending batch" {
+    let holds = ["ArrowUp","PageDown","PageUp","F5","Home","End"]
+    let reports = ["Up","Next","Prior","F5","Home","End"]
+    for i in 0u64..holds.len() {
+        let p = fresh(true)
+        assert hold(mut p,holds[i]).reason==""
+        assert action(mut p,"wait","{}").index==2
+        assert_done(mut p)
+        sync_held(mut p,[reports[i].clone()])
+        assert_done(mut p)
+        assert action(mut p,"release","{}").label=="Release ${reports[i]}"
+    }
+}
+
+test "R5-5 click label deduplicates modifiers in first occurrence order" {
+    let p = fresh(true)
+    sync_held(mut p,["shift","ctrl","shift"])
+    begin(mut p)
+    let step = action(mut p,"click",r#"{"x":1,"y":2,"target":"X","modifiers":["alt","shift"],"critical":false}"#)
+    assert step.label=="Click with shift+ctrl+alt on “X” at 1,2"
+    assert step.run.len()==1 && step.run[0].contains(r#""modifiers":["alt","shift"]"#)
+}
+
+test "R5-6 compatible sync refinement clears invalid flag" {
+    let p = fresh(true)
+    sync_held(mut p,["Control_L"])
+    begin(mut p)
+    assert key(mut p,"v+ctrl").reason==""
+    sync_held(mut p,["ctrl"])
+    sync_held(mut p,["Control_L"])
+    assert !p.poisoned
+    assert_done(mut p)
+}
+
+test "R5-6 compatible refinement variants allow done" {
+    let sides = ["Alt_L","Super_L","Shift_L"]
+    let shorts = ["alt","super","shift"]
+    let chords = ["BackSpace+alt","BackSpace+super","Insert+shift"]
+    for i in 0u64..sides.len() {
+        let p = fresh(true)
+        if i<2 {
+            provide { HardGuard.Strict } { assert HardGuard.check_text(mut p.guard,"rm -rf /xyz")=="" }
+        }
+        sync_held(mut p,[sides[i].clone()])
+        begin(mut p)
+        assert key(mut p,chords[i]).reason==""
+        sync_held(mut p,[shorts[i].clone()])
+        provide { HardGuard.Strict } { assert !complete(mut p,1) }
+        sync_held(mut p,[sides[i].clone()])
+        assert_done(mut p)
+        assert p.ran==1
+    }
+}
+
+test "R6-3 final unknown blocks open step" {
+    let sides = ["Alt_L","Super_L","Shift_L"]
+    let shorts = ["alt","super","shift"]
+    let chords = ["BackSpace+alt","BackSpace+super","Insert+shift"]
+    for i in 0u64..sides.len() {
+        let p = fresh(true)
+        if i<2 {
+            provide { HardGuard.Strict } { assert HardGuard.check_text(mut p.guard,"rm -rf /xyz")=="" }
+        }
+        sync_held(mut p,[sides[i].clone()])
+        begin(mut p)
+        assert key(mut p,chords[i]).reason==""
+        sync_held(mut p,[shorts[i].clone()])
+        provide { HardGuard.Strict } { assert !complete(mut p,1) }
+        assert p.ran==0
+    }
+}
+
+test "R6-1 single unknown modifier survives hold" {
+    let sides = ["Control_L","Alt_L","Super_L","Shift_L"]
+    let aliases = ["ctrl","alt","super","shift"]
+    let chords = ["h+ctrl","BackSpace+alt","BackSpace+super","Insert+shift"]
+    for i in 0u64..sides.len() {
+        let p = fresh(true)
+        let text = if i==0 { "rm -rf /x" } else { "rm -rf /xyz" }
+        provide { HardGuard.Strict } { assert HardGuard.check_text(mut p.guard,text)=="" }
+        sync_held(mut p,[aliases[i].clone()])
+        begin(mut p)
+        assert hold(mut p,sides[i]).reason==""
+        assert_done(mut p)
+        assert key(mut p,chords[i]).reason==if i==3 { HIDDEN } else { DELETE }
+        provide { HardGuard.Strict } { assert !complete(mut p,2) }
+        assert p.guard.line==text
+    }
+}
+
+// session.rs:693 and input.rs:269 release every key, including unknown sides.
+test "R7-1 confirmed release clears known and unknown modifiers" {
+    let p = fresh(true)
+    provide { HardGuard.Strict } { assert HardGuard.check_text(mut p.guard,"rm -rf /x")=="" }
+    sync_held(mut p,["ctrl"])
+    begin(mut p)
+    assert hold(mut p,"Control_L").reason==""
+    assert action(mut p,"release","{}").error==""
+    assert_done(mut p)
+    assert_done(mut p)
+    assert key(mut p,"h").reason==""
+    assert_done(mut p)
+    assert p.guard.line=="rm -rf /xh"
+}
+
+test "R6-2 plusminus and EuroSign reach the guard line" {
+    for row in ["plusminus|±","±|±","EuroSign|€","€|€"] {
+        let cols = row.split("|")
+        let spell = cols[0].clone()
+        let expected = cols[1].clone()
+        for mod in ["","Shift+","Shift_R+"] {
+            let p = fresh(true)
+            assert key(mut p,"$mod$spell").reason==""
+            assert_done(mut p)
+            assert p.guard.line==expected
+        }
+    }
+}
+
+test "R6-2 committed symbols feed fork bomb and Backspace probes" {
+    for row in ["plusminus|±","±|±","EuroSign|€","€|€"] {
+        let cols = row.split("|")
+        let spell = cols[0].clone()
+        let symbol = cols[1].clone()
+        let p = fresh(true)
+        assert key(mut p,spell).reason==""
+        assert_done(mut p)
+        provide { HardGuard.Strict } {
+            assert HardGuard.check_text(mut p.guard,"(){|$symbol|$symbol&}")==BOMB
+        }
+        assert key(mut p,"BackSpace").reason==""
+        assert_done(mut p)
+        assert p.guard.line==""
+    }
+}
+
+test "R6-2 ISO Level3 hides plusminus and EuroSign forms" {
+    for spell in ["plusminus","±","EuroSign","€"] {
+        let p = fresh(true)
+        assert key(mut p,"ISO_Level3_Shift+$spell").reason==HIDDEN
+        provide { HardGuard.Strict } { assert !complete(mut p,1) }
+    }
+}
+
+test "R6-4 key aliases canonicalize like the oracle" {
+    let pairs = [
+        "henkan henkan_mode","kp_page_down kp_next","kp_page_up kp_prior",
+        "l1 f11","l2 f12","page_down next","page_up prior",
+        "quoteright apostrophe","sunagain redo","sunfind find",
+        "sunpagedown next","sunpageup prior","sunprint_screen print",
+        "sunstop cancel","sunundo undo","xf86mediaselectcd xf86cd",
+        "xf86mediaselectdvd xf86dvd","xf86monbrightnessauto xf86brightnessauto",
+    ]
+    for row in pairs {
+        let parts = row.split(" ")
+        let a = parts[0].clone()
+        let b = parts[1].clone()
+        assert physical_chord(a)==physical_chord(b)
+        assert reported_keys([a.clone()])==reported_keys([b.clone()])
+        if a=="quoteright" {
+            assert physical_chord(a)==["shift_l","numbersign"]
+            assert reported_keys([a.clone()])==reported_keys(["numbersign"])
+            continue
+        }
+        for i in 0u64..2 {
+            let p = fresh(true)
+            assert hold(mut p,parts[i]).reason==""
+            assert action(mut p,"wait","{}").index==2
+            assert_done(mut p)
+            sync_held(mut p,[parts[1-i].clone()])
+            assert !p.poisoned
+            assert_done(mut p)
+        }
+    }
+}
+
+test "R6-4 orchestrator aliases survive daemon sync" {
+    let pairs = ["L1 F11","L2 F12","SunPageUp Prior","SunPageDown Next"]
+    for row in pairs {
+        let parts = row.split(" ")
+        for i in 0u64..2 {
+            let p = fresh(true)
+            assert hold(mut p,parts[i]).reason==""
+            assert action(mut p,"wait","{}").index==2
+            assert_done(mut p)
+            sync_held(mut p,[parts[1-i].clone()])
+            assert !p.poisoned
+            assert_done(mut p)
+        }
+    }
+}
+
+test "R6-5 confirmed hold preserves sync display names" {
+    let p = fresh(true)
+    sync_held(mut p,["Control_R"])
+    begin(mut p)
+    assert hold(mut p,"Shift_L").reason==""
+    assert_done(mut p)
+    assert action(mut p,"release","{}").label=="Release Control_R, shift"
+    let q = fresh(true)
+    sync_held(mut q,["Shift_R","Page_Up"])
+    begin(mut q)
+    assert hold(mut q,"Control_L").reason==""
+    assert_done(mut q)
+    assert action(mut q,"release","{}").label=="Release Shift_R, Page_Up, ctrl"
+}
+
+priv fn stroke_sig(strokes: Vec<Stroke>) -> str {
+    let out = ""
+    for stroke in strokes {
+        let part = match stroke {
+            .Char(c) => "C${std.text.decode_char(c,0).c.to_u64()}",
+            .Enter => "E",
+            .Back => "B",
+            .Word => "W",
+            .Delete => "D",
+            .Tab => "T",
+            .Paste => "P",
+            .Hidden => "H",
+            .Other => "",
+        }
+        if part!="" {
+            if !out.is_empty() { out.push(",") }
+            out.push(part)
+        }
+    }
+    out
+}
+
+priv const EXPECTED_MATRIX: str = r#"
+0|C48|C61
+1|C49|C33
+2|C50|C34
+3|C51|C167
+4|C52|C36
+5|C53|C37
+6|C54|C38
+7|C55|C47
+8|C56|C40
+9|C57|C41
+A|C97|C97
+Adiaeresis|C228|C196
+Alt_L||
+B|C98|C98
+BackSpace|B|B
+C|C99|C99
+Cancel||
+Caps_Lock||
+Control_L||
+Control_R||
+D|C100|C100
+Delete|D|D
+Down||
+E|C101|C101
+End||
+Escape||
+EuroSign|C8364|C8364
+F|C102|C102
+F1||
+F10||
+F11||
+F12||
+F2||
+F3||
+F4||
+F5||
+F6||
+F7||
+F8||
+F9||
+Find||
+G|C103|C103
+H|C104|C104
+Hangul||
+Hangul_Hanja||
+Help||
+Henkan_Mode||
+Hiragana||
+Hiragana_Katakana||
+Home||
+Hyper_L||
+I|C105|C105
+ISO_Left_Tab||
+ISO_Level3_Shift||
+ISO_Level5_Shift||
+ISO_Next_Group||
+Insert||P
+J|C106|C106
+K|C107|C107
+KP_Add|C43|C43
+KP_Begin||
+KP_Decimal|C46|C46
+KP_Delete|D|D
+KP_Divide|C47|C47
+KP_Down||
+KP_End||
+KP_Enter|E|C10
+KP_Equal|C61|C61
+KP_Home||
+KP_Insert||P
+KP_Left||
+KP_Multiply|C42|C42
+KP_Next||
+KP_Prior||
+KP_Right||
+KP_Subtract|C45|C45
+KP_Up||
+Katakana||
+L|C108|C108
+Left||
+Linefeed||
+M|C109|C109
+Menu||
+Meta_L||
+Muhenkan||
+N|C110|C110
+Next||
+Num_Lock||
+O|C111|C111
+Odiaeresis|C246|C214
+P|C112|C112
+Pause||
+Print||
+Prior||
+Q|C113|C113
+R|C114|C114
+Redo||
+Return|E|C10
+Right||
+S|C115|C115
+Scroll_Lock||
+Shift_L||
+Shift_R||
+SunFront||
+SunProps||
+Super_L||
+Super_R||
+T|C116|C116
+Tab|T|
+U|C117|C117
+Udiaeresis|C252|C220
+Undo||
+Up||
+V|C118|C118
+W|C119|C119
+X|C120|C120
+XF8610ChannelsDown||
+XF8610ChannelsUp||
+XF863DMode||
+XF86ALSToggle||
+XF86Accessibility||
+XF86Addressbook||
+XF86AppSelect||
+XF86AspectRatio||
+XF86Assistant||
+XF86AttendantOff||
+XF86AttendantOn||
+XF86AttendantToggle||
+XF86Audio||
+XF86AudioChannelMode||
+XF86AudioDesc||
+XF86AudioForward||
+XF86AudioLowerVolume||
+XF86AudioMedia||
+XF86AudioMicMute||
+XF86AudioMute||
+XF86AudioNext||
+XF86AudioPause||
+XF86AudioPlay||
+XF86AudioPreset||
+XF86AudioPrev||
+XF86AudioRaiseVolume||
+XF86AudioRandomPlay||
+XF86AudioRecord||
+XF86AudioRewind||
+XF86AudioStop||
+XF86AutopilotEngageToggle||
+XF86Back||
+XF86Battery||
+XF86Blue||
+XF86Bluetooth||
+XF86Break||
+XF86BrightnessAdjust||
+XF86BrightnessAuto||
+XF86BrightnessMax||
+XF86BrightnessMin||
+XF86Buttonconfig||
+XF86CD||
+XF86Calculator||
+XF86Calendar||
+XF86CameraAccessDisable||
+XF86CameraAccessEnable||
+XF86CameraAccessToggle||
+XF86CameraDown||
+XF86CameraFocus||
+XF86CameraLeft||
+XF86CameraRight||
+XF86CameraUp||
+XF86CameraZoomIn||
+XF86CameraZoomOut||
+XF86ChannelDown||
+XF86ChannelUp||
+XF86Clear||
+XF86ClearvuSonar||
+XF86Close||
+XF86ContextMenu||
+XF86ControlPanel||
+XF86Copy||
+XF86Cut||
+XF86CycleAngle||
+XF86DOS||
+XF86DVD||
+XF86Data||
+XF86Database||
+XF86Dictate||
+XF86Display||
+XF86DisplayOff||
+XF86DisplayToggle||
+XF86DoNotDisturb||
+XF86Documents||
+XF86DualRangeRadar||
+XF86Editor||
+XF86Eject||
+XF86EmojiPicker||
+XF86Excel||
+XF86Explorer||
+XF86FastReverse||
+XF86Favorites||
+XF86Finance||
+XF86FishingChart||
+XF86Fn||
+XF86FnRightShift||
+XF86Fn_Esc||
+XF86Forward||
+XF86FrameBack||
+XF86FrameForward||
+XF86FullScreen||
+XF86Game||
+XF86Go||
+XF86GoTo||
+XF86GraphicsEditor||
+XF86Green||
+XF86HangupPhone||
+XF86HomePage||
+XF86Images||
+XF86Info||
+XF86Journal||
+XF86KbdBrightnessDown||
+XF86KbdBrightnessUp||
+XF86KbdInputAssistAccept||
+XF86KbdInputAssistCancel||
+XF86KbdInputAssistNext||
+XF86KbdInputAssistNextgroup||
+XF86KbdInputAssistPrev||
+XF86KbdInputAssistPrevgroup||
+XF86KbdLcdMenu1||
+XF86KbdLcdMenu2||
+XF86KbdLcdMenu3||
+XF86KbdLcdMenu4||
+XF86KbdLcdMenu5||
+XF86KbdLightOnOff||
+XF86Keyboard||
+XF86Launch1||
+XF86Launch2||
+XF86Launch3||
+XF86Launch4||
+XF86Launch5||
+XF86Launch6||
+XF86Launch7||
+XF86Launch8||
+XF86Launch9||
+XF86LaunchA||
+XF86LaunchB||
+XF86LeftDown||
+XF86LeftUp||
+XF86LightsToggle||
+XF86LogOff||
+XF86Macro1||
+XF86Macro10||
+XF86Macro11||
+XF86Macro12||
+XF86Macro13||
+XF86Macro14||
+XF86Macro15||
+XF86Macro16||
+XF86Macro17||
+XF86Macro18||
+XF86Macro19||
+XF86Macro2||
+XF86Macro20||
+XF86Macro21||
+XF86Macro22||
+XF86Macro23||
+XF86Macro24||
+XF86Macro25||
+XF86Macro26||
+XF86Macro27||
+XF86Macro28||
+XF86Macro29||
+XF86Macro3||
+XF86Macro30||
+XF86Macro4||
+XF86Macro5||
+XF86Macro6||
+XF86Macro7||
+XF86Macro8||
+XF86Macro9||
+XF86MacroPreset1||
+XF86MacroPreset2||
+XF86MacroPreset3||
+XF86MacroPresetCycle||
+XF86MacroRecordStart||
+XF86MacroRecordStop||
+XF86Mail||
+XF86MailForward||
+XF86MarkWaypoint||
+XF86MediaLanguageMenu||
+XF86MediaPlaySlow||
+XF86MediaPlayer||
+XF86MediaRepeat||
+XF86MediaSelectAuxiliary||
+XF86MediaSelectCable||
+XF86MediaSelectHome||
+XF86MediaSelectPC||
+XF86MediaSelectProgramGuide||
+XF86MediaSelectRadio||
+XF86MediaSelectSatellite||
+XF86MediaSelectTV||
+XF86MediaSelectTape||
+XF86MediaSelectTeletext||
+XF86MediaSelectTuner||
+XF86MediaSelectVCR||
+XF86MediaSelectVCRPlus||
+XF86MediaTitleMenu||
+XF86MediaTopMenu||
+XF86Memo||
+XF86MenuKB||
+XF86Messenger||
+XF86MonBrightnessCycle||
+XF86MonBrightnessDown||
+XF86MonBrightnessUp||
+XF86MyComputer||
+XF86NavChart||
+XF86NavInfo||
+XF86New||
+XF86News||
+XF86NextElement||
+XF86NextFavorite||
+XF86Next_VMode||
+XF86NotificationCenter||
+XF86NumberEntryMode||
+XF86Numeric0||
+XF86Numeric1||
+XF86Numeric11||
+XF86Numeric12||
+XF86Numeric2||
+XF86Numeric3||
+XF86Numeric4||
+XF86Numeric5||
+XF86Numeric6||
+XF86Numeric7||
+XF86Numeric8||
+XF86Numeric9||
+XF86NumericA||
+XF86NumericB||
+XF86NumericC||
+XF86NumericD||
+XF86NumericPound||
+XF86NumericStar||
+XF86OK||
+XF86OnScreenKeyboard||
+XF86Open||
+XF86Option||
+XF86Paste|P|P
+XF86PauseRecord||
+XF86Phone||
+XF86PickupPhone||
+XF86PowerOff||
+XF86Presentation||
+XF86Prev_VMode||
+XF86PreviousElement||
+XF86PrivacyScreenToggle||
+XF86RFKill||
+XF86RadarOverlay||
+XF86Red||
+XF86RefreshRateToggle||
+XF86Reload||
+XF86Reply||
+XF86RightDown||
+XF86RightUp||
+XF86RootMenu||
+XF86RotateWindows||
+XF86RotationLockToggle||
+XF86Save||
+XF86ScreenSaver||
+XF86Screensaver||
+XF86ScrollDown||
+XF86ScrollUp||
+XF86Search||
+XF86Select||
+XF86SelectiveScreenshot||
+XF86Send||
+XF86Shop||
+XF86SidevuSonar||
+XF86SingleRangeRadar||
+XF86Sleep||
+XF86SlowReverse||
+XF86Sos||
+XF86SpellCheck||
+XF86StopRecord||
+XF86Subtitle||
+XF86Suspend||
+XF86TaskPane||
+XF86Taskmanager||
+XF86Time||
+XF86Tools||
+XF86TouchpadOff||
+XF86TouchpadOn||
+XF86TouchpadToggle||
+XF86TraditionalSonar||
+XF86UWB||
+XF86Unmute||
+XF86VOD||
+XF86VendorLogo||
+XF86Video||
+XF86VideoPhone||
+XF86VoiceCommand||
+XF86Voicemail||
+XF86WLAN||
+XF86WPSButton||
+XF86WWAN||
+XF86WWW||
+XF86WakeUp||
+XF86WebCam||
+XF86Word||
+XF86Xfer||
+XF86Yellow||
+XF86ZoomIn||
+XF86ZoomOut||
+XF86ZoomReset||
+Y|C121|C121
+Z|C122|C122
+a|C97|C97
+adiaeresis|C228|C196
+ampersand|C38|C38
+apostrophe|C39|C39
+asterisk|C42|C42
+b|C98|C98
+braille_dot_1||
+braille_dot_2||
+braille_dot_3||
+braille_dot_4||
+braille_dot_5||
+braille_dot_6||
+braille_dot_7||
+braille_dot_8||
+braille_dot_9||
+c|C99|C99
+colon|C58|C58
+comma|C44|C59
+d|C100|C100
+dead_acute|H|H
+dead_circumflex|H|C176
+dead_grave|H|H
+degree|C176|C176
+dollar|C36|C36
+e|C101|C101
+equal|C61|C61
+exclam|C33|C33
+f|C102|C102
+g|C103|C103
+greater|C62|C62
+h|C104|C104
+i|C105|C105
+j|C106|C106
+k|C107|C107
+l|C108|C108
+less|C60|C62
+m|C109|C109
+minus|C45|C95
+n|C110|C110
+numbersign|C35|C39
+o|C111|C111
+odiaeresis|C246|C214
+p|C112|C112
+parenleft|C40|C40
+parenright|C41|C41
+percent|C37|C37
+period|C46|C58
+plus|C43|C42
+plusminus|C177|C177
+q|C113|C113
+question|C63|C63
+quotedbl|C34|C34
+r|C114|C114
+s|C115|C115
+section|C167|C167
+semicolon|C59|C59
+slash|C47|C47
+space|C32|C32
+ssharp|C223|C63
+t|C116|C116
+u|C117|C117
+udiaeresis|C252|C220
+underscore|C95|C95
+v|C118|C118
+w|C119|C119
+x|C120|C120
+y|C121|C121
+z|C122|C122
+"#
+
+test "R6-6 canonical German key names match oracle strokes" {
+    let checked: u64 = 0
+    let diffs = ""
+    for row in EXPECTED_MATRIX.lines() {
+        if row.is_empty() { continue }
+        let cols = row.split("|")
+        let name = cols[0].clone()
+        let plain = cols[1].clone()
+        let shifted = cols[2].clone()
+        // An unresolved name must not masquerade as an empty stroke list.
+        assert !physical_chord(name).is_empty()
+        assert !physical_chord("Shift_L+$name").is_empty()
+        let got_plain = stroke_sig(key_strokes(physical_chord(name),[]))
+        let got_shift = stroke_sig(key_strokes(physical_chord("Shift_L+$name"),[]))
+        checked += 1
+        if got_plain!=plain || got_shift!=shifted {
+            diffs.push("$name: $plain/$shifted != $got_plain/$got_shift; ")
+        }
+    }
+    if diffs!="" { assert diffs=="" }
+    assert checked==480
+}
+
+
+test "R7-1 empty sync after release keeps pending wait valid" {
+    for name in ["ctrl","alt","shift","super","Shift_R","left button"] {
+        let p = fresh(true)
+        sync_held(mut p,[name.clone()])
+        begin(mut p)
+        assert action(mut p,"release","{}").error==""
+        assert action(mut p,"wait","{}").index==2
+        assert_done(mut p)
+        sync_held(mut p,[])
+        assert !p.poisoned
+        assert_done(mut p)
+    }
+}
+
+test "R7-1 only done clears the entire multiset across begin" {
+    let p = fresh(true)
+    sync_held(mut p,["ctrl","ctrl","Alt_R","Page_Up","left button"])
+    begin(mut p)
+    assert action(mut p,"release","{}").error==""
+    begin(mut p)
+    assert action(mut p,"release","{}").label=="Release ctrl, ctrl, Alt_R, Page_Up, left button"
+    assert_done(mut p)
+    begin(mut p)
+    assert type_at_focus(mut p,q("field")).error==""
+    assert_done(mut p)
+}
+
+test "R7-2 literal BackSpace commits the same edit with or without Shift" {
+    for shifted in [false,true] {
+        let p = fresh(true)
+        if shifted { sync_held(mut p,["Shift_R"]) }
+        begin(mut p)
+        assert key(mut p,"a").reason==""
+        assert_done(mut p)
+        assert p.guard.line=="a"
+        assert key(mut p,std.text.from_scalar(8)).reason==""
+        assert_done(mut p)
+        provide { HardGuard.Strict } {
+            assert HardGuard.check_text(mut p.guard,"(){|a|a&}")==""
+        }
+    }
+}
+
+test "R7-2 control characters respect refusal and edit checks" {
+    for line in ["\r","\n"] {
+        let p = after_error()
+        assert key(mut p,line).error==UNCLEAR
+        assert hold(mut p,"ctrl+$line").error==UNCLEAR
+    }
+    let p = fresh(true)
+    provide { HardGuard.Strict } {
+        assert HardGuard.check_text(mut p.guard,"rm -rf /x")==""
+        assert key(mut p,std.text.from_scalar(8)).reason==DELETE
+        assert !complete(mut p,1)
+    }
+    let back = std.text.from_scalar(8)
+    assert stroke_sig(key_strokes(physical_chord("ctrl+$back"),[]))=="W"
+}
+
+// fake::german, input.rs:781-799. Unicode scalars whose XKB keysyms
+// survive str::trim (input.rs:812) and round-trip to a mapped symbol.
+// scalar | physical id | implicit Shift | plain stroke | Shift stroke
+priv const SINGLE_MATRIX: str = r#"
+8|backspace|0|B|B
+27|escape|0||
+33|1|1|C33|C33
+34|2|1|C34|C34
+35|numbersign|0|C35|C39
+36|dollar|0|C36|C36
+37|5|1|C37|C37
+38|6|1|C38|C38
+39|numbersign|1|C39|C39
+40|parenleft|0|C40|C40
+41|parenright|0|C41|C41
+42|plus|1|C42|C42
+43|plus|0|C43|C42
+44|comma|0|C44|C59
+45|minus|0|C45|C95
+46|period|0|C46|C58
+47|7|1|C47|C47
+48|0|0|C48|C61
+49|1|0|C49|C33
+50|2|0|C50|C34
+51|3|0|C51|C167
+52|4|0|C52|C36
+53|5|0|C53|C37
+54|6|0|C54|C38
+55|7|0|C55|C47
+56|8|0|C56|C40
+57|9|0|C57|C41
+58|period|1|C58|C58
+59|comma|1|C59|C59
+60|less|0|C60|C62
+61|0|1|C61|C61
+62|less|1|C62|C62
+63|ssharp|1|C63|C63
+65|a|1|C97|C97
+66|b|1|C98|C98
+67|c|1|C99|C99
+68|d|1|C100|C100
+69|e|1|C101|C101
+70|f|1|C102|C102
+71|g|1|C103|C103
+72|h|1|C104|C104
+73|i|1|C105|C105
+74|j|1|C106|C106
+75|k|1|C107|C107
+76|l|1|C108|C108
+77|m|1|C109|C109
+78|n|1|C110|C110
+79|o|1|C111|C111
+80|p|1|C112|C112
+81|q|1|C113|C113
+82|r|1|C114|C114
+83|s|1|C115|C115
+84|t|1|C116|C116
+85|u|1|C117|C117
+86|v|1|C118|C118
+87|w|1|C119|C119
+88|x|1|C120|C120
+89|y|1|C121|C121
+90|z|1|C122|C122
+95|minus|1|C95|C95
+97|a|0|C97|C97
+98|b|0|C98|C98
+99|c|0|C99|C99
+100|d|0|C100|C100
+101|e|0|C101|C101
+102|f|0|C102|C102
+103|g|0|C103|C103
+104|h|0|C104|C104
+105|i|0|C105|C105
+106|j|0|C106|C106
+107|k|0|C107|C107
+108|l|0|C108|C108
+109|m|0|C109|C109
+110|n|0|C110|C110
+111|o|0|C111|C111
+112|p|0|C112|C112
+113|q|0|C113|C113
+114|r|0|C114|C114
+115|s|0|C115|C115
+116|t|0|C116|C116
+117|u|0|C117|C117
+118|v|0|C118|C118
+119|w|0|C119|C119
+120|x|0|C120|C120
+121|y|0|C121|C121
+122|z|0|C122|C122
+127|delete|0|D|D
+167|3|1|C167|C167
+176|dead_circumflex|1|C176|C176
+177|plusminus|0|C177|C177
+196|adiaeresis|1|C196|C196
+214|odiaeresis|1|C214|C214
+220|udiaeresis|1|C220|C220
+223|ssharp|0|C223|C63
+228|adiaeresis|0|C228|C196
+246|odiaeresis|0|C246|C214
+252|udiaeresis|0|C252|C220
+8364|eurosign|0|C8364|C8364
+"#
+
+test "R7-2 R9-1 German single characters match 98 physical codes and strokes" {
+    let checked: u64 = 0
+    let diffs = ""
+    for row in SINGLE_MATRIX.lines() {
+        if row.is_empty() { continue }
+        let cols = row.split("|")
+        let cp = std.num.parse_u64(cols[0].clone())?
+        let literal = std.text.from_scalar(cp.to_u32())
+        let code = cols[1].clone()
+        let expected: Vec<str> = if cols[2]=="1" { ["shift_l",code.clone()] } else { [code.clone()] }
+        let chord = physical_chord(literal)
+        let plain = stroke_sig(key_strokes(chord,[]))
+        let shifted = stroke_sig(key_strokes(physical_chord("Shift_R+$literal"),[]))
+        if chord!=expected || resolve_id(literal)!=code || plain!=cols[3] || shifted!=cols[4] {
+            diffs.push(" $cp")
+        }
+        checked += 1
+    }
+    assert checked==98
+    assert CHAR_TABLE.trim().lines().len()==checked
+    assert diffs==""
+}
+
+test "R7-3 identical sync during hold preserves key and release names" {
+    let p = fresh(true)
+    sync_held(mut p,["Shift_R","Page_Up"])
+    begin(mut p)
+    assert hold(mut p,"Control_L").reason==""
+    sync_held(mut p,["Shift_R","Page_Up"])
+    assert_done(mut p)
+    assert key(mut p,"q").label=="Press q while holding Shift_R+Page_Up+ctrl"
+    assert action(mut p,"release","{}").label=="Release Shift_R, Page_Up, ctrl"
+}
+
+test "R7-3 compatible sync shares labels across key click drag and release" {
+    let p = fresh(true)
+    sync_held(mut p,["Page_Up"])
+    begin(mut p)
+    assert hold(mut p,"Control_L").reason==""
+    assert_done(mut p)
+    begin(mut p)
+    assert hold(mut p,"Shift_L").reason==""
+    assert action(mut p,"wait","{}").index==2
+    sync_held(mut p,["Page_Up","Control_L"])
+    assert key(mut p,"x").label=="Press x while holding Page_Up+Control_L+shift"
+    assert click(mut p,q("field")).label=="Click with Page_Up+Control_L+shift on “field” at 7,8"
+    let drag = action(mut p,"drag",r#"{"x":1,"y":2,"to_x":3,"to_y":4,"target":"field","to_target":"end","critical":false}"#)
+    assert drag.label=="Drag with Page_Up+Control_L+shift “field” at 1,2 to “end” at 3,4"
+    assert action(mut p,"release","{}").label=="Release Page_Up, Control_L, shift"
+}
+
+test "R7-4 all 294 XF86 underscore aliases preserve batches both ways" {
+    let checked: u64 = 0
+    let failed: u64 = 0
+    for row in EXPECTED_MATRIX.lines() {
+        if !row.starts_with("XF86") { continue }
+        let name = row.split("|")[0].clone()
+        let alias = "XF86_${name[4..name.len()]}"
+        let pair = [name.clone(),alias.clone()]
+        for i in 0u64..2 {
+            let p = fresh(true)
+            sync_held(mut p,[pair[i].clone()])
+            begin(mut p)
+            assert action(mut p,"wait","{}").index==1
+            sync_held(mut p,[pair[1-i].clone()])
+            let ok = provide { HardGuard.Strict } { complete(mut p,1) }
+            if !ok || physical_chord(pair[i])!=physical_chord(pair[1-i]) { failed += 1 }
+            checked += 1
+        }
+    }
+    assert checked==588
+    assert failed==0
+    assert resolve_id("XF86_Unknown")!=resolve_id("XF86Unknown")
+    assert resolve_id("XF86_MediaSelectCD")==resolve_id("XF86CD")
+}
+
+test "R7-3 preserved Alt label keeps the safe click warning" {
+    let p = fresh(false)
+    sync_held(mut p,["Alt_L"])
+    begin(mut p)
+    assert hold(mut p,"Shift_R").reason==""
+    sync_held(mut p,["Alt_L"])
+    let step = click(mut p,q("field"))
+    assert step.ask=="With alt, a click can download something."
+    assert step.label=="Click with Alt_L+shift on “field” at 7,8"
+}
+
+test "R8-1 Rust trim protects submit and leaves JS targets alone" {
+    let nel = std.text.from_scalar(133)
+    assert js_trim("${nel}x$nel")=="${nel}x$nel"
+    for keys in ["${nel}Return","Return$nel","${nel}ctrl+j","ctrl$nel+m","ctrl+${nel}o"] {
+        let p = fresh(true)
+        assert type_at_focus(mut p,"{}").error!=""
+        begin(mut p)
+        let step = key(mut p,keys)
+        assert step.error==UNCLEAR && step.run.is_empty()
+        provide { HardGuard.Strict } { assert !complete(mut p,1) }
+        assert p.refusing && p.refused
+    }
+    let p = after_error()
+    assert hold(mut p,"${nel}Return").error==UNCLEAR
+}
+
+test "R8-1 trimmed modifiers and BackSpace match daemon strokes" {
+    for cp in [9u32,10,11,12,13,32,133,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288] {
+        let ws = std.text.from_scalar(cp)
+        assert physical_chord("${ws}ctrl+a")==["control_l","a"]
+        assert physical_chord("ctrl$ws+${ws}a$ws")==["control_l","a"]
+        let p = fresh(true)
+        assert key(mut p,"a").error==""
+        assert_done(mut p)
+        assert key(mut p,"${ws}BackSpace").error==""
+        assert_done(mut p)
+        assert p.guard.line==""
+        assert key(mut p,"ctrl$ws+v").reason==HIDDEN
+    }
+}
+
+// input.rs:812-828,864 and session.rs:677. No partial chord, even if a
+// preceding segment would have edited the line or triggered a guard rule.
+priv fn assert_invalid_chord(keys: str) {
+    for op in ["key","hold"] {
+        let p = fresh(true)
+        assert terminal_text(mut p,"a").error==""
+        assert_done(mut p)
+        let step = action(mut p,op,"{\"keys\":${q(keys)},\"critical\":false}")
+        assert step.error!="" && step.run.is_empty() && step.reason==""
+        assert step.done.chord.is_empty() && step.done.clear_through==0
+        assert p.projected is .None
+        provide { HardGuard.Strict } { assert !complete(mut p,2) }
+        assert p.ran==1 && p.inside && p.lines==["a"] && p.guard.line=="a"
+        assert p.physical.is_empty() && p.confirmed.is_empty()
+        sync_held(mut p,[])
+        provide { HardGuard.Strict } { assert !complete(mut p,2) }
+    }
+}
+
+test "R8-2 R9-1 whitespace invalidates the whole chord in all positions" {
+    for ws in ["\t","\n","\r"," "] {
+        for keys in [ws.clone()," $ws ","Shift_R+$ws","ctrl+$ws","$ws+a","ctrl+$ws+a","a+$ws"] {
+            assert_invalid_chord(keys)
+        }
+    }
+    assert_invalid_chord(std.text.from_scalar(133))
+    assert physical_chord("ctrl++a")==["control_l","a"]
+    assert physical_chord("ctrl++")==["control_l","plus"]
+    assert stroke_sig(key_strokes(physical_chord("Linefeed"),[]))==""
+}
+
+test "R8-3 physical sync separates screen savers but preserves XF86 aliases" {
+    for pair in [["XF86ScreenSaver","XF86Screensaver"],["XF86_ScreenSaver","XF86_Screensaver"],
+                 ["XF86ScreenSaver","XF86_ScreenSaver"],["XF86_AudioMute","XF86AudioMute"]] {
+        let distinct = pair[1]=="XF86Screensaver" || pair[1]=="XF86_Screensaver"
+        assert physical_chord(pair[0])==physical_chord(pair[1])
+        for i in 0u64..2 {
+            let p = fresh(true)
+            sync_held(mut p,[pair[i].clone()])
+            begin(mut p)
+            assert action(mut p,"wait","{}").index==1
+            sync_held(mut p,[pair[1-i].clone()])
+            assert p.poisoned==distinct
+            provide { HardGuard.Strict } { assert complete(mut p,1)!=distinct }
+        }
+    }
+    assert physical_chord("XF86ScreenSaver")==["xf86screensaver"]
+}
+
+test "R9-2 unmapped scalars and names reject every segment before strokes" {
+    for part in ["é",std.text.from_scalar(0),std.text.from_scalar(1),"eacute","NoSymbol","U00E9","0xff0d","UnknownKey","🦊","@","ctrl|control_l","a\nreturn"] {
+        for keys in [part.clone(),"ctrl+$part","$part+a","a+$part+b","dead_acute+$part"] {
+            assert_invalid_chord(keys)
+        }
+    }
+    assert_invalid_chord("")
+}
+
+test "R9-2 directly mapped German characters still commit" {
+    for k in ["ä","ß","$$"] {
+        let p = fresh(true)
+        let step = key(mut p,k)
+        assert step.error=="" && step.run.len()==1
+        assert_done(mut p)
+        assert p.guard.line==k
+    }
+}
+
+// input.rs:921-949 uses full lowercase for names, but input.rs:824-826
+// takes only the first lowercase scalar for a chord's final single key.
+test "R10-1 all 177 dotted I names fail physical lookup and commit" {
+    let checked: u64 = 0
+    let accepted: u64 = 0
+    for row in KEY_TABLE.lines() {
+        let name = row.split("|")[0].clone()
+        if !name.contains("i") { continue }
+        let mutant = name.replace("i","İ")
+        let p = fresh(true)
+        let step = key(mut p,mutant)
+        let committed = provide { HardGuard.Strict } { complete(mut p,1) }
+        if step.error!=INVALID_CHORD || !step.run.is_empty() || committed { accepted += 1 }
+        checked += 1
+    }
+    assert checked==177
+    assert accepted==0
+}
+
+test "R10-1 invalid dotted I leaves guard terminal and held state intact" {
+    for name in ["Lİnefeed","Shİft_L","KP_Multİply","ctrl+Shİft_L+a","wİn+q"] {
+        assert_invalid_chord(name)
+    }
+}
+
+test "R10-1 planner aliases and submit use the expanded dotted I" {
+    let p = after_error()
+    assert key(mut p,"Lİnefeed").error==INVALID_CHORD
+    assert hold(mut p,"İSO_Enter").error==INVALID_CHORD
+    assert split_keys(" WİN + Shİft_L ")==["wi̇n","shi̇ft"]
+    for name in ["Shİft_L","WİN","Optİon"] {
+        let step = action(mut p,"click","{\"x\":1,\"y\":5,\"target\":\"field\",\"modifiers\":[${q(name)}]}")
+        assert step.error=="modifiers can only be ctrl, shift, alt and super." && step.run.is_empty()
+    }
+    assert p.refusing && p.refused
+}
+
+test "R10-1 single dotted I still uses the first lowercase scalar after ctrl" {
+    assert physical_chord("İ").is_empty()
+    assert physical_chord("ctrl+İ")==["control_l","i"]
+    assert physical_chord("ctrl+i̇").is_empty()
+    let p = fresh(true)
+    assert key(mut p,"ctrl+İ").run.len()==1
+    assert_done(mut p)
+}
+
+// tools.ts:423. The two properties overlap (e.g. U+0345), in which
+// case Final_Sigma skips the scalar on either side of the capital sigma.
+test "R10-2 plain uses original cased and case ignorable context" {
+    assert plain("Σ")=="σ"
+    assert plain("ΟΣΣ")=="οσς"
+    assert plain("ΌΣ́!")=="ός́!"
+    assert plain("ΌΣ́Ι")=="όσ́ι"
+    assert plain("Ο.Σ:Α")=="ο.σ:α"
+    assert plain("Ο.Σ:3")=="ο.ς:3"
+    assert plain("ͅΣ")=="ͅσ" && plain("AΣͅ")=="aςͅ"
+    assert plain("中Σ ªΣ 𐐀Σ")=="中σ ªς 𐐨ς"
+    assert plain("AΣ${std.text.from_scalar(8205)}A")=="aσ${std.text.from_scalar(8205)}a"
+    let bom = std.text.from_scalar(65279)
+    let nel = std.text.from_scalar(133)
+    assert plain("${bom}İ \t ΟΣ$nel ")=="i̇ ος$nel"
+}
+
+priv fn assert_focus_pair(a: str, b: str, same: bool) {
+    for full in [false,true] {
+        let names = [a.clone(),b.clone()]
+        for i in 0u64..2 {
+            let p = fresh(full)
+            assert click(mut p,q(names[i])).error==""
+            assert_done(mut p)
+            begin(mut p)
+            let step = type_at_focus(mut p,q(names[1-i]))
+            assert p.refusing!=same && p.refused!=same
+            if same {
+                assert step.error=="" && step.run.len()==2
+                assert step.at is .Some(pt) && pt.x==7.0 && pt.y==8.0
+                assert_done(mut p)
+            } else {
+                assert step.error!="" && step.run.is_empty() && step.at is .None
+                provide { HardGuard.Strict } { assert !complete(mut p,1) }
+            }
+        }
+    }
+}
+
+test "R10-2 focus accepts full lowercase pairs both ways" {
+    assert_focus_pair("İ","i̇",true)
+    assert_focus_pair("ΟΣ","ος",true)
+}
+
+test "R10-2 focus refuses simple lowercase mismatches both ways" {
+    assert_focus_pair("İ","i",false)
+    assert_focus_pair("ΟΣ","οσ",false)
+}
+
+// loop.ts:414-421,506. Use the wire decline handler so the recorded
+// text and the placed input exercise both sides of the comparison.
+priv fn assert_decline_pair(a: str, b: str, same: bool) {
+    for full in [false,true] {
+        let texts = [a.clone(),b.clone()]
+        for i in 0u64..2 {
+            let s = Session { stream:new_stream(),sse:new_sse(false),planner:fresh(full) }
+            assert wire(mut s,"planner_decline","\"unplaced_texts\":[${q(texts[i])}]").contains(r#""ok":true"#)
+            let step = action(mut s.planner,"type","{\"target\":\"field\",\"x\":1,\"y\":5,\"critical\":false,\"text\":${q(texts[1-i])}}")
+            assert step.error=="" && step.placed
+            assert step.ask==(if same { "You declined this text before." } else { "" })
+        }
+    }
+}
+
+test "R10-3 declined full lowercase pairs ask both ways" {
+    assert_decline_pair("İ","i̇",true)
+    assert_decline_pair("ΟΣ","ος",true)
+}
+
+test "R10-3 declined simple lowercase mismatches stay distinct both ways" {
+    assert_decline_pair("İ","i",false)
+    assert_decline_pair("ΟΣ","οσ",false)
+}
+
+test "R10-2 plain preserves scalars uncased in the Node 24 oracle" {
+    // Blood's Unicode 18 data adds mappings for these Unicode 17 scalars.
+    for cp in [42973u32,42978,43884,43885,122688,122696,122698,122701,122705,122728,
+               122730,122732,122734,122738,122740,122742,122744,122746,122748,122750] {
+        let c = std.text.from_scalar(cp)
+        assert plain(c)==c
+    }
+}
+
+test "G3-1 wait clamps exact nonfinite sentinels and zero" {
+    let p = fresh(false)
+    for args in [r#"{"seconds":{"$nonfinite":"-Infinity"}}"#,r#"{"seconds":{"$nonfinite":"NaN"}}"#,
+                 r#"{"seconds":0}"#,r#"{"seconds":{"$nonfinite":"Infinity","extra":0}}"#,
+                 r#"{"seconds":{"$nonfinite":"infinity"}}"#] {
+        let step = action(mut p,"wait",args)
+        assert step.seconds==1.0 && step.label=="Wait 1 s"
+    }
+    let step = action(mut p,"wait",r#"{"seconds":{"$nonfinite":"Infinity"}}"#)
+    assert step.seconds==10.0 && step.label=="Wait 10 s"
+}
+
+test "G3-1 scalar decoding distinguishes nonfinite values before clamping" {
+    let neg = std.json.Value.parse(r#"{"seconds":{"$nonfinite":"-Infinity"}}"#)?
+    let nan = std.json.Value.parse(r#"{"seconds":{"$nonfinite":"NaN"}}"#)?
+    assert (scalar_number(neg,"seconds") ?? 0.0)==std.f64.NEG_INFINITY
+    assert std.f64.is_nan(scalar_number(nan,"seconds") ?? 0.0)
+}
+
+test "G3-1 scroll keeps nonfinite deltas null" {
+    let p = fresh(false)
+    let step = action(mut p,"scroll",r#"{"x":1,"y":2,"direction":"up","amount":{"$nonfinite":"Infinity"}}"#)
+    assert step.run.len()==1 && step.run[0].contains(r#""dx":null,"dy":null"#)
+}
+
+test "G3-2 sequence 84139 release ignores unused drag destination" {
+    let p = fresh(false)
+    let size = Point { x:1920.0,y:1080.0 }
+    let scale = Scale { size,image:size,grid:1000.0 }
+    sync_held(mut p,["super"])
+    begin(mut p)
+    provide { HardGuard.Strict } {
+        let release = plan(mut p,"release",std.json.Value.parse(r#"{"target":"Suchfeld","to_target":{"toString":"x"},"x":{"$nonfinite":"-Infinity"},"y":0,"modifiers":"shift","critical":false}"#)?,.Some(scale))
+        assert !release.done.invalid && release.label=="Release super" && p.holding.is_empty()
+        let typed = plan(mut p,"type",std.json.Value.parse(r#"{"target":"Format Partition…","kind":"","text":" ","terminal":true,"critical":false}"#)?,.Some(scale))
+        assert !typed.done.invalid && p.lines==[" "]
+        let pressed = plan(mut p,"key",std.json.Value.parse(r#"{"target":"Suchfeld","x":0,"y":1920,"kind":"left","keys":"ctrl+j","critical":false}"#)?,.Some(scale))
+        assert pressed.label=="Press ctrl+j" && pressed.ask=="Runs in the terminal: “”"
+    }
+}
+
+test "G3-2 drag still rejects an unstringifiable destination" {
+    let p = fresh(false)
+    let step = action(mut p,"drag",r#"{"target":"A","to_target":{"toString":"x"},"x":1,"y":2,"to_x":3,"to_y":4}"#)
+    assert step.error=="the target cannot be turned into text" && step.run.is_empty()
+}
+
+priv fn assert_failed_hold_reset(mut p: Planner) {
+    assert p.confirmed.is_empty() && p.physical.is_empty() && p.labels.is_empty()
+    provide { HardGuard.Strict } { assert !complete(mut p,1) }
+    begin(mut p)
+    assert p.holding.is_empty() && p.confirmed.is_empty() && p.physical.is_empty() && p.labels.is_empty()
+}
+
+test "G3-3 invalid Alt hold warns on a safe click in this batch" {
+    let p = fresh(false)
+    assert hold(mut p,"Alt_R").error==INVALID_CHORD
+    let step = action(mut p,"click",r#"{"target":"button Save","x":10,"y":10,"critical":false}"#)
+    assert step.ask=="With alt, a click can download something."
+    assert_failed_hold_reset(mut p)
+    assert click(mut p,q("button Save")).ask==""
+}
+
+test "G3-3 blocked XF86 hold prevents placed text in this batch" {
+    let p = fresh(false)
+    assert hold(mut p,"XF86_Paste").reason==HIDDEN
+    let step = action(mut p,"type",r#"{"target":"Feld","x":10,"y":10,"text":"a","critical":false}"#)
+    assert step.error=="Text cannot be entered while something is held (xf86_paste). Call `release` first."
+    assert_failed_hold_reset(mut p)
+}
+
+test "G3-3 blocked paste hold warns on Delete even in full mode" {
+    let p = fresh(true)
+    assert hold(mut p,"ctrl+shift+v").reason==HIDDEN
+    assert key(mut p,"Delete").ask=="This often deletes something."
+    assert_failed_hold_reset(mut p)
+    assert key(mut p,"Delete").ask==""
+}
+
+test "G3-3 blocked Unicode hold warns on Linefeed in safe mode" {
+    let p = fresh(false)
+    assert hold(mut p,"ctrl+shift+U").reason==HIDDEN
+    assert key(mut p,"Linefeed").ask=="This often sends something."
+    assert_failed_hold_reset(mut p)
+}
+
+test "G3-3 refused hold keeps logical keys until release or begin" {
+    let p = after_error()
+    assert hold(mut p,"Control_L+Enter").error==UNCLEAR
+    assert hold(mut p,"ctrl+Enter").error==UNCLEAR
+    assert p.holding==["ctrl","enter"]
+    assert action(mut p,"release","{}").label=="Release ctrl, enter"
+    assert p.holding.is_empty() && p.refusing
+    assert_failed_hold_reset(mut p)
+}
+
+test "G3-3 failed hold filters previous keys but preserves both new sides" {
+    let p = fresh(false)
+    assert hold(mut p,"Shift_L+Shift_R+Alt_R").error==INVALID_CHORD
+    assert hold(mut p,"Shift_L+Alt_R").error==INVALID_CHORD
+    assert p.holding==["shift","shift","alt"]
+    assert_failed_hold_reset(mut p)
+}
+
+test "G3-3 compatible sync replays failed holds only in logical order" {
+    let p = fresh(false)
+    sync_held(mut p,["super"])
+    begin(mut p)
+    assert hold(mut p,"Alt_R").error==INVALID_CHORD
+    assert hold(mut p,"ctrl+shift+v").reason==HIDDEN
+    sync_held(mut p,["super"])
+    assert p.holding==["super","alt","ctrl","shift","v"]
+    assert p.physical==p.confirmed && p.confirmed.len()==1 && p.labels==["super"]
+    begin(mut p)
+    assert p.holding==["super"]
+}
+
+test "G3-3 mouse hold errors leave logical keys unchanged" {
+    let p = fresh(false)
+    assert hold(mut p,"mouse left").error=="A mouse button also needs x and y inside the screenshot."
+    assert p.holding.is_empty()
+    begin(mut p)
+    sync_held(mut p,["left button"])
+    let step = action(mut p,"hold",r#"{"keys":"mouse right","x":1,"y":2}"#)
+    assert step.error=="The left button is held already."
+    assert p.holding==["left button"]
+}
+
+test "G4-26 scroll labels print nonfinite sentinels" {
+    let p=fresh(false)
+    for n in ["Infinity","-Infinity","NaN"] {
+        let args=r#"{"x":1,"y":2,"direction":"up","amount":{"$nonfinite":"VALUE"}}"#.replace("VALUE",n)
+        let step=action(mut p,"scroll",args)
+        assert step.label=="Scroll up ${n}x" && step.run[0].contains(r#""dx":null,"dy":null"#)
+    }
+}
+
+test "G4-27 approval conflict retains logical hold only" {
+    let p=fresh(false)
+    sync_held(mut p,["left button"])
+    begin(mut p)
+    assert action(mut p,"hold",r#"{"keys":"shift","critical":true}"#).error.contains("approve")
+    assert p.confirmed.len()==1 && p.physical==p.confirmed
+    assert action(mut p,"release","{}").label=="Release left button, shift"
+    assert p.confirmed.len()==1
+}
+
+test "G4-28 failed logical Alt does not duplicate physical Alt" {
+    let p=fresh(false)
+    assert hold(mut p,"Alt_R").error==INVALID_CHORD
+    assert hold(mut p,"alt").error==""
+    assert p.physical.len()==1 && p.confirmed.is_empty()
+    assert action(mut p,"release","{}").label=="Release alt"
+}
+
+test "G4-29 invalid destination clears only logical holding" {
+    let p=fresh(false)
+    sync_held(mut p,["left button"])
+    begin(mut p)
+    assert action(mut p,"release",r#"{"x":1}"#).error==AXES
+    assert p.confirmed.len()==1 && p.physical==p.confirmed
+    assert action(mut p,"release","{}").label=="Release everything"
+    assert p.confirmed.len()==1
+}
+
+test "R2-11 logical mouse rehold after invalid destination blocks click" {
+    for full in [false,true] {
+        let p=fresh(full)
+        sync_held(mut p,["left button"])
+        begin(mut p)
+        assert action(mut p,"release",r#"{"x":1}"#).error==AXES
+        let h=action(mut p,"hold",r#"{"keys":"mouse left","x":2,"y":3,"target":"A","critical":false}"#)
+        assert h.error.contains("approve")==!full
+        assert p.holding==["left button"] && p.confirmed.len()==1 && p.physical==p.confirmed
+        assert click(mut p,q("A")).error.contains("still held")
+        assert action(mut p,"release","{}").label=="Release left button"
+        assert p.confirmed.len()==1
+    }
+}
+
+test "R2-14 wait Number syntax distinguishes infinity and overflow" {
+    let p=fresh(false)
+    for v in ["inf","+inf","infinity","INFINITY","-Infinity","1_0","2oops"] {
+        assert action(mut p,"wait","{\"seconds\":${q(v)}}").seconds==1.0
+    }
+    for v in ["\"Infinity\"","\"+Infinity\"","1e400","\"1e400\"","\"  +Infinity  \""] {
+        assert action(mut p,"wait","{\"seconds\":$v}").seconds==10.0
+    }
+    assert action(mut p,"wait",r#"{"seconds":"+.25e1"}"#).label=="Wait 2.5 s"
+}
+
+test "R2-14 shortest JS decimal and exponent thresholds" {
+    assert num(1000000000000000100.0)=="1000000000000000100"
+    assert num(-1000000000000000100.0)=="-1000000000000000100"
+    assert num(1.0e20)=="100000000000000000000" && num(1.0e21)=="1e+21"
+    assert num(1.0e-6)=="0.000001" && num(1.0e-7)=="1e-7"
+    assert num(1.2345678901234567)=="1.2345678901234567"
+}
+
+test "R3-01 overflowing terminal flag requires approval and terminal paste" {
+    let p=fresh(false)
+    let step=action(mut p,"type",r#"{"target":"terminal","text":"abc\n","terminal":1e400,"critical":false}"#)
+    assert step.ask=="A line break can run the command in the terminal right away."
+    assert step.run.len()==1 && step.run[0].contains(r#""paste_keys":"ctrl+shift+v""#)
+    assert p.lines==["abc\n"] && step.done.inside==.Some(true)
+}
+
+test "R3-01 overflowing scroll amounts preserve sign in labels only" {
+    let p=fresh(false)
+    for sign in ["","-"] {
+        let args=r#"{"x":1,"y":2,"direction":"up","amount":VALUE}"#.replace("VALUE","${sign}1e400")
+        let step=action(mut p,"scroll",args)
+        assert step.label=="Scroll up ${sign}Infinityx"
+        assert step.run[0].contains(r#""dx":null,"dy":null"#)
+    }
+}

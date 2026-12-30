@@ -1,0 +1,263 @@
+namespace bloody_stoop
+
+priv struct Items {
+    text: str = "",
+    read: u64 = 0,
+    depth: i64 = 0,
+    quote: Option<u64> = .None,
+    actions: bool = false,
+    listed: bool = false,
+    start: u64 = 0,
+}
+
+priv struct Stream {
+    lists: Map<str,Items>,
+    foreign: bool = false,
+}
+
+priv fn new_stream() -> Stream { Stream { lists:Map.new() } }
+
+
+priv fn without(v: std.json.Value, exclude: str) -> str {
+    let body = ""
+    if v is .Object { keys, values } {
+        let last: Map<str,u64> = Map.new()
+        for i in 0u64..keys.len() { last.insert(keys[i].clone(),i) }
+        for i in 0u64..keys.len() {
+            if member(keys[i],exclude) { continue }
+            if last.remove(keys[i]) is .Some(index) { field(mut body,keys[i],values[index].encode()) }
+        }
+    } else if v.is_array() {
+        for i in 0u64..v.len() {
+            if v.at_view(i) is .Some(x) { field(mut body,"$i",x.encode()) }
+        }
+    }
+    obj(body)
+}
+
+priv fn single_call(id: str, item: std.json.Value) -> str {
+    if !item.is_object() && !item.is_array() { return call_json(id,"act","") }
+    call_json(id,coerce(item,"action"),without(item,"action"))
+}
+
+priv fn unpack(id: str, name: str, args: std.json.Value) -> Vec<str> {
+    if name != "act" { return [call_json(id,name,args.encode())] }
+    let out: Vec<str> = []
+    if args.get_view("actions") is .Some(list) && list.is_array() {
+        for i in 0u64..list.len() {
+            if list.at_view(i) is .Some(item) { out.push(single_call(id,item)) }
+        }
+    }
+    if out.is_empty() { out.push(call_json(id,name,"")) }
+    out
+}
+
+priv fn push_items(mut u: Stream, id: str, name: str, piece: str) -> Vec<str> {
+    u.foreign = u.foreign || name != "act"
+    if u.foreign { return [] }
+    let state = u.lists.remove(id) ?? Items {}
+    let out: Vec<str> = []
+    state.text.push(piece)
+    while state.read < state.text.len() {
+        let i = state.read
+        let c = state.text.byte(i)
+        if state.quote is .Some(start) {
+            if c == 92 {
+                // Leave a trailing escape unread until its second byte arrives.
+                if i+1 == state.text.len() { break }
+                state.read += 1
+            } else if c == 34 {
+                if state.depth == 1 { state.actions = state.text[start+1..i] == "actions" }
+                state.quote = .None
+            }
+        } else if c == 34 { state.quote = .Some(i) }
+        else if c == 123 || c == 91 {
+            state.depth += 1
+            if state.depth == 2 { state.listed = c == 91 && state.actions }
+            if state.depth == 3 && state.listed { state.start = i }
+        } else if c == 125 || c == 93 {
+            if state.depth == 3 && state.listed {
+                match try std.json.Value.parse(state.text[state.start..i+1]) {
+                    .Ok(item) => out.push(single_call(id,item)),
+                    .Err(_) => { state.listed = false },
+                }
+            }
+            state.depth -= 1
+        }
+        state.read += 1
+    }
+    u.lists.insert(id.clone(),move state)
+    out
+}
+
+priv struct ToolPart {
+    id: str,
+    name: str,
+    signature: str,
+    arguments: str = "",
+    has_arguments: bool = false,
+    broken: bool = false,
+}
+
+priv struct Sse {
+    stream: Stream,
+    rest: std.bytes.Bytes,
+    parts: Map<u64,ToolPart>,
+    length: u64 = 0,
+    text: str = "",
+    finish: Option<str> = .None,
+    usage: std.json.Value = .Null,
+    optional_usage: bool,
+    done: bool = false,
+    started: bool = false,
+    first_line: bool = true,
+    poisoned: bool = false,
+    refreshes: u64 = 0,
+}
+
+priv fn new_sse(optional_usage: bool) -> Sse {
+    Sse { stream:new_stream(), rest:std.bytes.Bytes.new(), parts:Map.new(), optional_usage }
+}
+
+priv fn sse_error() -> WireError { WireError { code:"sse_parse_error", message:"invalid SSE payload" } }
+
+priv fn poison_sse(mut s: Sse) { s.poisoned = true }
+
+priv fn tool_delta(mut s: Sse, part: std.json.Value, mut calls: Vec<str>) fails { WireError } {
+    if part.get_view("id") is .Some(id) && !id.is_str() { fail sse_error() }
+    let index = s.length
+    if has_field(part,"index") {
+        let .Some(n) = number(part,"index") else { fail sse_error() }
+        if n<0.0 || n>4294967294.0 || n!=std.f64.floor(n) { fail sse_error() }
+        index = n.to_u64()
+    } else if index>4294967294 { fail sse_error() }
+    let .Some(fun) = part.get_view("function") else { fail sse_error() }
+    if !fun.is_object() { fail sse_error() }
+    let name = string_field(fun,"name") ?? ""
+    let has_args = has_field(fun,"arguments")
+    if has_field(fun,"name") && name=="" { fail sse_error() }
+    if !s.parts.contains(index) && name=="" { fail sse_error() }
+    if !has_args && (name=="" || !has_field(part,"index")) { fail sse_error() }
+    if fun.get_view("arguments") is .Some(arg) && !arg.is_str() { fail sse_error() }
+    let piece = string_field(fun,"arguments") ?? ""
+    let call = s.parts.remove(index) ?? ToolPart {
+        id:string_field(part,"id") ?? "",
+        name:move name,
+        signature:without(part,"index function"),
+    }
+    if has_args { call.has_arguments = true }
+    s.length = std.num.max(s.length,index+1)
+    if piece != "" {
+        call.arguments.push(piece)
+        let items = push_items(mut s.stream,call.id,call.name,piece)
+        calls.append_move(move items)
+    }
+    s.parts.insert(index,move call)
+}
+
+priv fn sse_line(mut s: Sse, line: str, mut calls: Vec<str>) fails { WireError } {
+    if !line.starts_with("data: ") { return }
+    if line == "data: [DONE]" {
+        s.done = true
+        return
+    }
+    s.refreshes += 1
+    let data = std.json.Value.parse(line[6..line.len()]) catch { _ => fail sse_error() }
+    if !data.is_object() { fail sse_error() }
+    if truthy(data,"error") && data.get_view("error") is .Some(err) {
+        fail WireError { code:"sse_parse_error", message:string_field(err,"message") ?? "provider error" }
+    }
+    if data.get_view("usage") is .Some(usage) && !usage.is_null() {
+        if !usage.is_object() { fail sse_error() }
+        s.usage = usage.to_owned()
+    }
+    let .Some(choices) = data.get_view("choices") else { return }
+    if !choices.is_array() { fail sse_error() }
+    if choices.at_view(0) is .Some(choice) {
+        if !choice.is_object() { fail sse_error() }
+        if choice.get_view("delta") is .Some(delta) {
+            if !delta.is_object() { fail sse_error() }
+            if delta.get_view("content") is .Some(c) && !c.is_null() && !c.is_str() { fail sse_error() }
+            let text = string_field(delta,"content") ?? ""
+            s.text.push(text)
+            if text != "" { s.started = true }
+            if delta.get_view("tool_calls") is .Some(parts) {
+                if !parts.is_array() { fail sse_error() }
+                s.started = true
+                for i in 0u64..parts.len() {
+                    if parts.at_view(i) is .Some(part) { tool_delta(mut s,part,mut calls)? }
+                }
+            }
+        }
+        if choice.get_view("finish_reason") is .Some(f) && !f.is_null() && !f.is_str() { fail sse_error() }
+        if string_field(choice,"finish_reason") is .Some(reason) { s.finish = .Some(move reason) }
+    }
+}
+
+priv fn sse_push(mut s: Sse, chunk: [u8]) -> str fails { WireError } {
+    if s.poisoned { fail sse_error() }
+    errdefer poison_sse(mut s)
+    let start = s.text.len()
+    let calls: Vec<str> = []
+    let pos: u64 = 0
+    while pos < chunk.len() {
+        let end = std.bytes.find_byte(chunk,pos,chunk.len(),10)
+        s.rest.push_bytes(chunk[pos..end])
+        if end == chunk.len() { break }
+        let line = std.text.from_utf8_lossy(s.rest.view_of())
+        s.rest.clear()
+        if s.first_line {
+            s.first_line = false
+            if line.starts_with(std.text.from_scalar(65279)) { line = line[3..line.len()].clone() }
+        }
+        sse_line(mut s,line,mut calls)?
+        pos = end+1
+    }
+    let body = ""
+    field(mut body,"text_delta",q(s.text[start..s.text.len()]))
+    field(mut body,"calls",array(calls))
+    field(mut body,"finish_reason",std.json.encode(s.finish))
+    field(mut body,"usage",s.usage.encode())
+    field(mut body,"done",std.json.encode(s.done))
+    body
+}
+
+priv fn sse_finish(mut s: Sse) -> str fails { WireError } {
+    if s.poisoned { fail sse_error() }
+    errdefer poison_sse(mut s)
+    let finish = s.finish ?? "connection lost"
+    if (!s.optional_usage && s.usage.is_null()) || !member(finish,"stop tool_calls length content_filter") {
+        fail WireError { code:"stream_cut_off", message:"provider cut off the answer ($finish)" }
+    }
+    let calls: Vec<str> = []
+    let indices = s.parts.keys()
+    indices.sort()
+    for i in indices {
+        if s.parts.get_view(i) is .Some(part) && !part.has_arguments { fail sse_error() }
+        let .Some(call) = s.parts.remove(i) else { fail sse_error() }
+        let args = ""
+        if !call.broken {
+            match try std.json.Value.parse(call.arguments) {
+                .Ok(a) => { args = a.encode() },
+                .Err(_) => {
+                    call.arguments = "{}"
+                    call.broken = true
+                },
+            }
+        }
+        calls.push(call_json(call.id,call.name,args))
+        s.parts.insert(i,move call)
+    }
+    let tokens = ""
+    let details = s.usage.get("prompt_tokens_details") ?? std.json.Value.Null
+    field(mut tokens,"input",num(number(s.usage,"prompt_tokens") ?? 0.0))
+    field(mut tokens,"cached",num(number(s.usage,"prompt_cache_hit_tokens") ?? number(details,"cached_tokens") ?? 0.0))
+    field(mut tokens,"output",num(number(s.usage,"completion_tokens") ?? 0.0))
+    let body = ""
+    field(mut body,"text",q(s.text))
+    field(mut body,"calls",array(calls))
+    field(mut body,"finish_reason",q(finish))
+    field(mut body,"usage",s.usage.encode())
+    field(mut body,"tokens",obj(tokens))
+    body
+}

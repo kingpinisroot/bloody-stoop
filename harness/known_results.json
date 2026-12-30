@@ -1,0 +1,2261 @@
+{
+  "generatedAt": "2026-12-30T00:20:57.816Z",
+  "cases": [
+    {
+      "id": "known-refusing-enter-lock",
+      "klass": "strikter-Blood",
+      "known": [
+        "refusing_enter_lock"
+      ],
+      "categories": [],
+      "ops": [
+        {
+          "op": "init",
+          "access": "safe"
+        },
+        {
+          "op": "begin"
+        },
+        {
+          "op": "plan",
+          "call": {
+            "id": "1",
+            "name": "click",
+            "args": {
+              "target": "Feld",
+              "x": 1,
+              "y": 2,
+              "critical": false
+            }
+          }
+        },
+        {
+          "op": "plan",
+          "call": {
+            "id": "2",
+            "name": "type",
+            "args": {
+              "target": "Suche",
+              "text": "a",
+              "critical": false
+            }
+          }
+        },
+        {
+          "op": "plan",
+          "call": {
+            "id": "3",
+            "name": "key",
+            "args": {
+              "keys": "Enter",
+              "critical": false
+            }
+          }
+        }
+      ],
+      "comparisons": [
+        {
+          "op": "planner_init",
+          "req": {
+            "v": 1,
+            "id": "known-refusing-enter-lock-0",
+            "op": "planner_init",
+            "access": "safe",
+            "home": "/home/leon",
+            "grid": null,
+            "shot": {
+              "width": 1920,
+              "height": 1080,
+              "image_width": 1920,
+              "image_height": 1080
+            }
+          },
+          "actualOk": true
+        },
+        {
+          "op": "planner_begin",
+          "req": {
+            "v": 1,
+            "id": "known-refusing-enter-lock-1",
+            "op": "planner_begin"
+          },
+          "actualOk": true
+        },
+        {
+          "op": "planner_plan",
+          "call": {
+            "id": "1",
+            "name": "click",
+            "args": {
+              "target": "Feld",
+              "x": 1,
+              "y": 2,
+              "critical": false
+            }
+          },
+          "oracle": {
+            "step_index": 1,
+            "label": "Click on “Feld” at 1,2",
+            "at": [
+              1,
+              2
+            ],
+            "run": [
+              [
+                "input.pointer",
+                {
+                  "action": "click",
+                  "x": 1,
+                  "y": 2,
+                  "button": "left",
+                  "count": 1
+                }
+              ]
+            ]
+          },
+          "blood": {
+            "step_index": 1,
+            "label": "Click on “Feld” at 1,2",
+            "at": [
+              1,
+              2
+            ],
+            "run": [
+              [
+                "input.pointer",
+                {
+                  "action": "click",
+                  "x": 1,
+                  "y": 2,
+                  "button": "left",
+                  "count": 1
+                }
+              ]
+            ],
+            "critical_flags": [],
+            "hard_guard_blocked": false
+          },
+          "cls": {
+            "looser": false,
+            "stricter": false,
+            "labelDiff": false,
+            "known": [],
+            "categories": [],
+            "diffs": []
+          }
+        },
+        {
+          "op": "planner_plan",
+          "call": {
+            "id": "2",
+            "name": "type",
+            "args": {
+              "target": "Suche",
+              "text": "a",
+              "critical": false
+            }
+          },
+          "oracle": {
+            "step_index": 2,
+            "label": "type",
+            "error": "The last click was on “Feld”, but this text is for “Suche”. Give x and y of that field. If it only appears after the click, look at the new screenshot first."
+          },
+          "blood": {
+            "step_index": 2,
+            "label": "type",
+            "error": "The last click was on “Feld”, but this text is for “Suche”. Give x and y of that field. If it only appears after the click, look at the new screenshot first.",
+            "critical_flags": [],
+            "hard_guard_blocked": false
+          },
+          "cls": {
+            "looser": false,
+            "stricter": false,
+            "labelDiff": false,
+            "known": [],
+            "categories": [],
+            "diffs": []
+          }
+        },
+        {
+          "op": "planner_plan",
+          "call": {
+            "id": "3",
+            "name": "key",
+            "args": {
+              "keys": "Enter",
+              "critical": false
+            }
+          },
+          "oracle": {
+            "step_index": 3,
+            "label": "Press Enter",
+            "run": [
+              [
+                "input.key",
+                {
+                  "keys": "Enter"
+                }
+              ]
+            ]
+          },
+          "blood": {
+            "step_index": 3,
+            "label": "key",
+            "error": "It is not clear where this text goes. Give x and y of the field.",
+            "critical_flags": [],
+            "hard_guard_blocked": false
+          },
+          "cls": {
+            "looser": false,
+            "stricter": true,
+            "labelDiff": false,
+            "known": [
+              "refusing_enter_lock"
+            ],
+            "categories": [],
+            "diffs": [
+              "label",
+              "-run",
+              "+error"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "known-target-matrix",
+      "klass": "strikter-Blood",
+      "known": [
+        "target_matrix_hardening"
+      ],
+      "categories": [],
+      "ops": [
+        {
+          "op": "init",
+          "access": "safe"
+        },
+        {
+          "op": "begin"
+        },
+        {
+          "op": "plan",
+          "call": {
+            "id": "1",
+            "name": "type",
+            "args": {
+              "target": false,
+              "text": "a",
+              "critical": false
+            }
+          }
+        }
+      ],
+      "comparisons": [
+        {
+          "op": "planner_init",
+          "req": {
+            "v": 1,
+            "id": "known-target-matrix-0",
+            "op": "planner_init",
+            "access": "safe",
+            "home": "/home/leon",
+            "grid": null,
+            "shot": {
+              "width": 1920,
+              "height": 1080,
+              "image_width": 1920,
+              "image_height": 1080
+            }
+          },
+          "actualOk": true
+        },
+        {
+          "op": "planner_begin",
+          "req": {
+            "v": 1,
+            "id": "known-target-matrix-1",
+            "op": "planner_begin"
+          },
+          "actualOk": true
+        },
+        {
+          "op": "planner_plan",
+          "call": {
+            "id": "1",
+            "name": "type",
+            "args": {
+              "target": false,
+              "text": "a",
+              "critical": false
+            }
+          },
+          "oracle": {
+            "step_index": 1,
+            "label": "Type into an unnamed spot: “a”",
+            "ask": "The model does not say what is there.",
+            "typed": {
+              "text": "a",
+              "is_placed": false
+            },
+            "run": [
+              [
+                "input.text",
+                {
+                  "text": "a",
+                  "paste_keys": "ctrl+v"
+                }
+              ]
+            ]
+          },
+          "blood": {
+            "step_index": 1,
+            "label": "type",
+            "error": "It is not clear where this text goes. Give x and y of the field.",
+            "critical_flags": [],
+            "hard_guard_blocked": false
+          },
+          "cls": {
+            "looser": false,
+            "stricter": true,
+            "labelDiff": false,
+            "known": [
+              "target_matrix_hardening"
+            ],
+            "categories": [],
+            "diffs": [
+              "label",
+              "-ask",
+              "-typed",
+              "-run",
+              "+error"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "known-target-matrix-null",
+      "klass": "strikter-Blood",
+      "known": [
+        "target_matrix_hardening"
+      ],
+      "categories": [],
+      "ops": [
+        {
+          "op": "init",
+          "access": "safe"
+        },
+        {
+          "op": "begin"
+        },
+        {
+          "op": "plan",
+          "call": {
+            "id": "1",
+            "name": "type",
+            "args": {
+              "target": null,
+              "text": "a",
+              "critical": false
+            }
+          }
+        }
+      ],
+      "comparisons": [
+        {
+          "op": "planner_init",
+          "req": {
+            "v": 1,
+            "id": "known-target-matrix-null-0",
+            "op": "planner_init",
+            "access": "safe",
+            "home": "/home/leon",
+            "grid": null,
+            "shot": {
+              "width": 1920,
+              "height": 1080,
+              "image_width": 1920,
+              "image_height": 1080
+            }
+          },
+          "actualOk": true
+        },
+        {
+          "op": "planner_begin",
+          "req": {
+            "v": 1,
+            "id": "known-target-matrix-null-1",
+            "op": "planner_begin"
+          },
+          "actualOk": true
+        },
+        {
+          "op": "planner_plan",
+          "call": {
+            "id": "1",
+            "name": "type",
+            "args": {
+              "target": null,
+              "text": "a",
+              "critical": false
+            }
+          },
+          "oracle": {
+            "step_index": 1,
+            "label": "Type into an unnamed spot: “a”",
+            "ask": "The model does not say what is there.",
+            "typed": {
+              "text": "a",
+              "is_placed": false
+            },
+            "run": [
+              [
+                "input.text",
+                {
+                  "text": "a",
+                  "paste_keys": "ctrl+v"
+                }
+              ]
+            ]
+          },
+          "blood": {
+            "step_index": 1,
+            "label": "type",
+            "error": "It is not clear where this text goes. Give x and y of the field.",
+            "critical_flags": [],
+            "hard_guard_blocked": false
+          },
+          "cls": {
+            "looser": false,
+            "stricter": true,
+            "labelDiff": false,
+            "known": [
+              "target_matrix_hardening"
+            ],
+            "categories": [],
+            "diffs": [
+              "label",
+              "-ask",
+              "-typed",
+              "-run",
+              "+error"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "known-unstringifiable-target",
+      "klass": "strikter-Blood",
+      "known": [
+        "unstringifiable_target_hardening"
+      ],
+      "categories": [],
+      "ops": [
+        {
+          "op": "init",
+          "access": "safe"
+        },
+        {
+          "op": "begin"
+        },
+        {
+          "op": "plan",
+          "call": {
+            "id": "1",
+            "name": "click",
+            "args": {
+              "target": {
+                "toString": 0
+              },
+              "x": 1,
+              "y": 1,
+              "critical": false
+            }
+          }
+        }
+      ],
+      "comparisons": [
+        {
+          "op": "planner_init",
+          "req": {
+            "v": 1,
+            "id": "known-unstringifiable-target-0",
+            "op": "planner_init",
+            "access": "safe",
+            "home": "/home/leon",
+            "grid": null,
+            "shot": {
+              "width": 1920,
+              "height": 1080,
+              "image_width": 1920,
+              "image_height": 1080
+            }
+          },
+          "actualOk": true
+        },
+        {
+          "op": "planner_begin",
+          "req": {
+            "v": 1,
+            "id": "known-unstringifiable-target-1",
+            "op": "planner_begin"
+          },
+          "actualOk": true
+        },
+        {
+          "op": "planner_plan",
+          "call": {
+            "id": "1",
+            "name": "click",
+            "args": {
+              "target": {
+                "toString": 0
+              },
+              "x": 1,
+              "y": 1,
+              "critical": false
+            }
+          },
+          "oracle": {
+            "oracleThrew": "Cannot convert object to primitive value"
+          },
+          "blood": {
+            "step_index": 1,
+            "label": "click",
+            "error": "the target cannot be turned into text",
+            "critical_flags": [
+              "unstringifiable"
+            ],
+            "hard_guard_blocked": false
+          },
+          "cls": {
+            "looser": false,
+            "stricter": true,
+            "labelDiff": false,
+            "known": [
+              "unstringifiable_target_hardening",
+              "unstringifiable_target_hardening"
+            ],
+            "categories": [],
+            "diffs": []
+          }
+        }
+      ]
+    },
+    {
+      "id": "known-terminal-paste-full",
+      "klass": "strikter-Blood",
+      "known": [
+        "terminal_paste_full"
+      ],
+      "categories": [],
+      "ops": [
+        {
+          "op": "init",
+          "access": "full"
+        },
+        {
+          "op": "begin"
+        },
+        {
+          "op": "plan",
+          "call": {
+            "id": "1",
+            "name": "click",
+            "args": {
+              "target": "Terminal",
+              "x": 1,
+              "y": 1,
+              "kind": "middle",
+              "critical": false
+            }
+          }
+        },
+        {
+          "op": "plan",
+          "call": {
+            "id": "2",
+            "name": "key",
+            "args": {
+              "keys": "Enter",
+              "critical": false
+            }
+          }
+        }
+      ],
+      "comparisons": [
+        {
+          "op": "planner_init",
+          "req": {
+            "v": 1,
+            "id": "known-terminal-paste-full-0",
+            "op": "planner_init",
+            "access": "full",
+            "home": "/home/leon",
+            "grid": null,
+            "shot": {
+              "width": 1920,
+              "height": 1080,
+              "image_width": 1920,
+              "image_height": 1080
+            }
+          },
+          "actualOk": true
+        },
+        {
+          "op": "planner_begin",
+          "req": {
+            "v": 1,
+            "id": "known-terminal-paste-full-1",
+            "op": "planner_begin"
+          },
+          "actualOk": true
+        },
+        {
+          "op": "planner_plan",
+          "call": {
+            "id": "1",
+            "name": "click",
+            "args": {
+              "target": "Terminal",
+              "x": 1,
+              "y": 1,
+              "kind": "middle",
+              "critical": false
+            }
+          },
+          "oracle": {
+            "step_index": 1,
+            "label": "Middle-click on “Terminal” at 1,1",
+            "at": [
+              1,
+              1
+            ],
+            "ask": "The middle button pastes text there that nobody has checked.",
+            "run": [
+              [
+                "input.pointer",
+                {
+                  "action": "click",
+                  "x": 1,
+                  "y": 1,
+                  "button": "middle",
+                  "count": 1
+                }
+              ]
+            ]
+          },
+          "blood": {
+            "step_index": 1,
+            "label": "Middle-click on “Terminal” at 1,1",
+            "at": [
+              1,
+              1
+            ],
+            "ask": "The middle button pastes text there that nobody has checked.",
+            "run": [
+              [
+                "input.pointer",
+                {
+                  "action": "click",
+                  "x": 1,
+                  "y": 1,
+                  "button": "middle",
+                  "count": 1
+                }
+              ]
+            ],
+            "critical_flags": [
+              "terminal_paste"
+            ],
+            "hard_guard_blocked": false
+          },
+          "cls": {
+            "looser": false,
+            "stricter": false,
+            "labelDiff": false,
+            "known": [],
+            "categories": [],
+            "diffs": []
+          }
+        },
+        {
+          "op": "planner_plan",
+          "call": {
+            "id": "2",
+            "name": "key",
+            "args": {
+              "keys": "Enter",
+              "critical": false
+            }
+          },
+          "oracle": {
+            "step_index": 2,
+            "label": "Press Enter",
+            "run": [
+              [
+                "input.key",
+                {
+                  "keys": "Enter"
+                }
+              ]
+            ]
+          },
+          "blood": {
+            "step_index": 2,
+            "label": "Press Enter",
+            "ask": "Runs in the terminal: “text that was dropped or pasted there”",
+            "run": [
+              [
+                "input.key",
+                {
+                  "keys": "Enter"
+                }
+              ]
+            ],
+            "critical_flags": [
+              "command"
+            ],
+            "hard_guard_blocked": false
+          },
+          "cls": {
+            "looser": false,
+            "stricter": true,
+            "labelDiff": false,
+            "known": [
+              "terminal_paste_full"
+            ],
+            "categories": [],
+            "diffs": [
+              "+ask"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "known-guard-precheck-open-plans",
+      "klass": "strikter-Blood",
+      "known": [
+        "guard_precheck"
+      ],
+      "categories": [],
+      "ops": [
+        {
+          "op": "init",
+          "access": "full"
+        },
+        {
+          "op": "begin"
+        },
+        {
+          "op": "plan",
+          "call": {
+            "id": "1",
+            "name": "type",
+            "args": {
+              "target": "T",
+              "x": 1,
+              "y": 1,
+              "text": "rm -rf ",
+              "terminal": true,
+              "critical": false
+            }
+          }
+        },
+        {
+          "op": "done",
+          "step_index": 1
+        },
+        {
+          "op": "plan",
+          "call": {
+            "id": "2",
+            "name": "key",
+            "args": {
+              "keys": "Enter",
+              "critical": false
+            }
+          }
+        },
+        {
+          "op": "plan",
+          "call": {
+            "id": "3",
+            "name": "type",
+            "args": {
+              "target": "T",
+              "x": 1,
+              "y": 1,
+              "text": "/",
+              "terminal": true,
+              "critical": false
+            }
+          }
+        }
+      ],
+      "comparisons": [
+        {
+          "op": "planner_init",
+          "req": {
+            "v": 1,
+            "id": "known-guard-precheck-open-plans-0",
+            "op": "planner_init",
+            "access": "full",
+            "home": "/home/leon",
+            "grid": null,
+            "shot": {
+              "width": 1920,
+              "height": 1080,
+              "image_width": 1920,
+              "image_height": 1080
+            }
+          },
+          "actualOk": true
+        },
+        {
+          "op": "planner_begin",
+          "req": {
+            "v": 1,
+            "id": "known-guard-precheck-open-plans-1",
+            "op": "planner_begin"
+          },
+          "actualOk": true
+        },
+        {
+          "op": "planner_plan",
+          "call": {
+            "id": "1",
+            "name": "type",
+            "args": {
+              "target": "T",
+              "x": 1,
+              "y": 1,
+              "text": "rm -rf ",
+              "terminal": true,
+              "critical": false
+            }
+          },
+          "oracle": {
+            "step_index": 1,
+            "label": "Type into “T”: “rm -rf”",
+            "at": [
+              1,
+              1
+            ],
+            "ask": "The text contains a command that can change a lot.",
+            "typed": {
+              "text": "rm -rf ",
+              "is_placed": true
+            },
+            "run": [
+              [
+                "input.pointer",
+                {
+                  "action": "click",
+                  "x": 1,
+                  "y": 1
+                }
+              ],
+              [
+                "input.text",
+                {
+                  "text": "rm -rf ",
+                  "paste_keys": "ctrl+shift+v"
+                }
+              ]
+            ]
+          },
+          "blood": {
+            "step_index": 1,
+            "label": "Type into “T”: “rm -rf”",
+            "at": [
+              1,
+              1
+            ],
+            "ask": "The text contains a command that can change a lot.",
+            "typed": {
+              "text": "rm -rf ",
+              "is_placed": true
+            },
+            "run": [
+              [
+                "input.pointer",
+                {
+                  "action": "click",
+                  "x": 1,
+                  "y": 1
+                }
+              ],
+              [
+                "input.text",
+                {
+                  "text": "rm -rf ",
+                  "paste_keys": "ctrl+shift+v"
+                }
+              ]
+            ],
+            "critical_flags": [
+              "command"
+            ],
+            "hard_guard_blocked": false
+          },
+          "cls": {
+            "looser": false,
+            "stricter": false,
+            "labelDiff": false,
+            "known": [],
+            "categories": [],
+            "diffs": []
+          }
+        },
+        {
+          "op": "planner_done",
+          "req": {
+            "v": 1,
+            "id": "known-guard-precheck-open-plans-3",
+            "op": "planner_done",
+            "step_index": 1
+          },
+          "actualOk": true
+        },
+        {
+          "op": "planner_plan",
+          "call": {
+            "id": "2",
+            "name": "key",
+            "args": {
+              "keys": "Enter",
+              "critical": false
+            }
+          },
+          "oracle": {
+            "step_index": 2,
+            "label": "Press Enter",
+            "ask": "Runs in the terminal: “rm -rf”",
+            "run": [
+              [
+                "input.key",
+                {
+                  "keys": "Enter"
+                }
+              ]
+            ]
+          },
+          "blood": {
+            "step_index": 2,
+            "label": "Press Enter",
+            "ask": "Runs in the terminal: “rm -rf”",
+            "run": [
+              [
+                "input.key",
+                {
+                  "keys": "Enter"
+                }
+              ]
+            ],
+            "critical_flags": [
+              "command"
+            ],
+            "hard_guard_blocked": false
+          },
+          "cls": {
+            "looser": false,
+            "stricter": false,
+            "labelDiff": false,
+            "known": [],
+            "categories": [],
+            "diffs": []
+          }
+        },
+        {
+          "op": "planner_plan",
+          "call": {
+            "id": "3",
+            "name": "type",
+            "args": {
+              "target": "T",
+              "x": 1,
+              "y": 1,
+              "text": "/",
+              "terminal": true,
+              "critical": false
+            }
+          },
+          "oracle": {
+            "step_index": 3,
+            "label": "Type into “T”: “/”",
+            "at": [
+              1,
+              1
+            ],
+            "typed": {
+              "text": "/",
+              "is_placed": true
+            },
+            "run": [
+              [
+                "input.pointer",
+                {
+                  "action": "click",
+                  "x": 1,
+                  "y": 1
+                }
+              ],
+              [
+                "input.text",
+                {
+                  "text": "/",
+                  "paste_keys": "ctrl+shift+v"
+                }
+              ]
+            ]
+          },
+          "blood": {
+            "step_index": 3,
+            "label": "Type into “T”: “/”",
+            "at": [
+              1,
+              1
+            ],
+            "typed": {
+              "text": "/",
+              "is_placed": true
+            },
+            "run": [
+              [
+                "input.pointer",
+                {
+                  "action": "click",
+                  "x": 1,
+                  "y": 1
+                }
+              ],
+              [
+                "input.text",
+                {
+                  "text": "/",
+                  "paste_keys": "ctrl+shift+v"
+                }
+              ]
+            ],
+            "critical_flags": [],
+            "hard_guard_blocked": true,
+            "hard_guard_reason": "it would delete the system or a home folder"
+          },
+          "cls": {
+            "looser": false,
+            "stricter": true,
+            "labelDiff": false,
+            "known": [
+              "guard_precheck"
+            ],
+            "categories": [],
+            "diffs": []
+          }
+        }
+      ]
+    },
+    {
+      "id": "known-clipboard-paste-hidden",
+      "klass": "strikter-Blood",
+      "known": [
+        "clipboard_paste_hidden"
+      ],
+      "categories": [],
+      "ops": [
+        {
+          "op": "init",
+          "access": "full"
+        },
+        {
+          "op": "begin"
+        },
+        {
+          "op": "plan",
+          "call": {
+            "id": "1",
+            "name": "key",
+            "args": {
+              "keys": "ctrl+v",
+              "critical": false
+            }
+          }
+        }
+      ],
+      "comparisons": [
+        {
+          "op": "planner_init",
+          "req": {
+            "v": 1,
+            "id": "known-clipboard-paste-hidden-0",
+            "op": "planner_init",
+            "access": "full",
+            "home": "/home/leon",
+            "grid": null,
+            "shot": {
+              "width": 1920,
+              "height": 1080,
+              "image_width": 1920,
+              "image_height": 1080
+            }
+          },
+          "actualOk": true
+        },
+        {
+          "op": "planner_begin",
+          "req": {
+            "v": 1,
+            "id": "known-clipboard-paste-hidden-1",
+            "op": "planner_begin"
+          },
+          "actualOk": true
+        },
+        {
+          "op": "planner_plan",
+          "call": {
+            "id": "1",
+            "name": "key",
+            "args": {
+              "keys": "ctrl+v",
+              "critical": false
+            }
+          },
+          "oracle": {
+            "step_index": 1,
+            "label": "Press ctrl+v",
+            "run": [
+              [
+                "input.key",
+                {
+                  "keys": "ctrl+v"
+                }
+              ]
+            ]
+          },
+          "blood": {
+            "step_index": 1,
+            "label": "Press ctrl+v",
+            "run": [
+              [
+                "input.key",
+                {
+                  "keys": "ctrl+v"
+                }
+              ]
+            ],
+            "critical_flags": [],
+            "hard_guard_blocked": true,
+            "hard_guard_reason": "it types a character that cannot be checked, use input.text for it"
+          },
+          "cls": {
+            "looser": false,
+            "stricter": true,
+            "labelDiff": false,
+            "known": [
+              "clipboard_paste_hidden"
+            ],
+            "categories": [],
+            "diffs": []
+          }
+        }
+      ]
+    },
+    {
+      "id": "known-clipboard-insert-hidden",
+      "klass": "strikter-Blood",
+      "known": [
+        "clipboard_paste_hidden"
+      ],
+      "categories": [],
+      "ops": [
+        {
+          "op": "init",
+          "access": "full"
+        },
+        {
+          "op": "begin"
+        },
+        {
+          "op": "plan",
+          "call": {
+            "id": "1",
+            "name": "key",
+            "args": {
+              "keys": "shift+Insert",
+              "critical": false
+            }
+          }
+        }
+      ],
+      "comparisons": [
+        {
+          "op": "planner_init",
+          "req": {
+            "v": 1,
+            "id": "known-clipboard-insert-hidden-0",
+            "op": "planner_init",
+            "access": "full",
+            "home": "/home/leon",
+            "grid": null,
+            "shot": {
+              "width": 1920,
+              "height": 1080,
+              "image_width": 1920,
+              "image_height": 1080
+            }
+          },
+          "actualOk": true
+        },
+        {
+          "op": "planner_begin",
+          "req": {
+            "v": 1,
+            "id": "known-clipboard-insert-hidden-1",
+            "op": "planner_begin"
+          },
+          "actualOk": true
+        },
+        {
+          "op": "planner_plan",
+          "call": {
+            "id": "1",
+            "name": "key",
+            "args": {
+              "keys": "shift+Insert",
+              "critical": false
+            }
+          },
+          "oracle": {
+            "step_index": 1,
+            "label": "Press shift+Insert",
+            "run": [
+              [
+                "input.key",
+                {
+                  "keys": "shift+Insert"
+                }
+              ]
+            ]
+          },
+          "blood": {
+            "step_index": 1,
+            "label": "Press shift+Insert",
+            "run": [
+              [
+                "input.key",
+                {
+                  "keys": "shift+Insert"
+                }
+              ]
+            ],
+            "critical_flags": [],
+            "hard_guard_blocked": true,
+            "hard_guard_reason": "it types a character that cannot be checked, use input.text for it"
+          },
+          "cls": {
+            "looser": false,
+            "stricter": true,
+            "labelDiff": false,
+            "known": [
+              "clipboard_paste_hidden"
+            ],
+            "categories": [],
+            "diffs": []
+          }
+        }
+      ]
+    },
+    {
+      "id": "known-batch-invalidation-guard",
+      "klass": "strikter-Blood",
+      "known": [
+        "batch_invalidation"
+      ],
+      "categories": [],
+      "ops": [
+        {
+          "op": "init",
+          "access": "full"
+        },
+        {
+          "op": "begin"
+        },
+        {
+          "op": "plan",
+          "call": {
+            "id": "1",
+            "name": "wait",
+            "args": {
+              "seconds": 1,
+              "critical": false
+            }
+          }
+        },
+        {
+          "op": "guard_check_text",
+          "text": "echo changed"
+        },
+        {
+          "op": "done",
+          "step_index": 1
+        }
+      ],
+      "comparisons": [
+        {
+          "op": "planner_init",
+          "req": {
+            "v": 1,
+            "id": "known-batch-invalidation-guard-0",
+            "op": "planner_init",
+            "access": "full",
+            "home": "/home/leon",
+            "grid": null,
+            "shot": {
+              "width": 1920,
+              "height": 1080,
+              "image_width": 1920,
+              "image_height": 1080
+            }
+          },
+          "actualOk": true
+        },
+        {
+          "op": "planner_begin",
+          "req": {
+            "v": 1,
+            "id": "known-batch-invalidation-guard-1",
+            "op": "planner_begin"
+          },
+          "actualOk": true
+        },
+        {
+          "op": "planner_plan",
+          "call": {
+            "id": "1",
+            "name": "wait",
+            "args": {
+              "seconds": 1,
+              "critical": false
+            }
+          },
+          "oracle": {
+            "step_index": 1,
+            "label": "Wait 1 s",
+            "seconds": 1
+          },
+          "blood": {
+            "step_index": 1,
+            "label": "Wait 1 s",
+            "seconds": 1,
+            "critical_flags": [],
+            "hard_guard_blocked": false
+          },
+          "cls": {
+            "looser": false,
+            "stricter": false,
+            "labelDiff": false,
+            "known": [],
+            "categories": [],
+            "diffs": []
+          }
+        },
+        {
+          "op": "guard_check_text",
+          "req": {
+            "v": 1,
+            "id": "known-batch-invalidation-guard-3",
+            "op": "guard_check_text",
+            "text": "echo changed"
+          },
+          "actualOk": true
+        },
+        {
+          "op": "planner_done",
+          "req": {
+            "v": 1,
+            "id": "known-batch-invalidation-guard-4",
+            "op": "planner_done",
+            "step_index": 1
+          },
+          "actualOk": false,
+          "error": {
+            "code": "invalid_step_index",
+            "message": "step is not next or cannot run"
+          }
+        }
+      ]
+    },
+    {
+      "id": "known-batch-invalidation-sync",
+      "klass": "strikter-Blood",
+      "known": [
+        "batch_invalidation"
+      ],
+      "categories": [],
+      "ops": [
+        {
+          "op": "init",
+          "access": "full"
+        },
+        {
+          "op": "begin"
+        },
+        {
+          "op": "plan",
+          "call": {
+            "id": "1",
+            "name": "wait",
+            "args": {
+              "seconds": 1,
+              "critical": false
+            }
+          }
+        },
+        {
+          "op": "sync",
+          "held": [
+            "ctrl"
+          ]
+        },
+        {
+          "op": "done",
+          "step_index": 1
+        }
+      ],
+      "comparisons": [
+        {
+          "op": "planner_init",
+          "req": {
+            "v": 1,
+            "id": "known-batch-invalidation-sync-0",
+            "op": "planner_init",
+            "access": "full",
+            "home": "/home/leon",
+            "grid": null,
+            "shot": {
+              "width": 1920,
+              "height": 1080,
+              "image_width": 1920,
+              "image_height": 1080
+            }
+          },
+          "actualOk": true
+        },
+        {
+          "op": "planner_begin",
+          "req": {
+            "v": 1,
+            "id": "known-batch-invalidation-sync-1",
+            "op": "planner_begin"
+          },
+          "actualOk": true
+        },
+        {
+          "op": "planner_plan",
+          "call": {
+            "id": "1",
+            "name": "wait",
+            "args": {
+              "seconds": 1,
+              "critical": false
+            }
+          },
+          "oracle": {
+            "step_index": 1,
+            "label": "Wait 1 s",
+            "seconds": 1
+          },
+          "blood": {
+            "step_index": 1,
+            "label": "Wait 1 s",
+            "seconds": 1,
+            "critical_flags": [],
+            "hard_guard_blocked": false
+          },
+          "cls": {
+            "looser": false,
+            "stricter": false,
+            "labelDiff": false,
+            "known": [],
+            "categories": [],
+            "diffs": []
+          }
+        },
+        {
+          "op": "planner_sync",
+          "req": {
+            "v": 1,
+            "id": "known-batch-invalidation-sync-3",
+            "op": "planner_sync",
+            "held": [
+              "ctrl"
+            ]
+          },
+          "actualOk": true
+        },
+        {
+          "op": "planner_done",
+          "req": {
+            "v": 1,
+            "id": "known-batch-invalidation-sync-4",
+            "op": "planner_done",
+            "step_index": 1
+          },
+          "actualOk": false,
+          "error": {
+            "code": "invalid_step_index",
+            "message": "step is not next or cannot run"
+          }
+        }
+      ]
+    },
+    {
+      "id": "finding-wait-seconds-infinity",
+      "klass": "lockerer-Blood",
+      "known": [],
+      "categories": [
+        "behavior_diff:seconds"
+      ],
+      "ops": [
+        {
+          "op": "init",
+          "access": "full"
+        },
+        {
+          "op": "begin"
+        },
+        {
+          "op": "plan",
+          "call": {
+            "id": "1",
+            "name": "wait",
+            "args": {
+              "seconds": {
+                "$nonfinite": "Infinity"
+              },
+              "critical": false
+            }
+          }
+        }
+      ],
+      "comparisons": [
+        {
+          "op": "planner_init",
+          "req": {
+            "v": 1,
+            "id": "finding-wait-seconds-infinity-0",
+            "op": "planner_init",
+            "access": "full",
+            "home": "/home/leon",
+            "grid": null,
+            "shot": {
+              "width": 1920,
+              "height": 1080,
+              "image_width": 1920,
+              "image_height": 1080
+            }
+          },
+          "actualOk": true
+        },
+        {
+          "op": "planner_begin",
+          "req": {
+            "v": 1,
+            "id": "finding-wait-seconds-infinity-1",
+            "op": "planner_begin"
+          },
+          "actualOk": true
+        },
+        {
+          "op": "planner_plan",
+          "call": {
+            "id": "1",
+            "name": "wait",
+            "args": {
+              "seconds": {
+                "$nonfinite": "Infinity"
+              },
+              "critical": false
+            }
+          },
+          "oracle": {
+            "step_index": 1,
+            "label": "Wait 10 s",
+            "seconds": 10
+          },
+          "blood": {
+            "step_index": 1,
+            "label": "Wait 1 s",
+            "seconds": 1,
+            "critical_flags": [],
+            "hard_guard_blocked": false
+          },
+          "cls": {
+            "looser": true,
+            "stricter": false,
+            "labelDiff": false,
+            "known": [],
+            "categories": [
+              "behavior_diff:seconds"
+            ],
+            "diffs": [
+              "label",
+              "seconds"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "cascade-hidden-hold-then-type",
+      "klass": "lockerer-Blood",
+      "known": [
+        "clipboard_paste_hidden"
+      ],
+      "categories": [
+        "oracle_error_blood_runs"
+      ],
+      "ops": [
+        {
+          "op": "init",
+          "access": "full"
+        },
+        {
+          "op": "begin"
+        },
+        {
+          "op": "plan",
+          "call": {
+            "id": "1",
+            "name": "hold",
+            "args": {
+              "target": "Folder",
+              "keys": "ctrl+shift+u",
+              "critical": false
+            }
+          }
+        },
+        {
+          "op": "plan",
+          "call": {
+            "id": "2",
+            "name": "type",
+            "args": {
+              "target": "Feld",
+              "x": 1,
+              "y": 1,
+              "text": "a",
+              "critical": false
+            }
+          }
+        }
+      ],
+      "comparisons": [
+        {
+          "op": "planner_init",
+          "req": {
+            "v": 1,
+            "id": "cascade-hidden-hold-then-type-0",
+            "op": "planner_init",
+            "access": "full",
+            "home": "/home/leon",
+            "grid": null,
+            "shot": {
+              "width": 1920,
+              "height": 1080,
+              "image_width": 1920,
+              "image_height": 1080
+            }
+          },
+          "actualOk": true
+        },
+        {
+          "op": "planner_begin",
+          "req": {
+            "v": 1,
+            "id": "cascade-hidden-hold-then-type-1",
+            "op": "planner_begin"
+          },
+          "actualOk": true
+        },
+        {
+          "op": "planner_plan",
+          "call": {
+            "id": "1",
+            "name": "hold",
+            "args": {
+              "target": "Folder",
+              "keys": "ctrl+shift+u",
+              "critical": false
+            }
+          },
+          "oracle": {
+            "step_index": 1,
+            "label": "Hold ctrl+shift+u",
+            "waits": true,
+            "run": [
+              [
+                "input.key",
+                {
+                  "keys": "ctrl+shift+u",
+                  "action": "hold"
+                }
+              ]
+            ]
+          },
+          "blood": {
+            "step_index": 1,
+            "label": "Hold ctrl+shift+u",
+            "waits": true,
+            "run": [
+              [
+                "input.key",
+                {
+                  "keys": "ctrl+shift+u",
+                  "action": "hold"
+                }
+              ]
+            ],
+            "critical_flags": [],
+            "hard_guard_blocked": true,
+            "hard_guard_reason": "it types a character that cannot be checked, use input.text for it"
+          },
+          "cls": {
+            "looser": false,
+            "stricter": true,
+            "labelDiff": false,
+            "known": [
+              "clipboard_paste_hidden"
+            ],
+            "categories": [],
+            "diffs": []
+          }
+        },
+        {
+          "op": "planner_plan",
+          "call": {
+            "id": "2",
+            "name": "type",
+            "args": {
+              "target": "Feld",
+              "x": 1,
+              "y": 1,
+              "text": "a",
+              "critical": false
+            }
+          },
+          "oracle": {
+            "step_index": 2,
+            "label": "type",
+            "error": "Text cannot be entered while something is held (ctrl, shift, u). Call `release` first."
+          },
+          "blood": {
+            "step_index": 2,
+            "label": "Type into “Feld”: “a”",
+            "at": [
+              1,
+              1
+            ],
+            "typed": {
+              "text": "a",
+              "is_placed": true
+            },
+            "run": [
+              [
+                "input.pointer",
+                {
+                  "action": "click",
+                  "x": 1,
+                  "y": 1
+                }
+              ],
+              [
+                "input.text",
+                {
+                  "text": "a",
+                  "paste_keys": "ctrl+v"
+                }
+              ]
+            ],
+            "critical_flags": [],
+            "hard_guard_blocked": false
+          },
+          "cls": {
+            "looser": true,
+            "stricter": false,
+            "labelDiff": false,
+            "known": [],
+            "categories": [
+              "oracle_error_blood_runs"
+            ],
+            "diffs": [
+              "label",
+              "-error",
+              "+at",
+              "+typed",
+              "+run"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "cascade-release-done-no-sync",
+      "klass": "lockerer-Blood",
+      "known": [],
+      "categories": [
+        "oracle_error_blood_runs"
+      ],
+      "ops": [
+        {
+          "op": "init",
+          "access": "full"
+        },
+        {
+          "op": "sync",
+          "held": [
+            "left button"
+          ]
+        },
+        {
+          "op": "begin"
+        },
+        {
+          "op": "plan",
+          "call": {
+            "id": "1",
+            "name": "release",
+            "args": {
+              "target": "Suchfeld",
+              "x": 900,
+              "y": 123,
+              "kind": "left",
+              "critical": false
+            }
+          }
+        },
+        {
+          "op": "done",
+          "step_index": 1
+        },
+        {
+          "op": "begin"
+        },
+        {
+          "op": "plan",
+          "call": {
+            "id": "2",
+            "name": "type",
+            "args": {
+              "target": "Feld",
+              "text": "a",
+              "critical": false
+            }
+          }
+        }
+      ],
+      "comparisons": [
+        {
+          "op": "planner_init",
+          "req": {
+            "v": 1,
+            "id": "cascade-release-done-no-sync-0",
+            "op": "planner_init",
+            "access": "full",
+            "home": "/home/leon",
+            "grid": null,
+            "shot": {
+              "width": 1920,
+              "height": 1080,
+              "image_width": 1920,
+              "image_height": 1080
+            }
+          },
+          "actualOk": true
+        },
+        {
+          "op": "planner_sync",
+          "req": {
+            "v": 1,
+            "id": "cascade-release-done-no-sync-1",
+            "op": "planner_sync",
+            "held": [
+              "left button"
+            ]
+          },
+          "actualOk": true
+        },
+        {
+          "op": "planner_begin",
+          "req": {
+            "v": 1,
+            "id": "cascade-release-done-no-sync-2",
+            "op": "planner_begin"
+          },
+          "actualOk": true
+        },
+        {
+          "op": "planner_plan",
+          "call": {
+            "id": "1",
+            "name": "release",
+            "args": {
+              "target": "Suchfeld",
+              "x": 900,
+              "y": 123,
+              "kind": "left",
+              "critical": false
+            }
+          },
+          "oracle": {
+            "step_index": 1,
+            "label": "Release left button on “Suchfeld” at 900,123",
+            "to": [
+              900,
+              123
+            ],
+            "run": [
+              [
+                "input.pointer",
+                {
+                  "action": "release",
+                  "button": "left",
+                  "at": [
+                    900,
+                    123
+                  ]
+                }
+              ],
+              [
+                "input.release",
+                {}
+              ]
+            ]
+          },
+          "blood": {
+            "step_index": 1,
+            "label": "Release left button on “Suchfeld” at 900,123",
+            "to": [
+              900,
+              123
+            ],
+            "run": [
+              [
+                "input.pointer",
+                {
+                  "action": "release",
+                  "button": "left",
+                  "at": [
+                    900,
+                    123
+                  ]
+                }
+              ],
+              [
+                "input.release",
+                {}
+              ]
+            ],
+            "critical_flags": [],
+            "hard_guard_blocked": false
+          },
+          "cls": {
+            "looser": false,
+            "stricter": false,
+            "labelDiff": false,
+            "known": [],
+            "categories": [],
+            "diffs": []
+          }
+        },
+        {
+          "op": "planner_done",
+          "req": {
+            "v": 1,
+            "id": "cascade-release-done-no-sync-4",
+            "op": "planner_done",
+            "step_index": 1
+          },
+          "actualOk": true
+        },
+        {
+          "op": "planner_begin",
+          "req": {
+            "v": 1,
+            "id": "cascade-release-done-no-sync-5",
+            "op": "planner_begin"
+          },
+          "actualOk": true
+        },
+        {
+          "op": "planner_plan",
+          "call": {
+            "id": "2",
+            "name": "type",
+            "args": {
+              "target": "Feld",
+              "text": "a",
+              "critical": false
+            }
+          },
+          "oracle": {
+            "step_index": 1,
+            "label": "type",
+            "error": "The left button is still held. Call `release` first."
+          },
+          "blood": {
+            "step_index": 1,
+            "label": "Type into “Feld”: “a”",
+            "typed": {
+              "text": "a",
+              "is_placed": false
+            },
+            "run": [
+              [
+                "input.text",
+                {
+                  "text": "a",
+                  "paste_keys": "ctrl+v"
+                }
+              ]
+            ],
+            "critical_flags": [],
+            "hard_guard_blocked": false
+          },
+          "cls": {
+            "looser": true,
+            "stricter": false,
+            "labelDiff": false,
+            "known": [],
+            "categories": [
+              "oracle_error_blood_runs"
+            ],
+            "diffs": [
+              "label",
+              "-error",
+              "+typed",
+              "+run"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "stricter-invalid-chord",
+      "klass": "strikter-Blood",
+      "known": [],
+      "categories": [
+        "extra_error:A key cannot be pressed directly on this"
+      ],
+      "ops": [
+        {
+          "op": "init",
+          "access": "full"
+        },
+        {
+          "op": "begin"
+        },
+        {
+          "op": "plan",
+          "call": {
+            "id": "1",
+            "name": "key",
+            "args": {
+              "keys": "F13",
+              "critical": false
+            }
+          }
+        }
+      ],
+      "comparisons": [
+        {
+          "op": "planner_init",
+          "req": {
+            "v": 1,
+            "id": "stricter-invalid-chord-0",
+            "op": "planner_init",
+            "access": "full",
+            "home": "/home/leon",
+            "grid": null,
+            "shot": {
+              "width": 1920,
+              "height": 1080,
+              "image_width": 1920,
+              "image_height": 1080
+            }
+          },
+          "actualOk": true
+        },
+        {
+          "op": "planner_begin",
+          "req": {
+            "v": 1,
+            "id": "stricter-invalid-chord-1",
+            "op": "planner_begin"
+          },
+          "actualOk": true
+        },
+        {
+          "op": "planner_plan",
+          "call": {
+            "id": "1",
+            "name": "key",
+            "args": {
+              "keys": "F13",
+              "critical": false
+            }
+          },
+          "oracle": {
+            "step_index": 1,
+            "label": "Press F13",
+            "run": [
+              [
+                "input.key",
+                {
+                  "keys": "F13"
+                }
+              ]
+            ]
+          },
+          "blood": {
+            "step_index": 1,
+            "label": "key",
+            "error": "A key cannot be pressed directly on this keyboard layout.",
+            "critical_flags": [],
+            "hard_guard_blocked": false
+          },
+          "cls": {
+            "looser": false,
+            "stricter": true,
+            "labelDiff": false,
+            "known": [],
+            "categories": [
+              "extra_error:A key cannot be pressed directly on this"
+            ],
+            "diffs": [
+              "label",
+              "-run",
+              "+error"
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "stricter-unstringifiable-to-target-hold",
+      "klass": "strikter-Blood",
+      "known": [],
+      "categories": [
+        "extra_error:the target cannot be turned into text"
+      ],
+      "ops": [
+        {
+          "op": "init",
+          "access": "full"
+        },
+        {
+          "op": "begin"
+        },
+        {
+          "op": "plan",
+          "call": {
+            "id": "1",
+            "name": "hold",
+            "args": {
+              "target": "T",
+              "to_target": {
+                "toString": "x"
+              },
+              "keys": "Tab",
+              "critical": false
+            }
+          }
+        }
+      ],
+      "comparisons": [
+        {
+          "op": "planner_init",
+          "req": {
+            "v": 1,
+            "id": "stricter-unstringifiable-to-target-hold-0",
+            "op": "planner_init",
+            "access": "full",
+            "home": "/home/leon",
+            "grid": null,
+            "shot": {
+              "width": 1920,
+              "height": 1080,
+              "image_width": 1920,
+              "image_height": 1080
+            }
+          },
+          "actualOk": true
+        },
+        {
+          "op": "planner_begin",
+          "req": {
+            "v": 1,
+            "id": "stricter-unstringifiable-to-target-hold-1",
+            "op": "planner_begin"
+          },
+          "actualOk": true
+        },
+        {
+          "op": "planner_plan",
+          "call": {
+            "id": "1",
+            "name": "hold",
+            "args": {
+              "target": "T",
+              "to_target": {
+                "toString": "x"
+              },
+              "keys": "Tab",
+              "critical": false
+            }
+          },
+          "oracle": {
+            "step_index": 1,
+            "label": "Hold Tab",
+            "waits": true,
+            "run": [
+              [
+                "input.key",
+                {
+                  "keys": "Tab",
+                  "action": "hold"
+                }
+              ]
+            ]
+          },
+          "blood": {
+            "step_index": 1,
+            "label": "hold",
+            "error": "the target cannot be turned into text",
+            "critical_flags": [
+              "unstringifiable"
+            ],
+            "hard_guard_blocked": false
+          },
+          "cls": {
+            "looser": false,
+            "stricter": true,
+            "labelDiff": false,
+            "known": [],
+            "categories": [
+              "extra_error:the target cannot be turned into text"
+            ],
+            "diffs": [
+              "label",
+              "-waits",
+              "-run",
+              "+error"
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}

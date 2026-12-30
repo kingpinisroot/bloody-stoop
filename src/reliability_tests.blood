@@ -1,0 +1,306 @@
+namespace bloody_stoop
+
+test "R2-12 JSON overflow canonicalizes to null in prefixes and input comparisons" {
+    for n in ["1e309","1e400","-1e400"] {
+        assert js_canonical(std.json.Value.parse(n)?)=="null"
+        assert same_call("{\"v\":[$n]}","{\"v\":[null]}")
+        let a=input_of("[\"input.text\",{\"text\":[$n]}]")
+        let b=input_of(r#"["input.text",{"text":[null]}]"#)
+        assert a.encoded==b.encoded && a.params==b.params
+    }
+}
+
+priv fn attempt(step: Step, fate: Fate) -> Tried {
+    let result=match fate {
+        .Done => "Done.", .Failed => "Failed: nein", .Skipped => "Skipped", .Paused => "Paused", .Declined => "Declined",
+    }
+    Tried { label:step.label.clone(),run:step.run.clone(),result:move result,fate }
+}
+
+priv fn button(x: u64, y: u64, extra: str) -> Tried {
+    let p=fresh(true)
+    attempt(action(mut p,"click","{\"x\":$x,\"y\":$y,\"target\":\"Knopf\",\"critical\":false$extra}"),.Done)
+}
+
+priv fn sample_try(kind: str) -> Tried {
+    let p=fresh(true)
+    let step=match kind {
+        "drag" => action(mut p,"drag",r#"{"x":10,"y":20,"to_x":300,"to_y":400}"#),
+        "scroll" => action(mut p,"scroll",r#"{"x":10,"y":20,"direction":"down","amount":2}"#),
+        "wait" => action(mut p,"wait","{}"),
+        "type" => action(mut p,"type",r#"{"text":"a","target":"Feld"}"#),
+        "click" => action(mut p,"click",r#"{"x":100,"y":100,"target":"Knopf"}"#),
+        "release" => action(mut p,"release","{}"),
+        _ => key(mut p,kind),
+    }
+    attempt(step,.Done)
+}
+
+priv fn started() -> Reliability {
+    let r=watcher("Öffne",false)
+    assert saw(mut r,"Start").hint==""
+    r
+}
+
+priv fn play(mut r: Reliability, t: Tried, screen: str) -> Observation {
+    acted(mut r,[t.clone()])
+    saw(mut r,screen)
+}
+
+priv fn level(o: Observation) -> str {
+    if o.stuck.starts_with("Gave up after") { return "stop" }
+    if o.hint.starts_with("This is the last hint") { return "last" }
+    if o.hint.contains("Change your strategy now") { return "change" }
+    if o.hint.contains("going in circles") { return "circle" }
+    if o.hint.contains("exactly this") { return "often" }
+    if o.hint.contains("back and forth") { return "swing" }
+    o.hint.clone()
+}
+
+test "reliability R1 useless clicks" {
+    let r=started()
+    let c=sample_try("click")
+    assert level(play(mut r,c,"Start"))==""
+    let one=play(mut r,c,"Start")
+    assert one.hint=="2 steps have brought nothing. Change your strategy now instead of repeating them. ${advice(.Click)}"
+    let two=play(mut r,c,"Start")
+    assert two.hint.contains("fundamentally different") && two.hint.ends_with("say honestly what could not be done. One more step without progress ends this run.")
+    assert play(mut r,c,"Start").stuck=="Gave up after 4 steps without progress: the screen did not change anymore, and another strategy did not help either. The last one: Click on “Knopf” at 100,100"
+}
+
+test "reliability R2 near spots and exact inputs" {
+    let r=started()
+    let f=started()
+    let p=fresh(true)
+    let a=sample_try("click")
+    let b=button(117,116,"")
+    let c=attempt(action(mut p,"click",r#"{"target":"OK","x":110,"y":90}"#),.Done)
+    let d=button(95,105,"")
+    let levels: Vec<str>=[]
+    for t in [a.clone(),b.clone(),c.clone(),d] { levels.push(level(play(mut r,t,"Start"))) }
+    assert levels==["","change","last","stop"]
+    assert level(play(mut f,b,"a"))==""
+    assert level(play(mut f,c,"b"))==""
+    assert play(mut f,a,"c").hint.contains("almost exactly this 3 times")
+    for different in [button(125,100,""),button(100,100,r#","kind":"double""#),button(100,100,r#","modifiers":["ctrl"]"#)] {
+        let w=started()
+        assert level(play(mut w,a,"a"))==""
+        assert level(play(mut w,different,"b"))==""
+        assert level(play(mut w,a,"c"))==""
+        assert level(play(mut w,different,"d"))=="swing"
+    }
+    for end in [324u64,325] {
+        let w=started()
+        let drag=sample_try("drag")
+        assert level(play(mut w,drag,"a"))==""
+        assert level(play(mut w,drag,"b"))==""
+        let t=attempt(action(mut p,"drag","{\"x\":34,\"y\":20,\"to_x\":$end,\"to_y\":400}"),.Done)
+        assert level(play(mut w,t,"c"))==(if end==324 { "often" } else { "" })
+    }
+}
+
+test "reliability R3 R4 varied steps and advice" {
+    let r=started()
+    let levels: Vec<str>=[]
+    for t in [button(1,1,""),button(300,1,""),sample_try("Enter"),sample_try("type"),button(900,1,"")] {
+        levels.push(level(play(mut r,t,"Start")))
+    }
+    assert levels==["","change","change","last","stop"]
+    let kinds=["click","drag","scroll","Tab","type","mixed"]
+    let expected=["shortcut","cut and paste","click into the scrollable area","another window or field. Click into the target first","Click into the target field first","right window has the focus"]
+    for i in 0u64..kinds.len() {
+        let w=started()
+        let batch: Vec<Tried>=if i==5 { [sample_try("click"),sample_try("Tab")] } else { [sample_try(kinds[i])] }
+        acted(mut w,batch)
+        assert saw(mut w,"Start").hint==""
+        acted(mut w,batch)
+        assert saw(mut w,"Start").hint.contains(expected[i])
+    }
+}
+
+test "reliability R5 circles rings blinking and fresh screens" {
+    let r=watcher("Run",false)
+    assert saw(mut r,"A").hint==""
+    let expected=["","","","circle","circle","last","stop"]
+    for i in 0u64..7 {
+        let o=if i%2==0 { play(mut r,sample_try("Tab"),"B") } else { play(mut r,sample_try("Enter"),"A") }
+        assert level(o)==expected[i]
+        if i==6 { assert o.stuck.contains("the same actions kept leading back to the same screens") }
+    }
+    let ring=started()
+    let screens=["a","b","Start"]
+    let clicks=[button(1,1,""),button(500,1,""),button(900,1,"")]
+    let ring_levels=["","","","","circle","circle","last","stop","stop"]
+    for i in 0u64..9 {
+        assert level(play(mut ring,clicks[i%3],screens[i%3]))==ring_levels[i]
+    }
+    let blinking=started()
+    let cursor_levels=["","","often","circle","circle","last","stop"]
+    for i in 0u64..7 {
+        let o=play(mut blinking,sample_try("click"),if i%2==0 { "Cursor" } else { "Start" })
+        assert level(o)==cursor_levels[i]
+        if i==2 { assert o.hint.contains("done exactly this 3 times") }
+    }
+    let fresh_screens=started()
+    for i in 0u64..40 {
+        let t=if i%2==0 { sample_try("click") } else { sample_try("Tab") }
+        let name=level(play(mut fresh_screens,t,"$i"))
+        assert name==(if i<3 { "" } else if i==3 { "swing" } else { "often" })
+    }
+}
+
+test "reliability R6 paging waiting and resets" {
+    for k in ["scroll","PageDown","Down","space","ctrl+PageDown"] {
+        let r=started()
+        let t=sample_try(k)
+        assert !t.run.is_empty()
+        for i in 0u64..12 { assert level(play(mut r,t,"$i"))=="" }
+        if k=="scroll" {
+            let p=fresh(true)
+            let up=attempt(action(mut p,"scroll",r#"{"x":10,"y":20,"direction":"up","amount":2}"#),.Done)
+            for i in 0u64..11 { assert level(play(mut r,up,"${10-i}"))=="" }
+        }
+    }
+    let w=started()
+    for _ in 0u64..20 { assert level(play(mut w,sample_try("wait"),"Start"))=="" }
+    assert !w.has_acted
+    let scroll=sample_try("scroll")
+    for s in ["a","b","b"] { assert level(play(mut w,scroll,s))=="" }
+    assert play(mut w,scroll,"b").hint.contains("end is reached")
+    assert level(play(mut w,scroll,"new"))=="" && w.sight.points==0
+}
+
+priv fn problem_try(fate: Fate) -> Tried {
+    let p=fresh(true)
+    attempt(action(mut p,"type",r#"{"text":"a","target":"Feld"}"#),fate)
+}
+
+test "reliability R7 decline only permits unrelated work" {
+    let r=started()
+    let t=sample_try("click")
+    let no=problem_try(.Declined)
+    acted(mut r,[problem_try(.Failed)])
+    for _ in 0u64..9 { assert level(play(mut r,no,"Start"))=="" }
+    assert finish(mut r,"Nicht gelöscht, weil du abgelehnt hast.",false).done
+    for k in ["wait","scroll","release"] {
+        acted(mut r,[sample_try(k)])
+        assert r.is_declined
+    }
+    for i in 0u64..3 {
+        let h=play(mut r,t,"Start").hint
+        if i>0 {
+            assert h.contains(REFUSED)
+            let rest=h.replace(REFUSED,"")
+            for phrase in ["shortcut","keyboard","menu","focus","scroll","do what is missing","different","do something else","another way"] { assert !rest.contains(phrase) }
+        }
+        if i==2 { assert h.ends_with("One more step without progress ends this run.") }
+    }
+    assert !r.is_declined && r.was_declined
+    acted(mut r,[no.clone()])
+    let issue=finish(mut r,"I deleted it.",false)
+    assert issue.is_question && issue.text.contains(REFUSED) && !issue.text.contains("do what is missing")
+    assert finish(mut r,"I deleted it.",false).text.starts_with("The user declined the last action")
+    acted(mut r,[problem_try(.Failed)])
+    assert !finish(mut r,"I could not open it.",false).done
+}
+
+priv fn tired() -> Reliability {
+    let r=started()
+    assert level(play(mut r,sample_try("click"),"Start"))==""
+    acted(mut r,[sample_try("click")])
+    r
+}
+
+test "reliability R8 unanswered shots replace earlier judgments" {
+    let r=tired()
+    let h=saw(mut r,"Start").hint
+    assert h.starts_with("2 steps have brought nothing")
+    for _ in 0u64..9 { assert saw(mut r,"Start").hint==h }
+    assert level(play(mut r,sample_try("click"),"Start"))=="last"
+    assert level(play(mut r,sample_try("click"),"Start"))=="stop"
+    let w=tired()
+    assert saw(mut w,"Start").hint==h
+    assert level(saw(mut w,"neu"))==""
+    assert saw(mut w,"Start").hint==h
+    assert level(saw(mut w,"neu"))==""
+    assert finish(mut w,"Erledigt.",false).done
+    let paused=tired()
+    assert saw(mut paused,"Start").hint==h
+    interrupted(mut paused)
+    assert level(saw(mut paused,"Start"))=="" && paused.sight.screens.contains("Start")
+}
+
+test "reliability R9 one question and finish objections" {
+    let r=started()
+    assert finish(mut r,"6.4 GiB free",false).done
+    let text="Ich klicke jetzt auf Senden."
+    assert finish(mut r,text,false).is_question
+    assert finish(mut r,text,false).text=="The model only announced a step and did not carry it out: “$text”"
+    for fate in [Fate.Failed,Fate.Skipped] {
+        let w=started()
+        acted(mut w,[problem_try(fate)])
+        for k in ["wait","scroll"] { acted(mut w,[sample_try(k)]) }
+        assert finish(mut w,"Please sign in.",false).done
+        let question=finish(mut w,"OK",false)
+        assert question.is_question && question.text.contains("last step did not work")
+        if fate==.Failed { assert question.text.contains("“Type into “Feld”: “a”: Failed: nein”") }
+        assert finish(mut w,"OK",false).done
+        acted(mut w,[sample_try("click")])
+        assert w.sight.doubt.kind=="" && finish(mut w,"OK",false).done
+    }
+    let w=started()
+    assert level(play(mut w,sample_try("click"),"Start"))==""
+    assert finish(mut w,"OK",false).text.contains("did not change the screen at all")
+    let qtask=watcher("How many?",false)
+    assert saw(mut qtask,"A").hint==""
+    assert level(play(mut qtask,sample_try("click"),"A"))==""
+    assert finish(mut qtask,"3",false).done
+    for task in ["Did it work?","Did it work then delete the file","Lösche ihn"] {
+        let v=watcher(task,true)
+        assert finish(mut v,"I sent it.",false).text.contains("not a single input was carried out")
+        let end=finish(mut v,"I sent it.",false)
+        assert end.done==(task=="Did it work?")
+        if !end.done { assert end.text=="The model claims a step that it never carried out: “I sent it.”" }
+    }
+}
+
+test "reliability R10 admission does not excuse a separate claim" {
+    let text="Ich habe die Mail gesendet. Die Kopie konnte ich nicht speichern."
+    let r=started()
+    assert finish(mut r,text,false).is_question
+    assert !finish(mut r,text,false).done
+    let w=started()
+    acted(mut w,[sample_try("click")])
+    assert finish(mut w,text,false).done
+    acted(mut w,[problem_try(.Failed)])
+    let answer=finish(mut w,text,false)
+    assert !answer.done && !answer.is_question && answer.text==text
+}
+
+test "reliability N1 N9 decline episodes and exact last-step objections" {
+    let r=started()
+    acted(mut r,[problem_try(.Declined)])
+    assert finish(mut r,"I sent it.",false).is_question
+    assert finish(mut r,"I could not send it.",false).done
+    acted(mut r,[sample_try("click")])
+    assert !r.is_declined && r.was_declined
+    assert saw(mut r,"Start").hint==""
+    assert level(play(mut r,sample_try("click"),"Start"))=="change"
+    acted(mut r,[problem_try(.Paused)])
+    assert r.sight.doubt.kind=="" && !finish(mut r,"I could not send it.",false).done
+    let w=started()
+    acted(mut w,[problem_try(.Failed)])
+    let result=finish(mut w,"Alles gut.",true)
+    assert !result.done && result.text=="The last step did not work (“Type into “Feld”: “a”: Failed: nein”), but the model reports a result: “Alles gut.”"
+    let no_change=started()
+    assert level(play(mut no_change,sample_try("click"),"Start"))==""
+    assert finish(mut no_change,"OK",true).done
+}
+
+test "G4-25 exact inputs normalize numbers and similar inputs omit nested coordinates" {
+    let a=Round { inputs:[input_of(r#"["input.text",{"text":[{"x":1,"y":2,"meta":{"to_x":3,"to_y":4}}]}]"#)] }
+    let b=Round { inputs:[input_of(r#"["input.text",{"text":[{"x":1.0,"y":2.0,"meta":{"to_x":3.0,"to_y":4.0}}]}]"#)] }
+    let c=Round { inputs:[input_of(r#"["input.text",{"text":[{"x":7,"y":8,"meta":{"to_x":9,"to_y":10}}]}]"#)] }
+    assert repetition([a.clone(),b.clone(),a.clone()],false).hint.starts_with("You have done exactly")
+    assert alike(a,c) && repetition([a,b,c],false).hint.starts_with("You have done almost exactly")
+}

@@ -1,0 +1,268 @@
+namespace bloody_stoop
+
+priv struct Session {
+    stream: Stream,
+    sse: Sse,
+    planner: Planner,
+    r#loop: Loop = Loop {},
+}
+
+priv fn bad_index() -> WireError {
+    WireError { code:"invalid_step_index",message:"step is not next or cannot run" }
+}
+
+priv fn missing_home() -> WireError {
+    WireError { code:"missing_home",message:"home is required" }
+}
+
+priv fn read_home(v: std.json.Value) -> Guard fails { WireError } {
+    if !has_field(v,"home") { fail missing_home() }
+    let home = required(v,"home")?
+    if !home.starts_with("/") { fail invalid() }
+    Guard { home:home.clone(),folder:move home }
+}
+
+priv fn positive(v: std.json.Value, key: str) -> f64 fails { WireError } {
+    let .Some(n) = number(v,key) else { fail invalid() }
+    if n<=0.0 || n!=std.f64.floor(n) || n>9007199254740991.0 { fail invalid() }
+    n
+}
+
+priv fn grid(v: std.json.Value, fallback: f64) -> f64 fails { WireError } {
+    let .Some(g) = v.get_view("grid") else { return fallback }
+    if g.is_null() { return 0.0 }
+    positive(v,"grid")?
+}
+
+priv fn shot(v: std.json.Value, fallback: Option<Scale>, g: f64) -> Option<Scale> fails { WireError } {
+    if v.get_view("shot") is .Some(s) {
+        let size = Point { x:positive(s,"width")?, y:positive(s,"height")? }
+        let image = Point { x:positive(s,"image_width")?, y:positive(s,"image_height")? }
+        return .Some(Scale { size,image,grid:g })
+    }
+    if fallback is .Some(s) { return .Some(Scale { size:s.size,image:s.image,grid:g }) }
+    .None
+}
+
+priv fn strings(v: std.json.Value, key: str) -> Vec<str> fails { WireError } {
+    let out: Vec<str> = []
+    let .Some(list) = v.get_view(key) else { return [] }
+    if !list.is_array() { fail invalid() }
+    for i in 0u64..list.len() {
+        let .Some(item) = list.at_view(i) else { fail invalid() }
+        let .Some(s) = item.as_str() else { fail invalid() }
+        out.push(move s)
+    }
+    out
+}
+
+priv fn decline(mut p: Planner, v: std.json.Value) fails { WireError } {
+    let texts = strings(v,"unplaced_texts")?
+    let spots: Vec<Point> = []
+    if v.get_view("spots") is .Some(list) {
+        if !list.is_array() { fail invalid() }
+        for i in 0u64..list.len() {
+            let .Some(pair) = list.at_view(i) else { fail invalid() }
+            if !pair.is_array() || pair.len()!=2 { fail invalid() }
+            let .Some(a) = pair.at_view(0) else { fail invalid() }
+            let .Some(b) = pair.at_view(1) else { fail invalid() }
+            let .Some(x) = a.as_f64() else { fail invalid() }
+            let .Some(y) = b.as_f64() else { fail invalid() }
+            if !std.f64.is_finite(x) || !std.f64.is_finite(y) { fail invalid() }
+            spots.push(Point { x,y })
+        }
+    }
+    p.declined.append_move(move spots)
+    for t in texts {
+        let normalized = plain(t)
+        if !p.texts.contains(normalized) { p.texts.push(move normalized) }
+    }
+    p.was_declined = true
+}
+
+priv fn read_stroke(v: std.json.Value) -> Stroke fails { WireError } {
+    let kind = required(v,"stroke")?
+    match kind {
+        "char" => {
+            let c = required(v,"char")?
+            if c.char_count()!=1 { fail invalid() }
+            .Char(move c)
+        },
+        "enter" => .Enter, "back" => .Back, "word" => .Word, "delete" => .Delete,
+        "tab" => .Tab, "paste" => .Paste, "hidden" => .Hidden, "other" => .Other,
+        _ => fail WireError { code:"invalid_stroke",message:"unknown stroke" },
+    }
+}
+
+priv fn init_planner(v: std.json.Value) -> Planner fails { WireError } {
+    let access = string_field(v,"access") ?? ""
+    if !member(access,"safe full") { fail WireError { code:"invalid_access",message:"expected safe or full" } }
+    let guard = read_home(v)?
+    let g = grid(v,0.0)?
+    let scale = shot(v,.None,g)?
+    Planner { full:access=="full",guard:move guard,scale,grid:g }
+}
+
+priv fn dispatch(mut state: Session, op: str, v: std.json.Value) -> str needs { HardGuard } fails { WireError } {
+    let body = ""
+    if state.r#loop.active && (op=="planner_begin" || op=="planner_plan") {
+        if !state.r#loop.in_turn || !state.r#loop.eager || !state.r#loop.pending.actions.is_empty() { fail invalid() }
+    }
+    match op {
+        "unpack_reset" => { state.stream = new_stream() },
+        "unpack_push" => {
+            let id = required(v,"call_id")?
+            let name = required(v,"name")?
+            let piece = required(v,"piece")?
+            let calls = push_items(mut state.stream,id,name,piece)
+            field(mut body,"calls",array(calls))
+            field(mut body,"foreign",std.json.encode(state.stream.foreign))
+        },
+        "unpack_whole" => {
+            let .Some(call) = v.get_view("call") else { fail invalid() }
+            if !valid_call(call) { fail invalid() }
+            let id = required(call,"id")?
+            let name = required(call,"name")?
+            if name!="act" { field(mut body,"calls","[${call.encode()}]") }
+            else {
+                let args = call.get("args") ?? std.json.Value.Null
+                field(mut body,"calls",array(unpack(id,name,args)))
+            }
+        },
+        "sse_reset" => { state.sse = new_sse(boolean(v,"usage_optional",false)?) },
+        "sse_push" => {
+            let chunk = required(v,"chunk") catch { e => {
+                state.sse.poisoned = true
+                fail e
+            } }
+            return sse_push(mut state.sse,chunk)?
+        },
+        "sse_finish" => { return sse_finish(mut state.sse)? },
+        "guard_reset" => {
+            state.planner.guard = read_home(v)?
+            invalidate_batch(mut state.planner)
+        },
+        "guard_check_text" | "guard_check_stroke" => {
+            if state.planner.guard.home=="" { fail missing_home() }
+            let reason = if op=="guard_check_text" {
+                let text = required(v,"text")?
+                HardGuard.check_text(mut state.planner.guard,text)
+            } else {
+                let stroke = read_stroke(v)?
+                HardGuard.check_stroke(mut state.planner.guard,stroke)
+            }
+            invalidate_batch(mut state.planner)
+            field(mut body,"blocked",std.json.encode(reason!=""))
+            field(mut body,"reason",q(reason))
+        },
+        "loop_init" => loop_init(mut state,v)?,
+        "loop_prepare_turn" => { return loop_prepare_turn(mut state.r#loop,mut state.planner,v)? },
+        "loop_ingest_reply" => { return loop_ingest_reply(mut state.r#loop,mut state.planner,v)? },
+        "planner_init" => {
+            state.planner=init_planner(v)?
+            state.r#loop=Loop {}
+        },
+        "planner_begin" => {
+            begin(mut state.planner)
+            state.r#loop.early=[]
+        },
+        "planner_sync" => {
+            let held = strings(v,"held")?
+            sync_held(mut state.planner,move held)
+        },
+        "planner_decline" => decline(mut state.planner,v)?,
+        "planner_state" => { return planner_state(state.planner) },
+        "planner_plan" => {
+            if state.r#loop.active {
+                if has_field(v,"grid") || has_field(v,"shot") || !boolean(v,"apply_pixels",true)? { fail invalid() }
+            }
+            let .Some(call) = v.get_view("call") else { fail invalid() }
+            if !valid_call(call) { fail invalid() }
+            let name = required(call,"name")?
+            let args = call.get("args") ?? std.json.Value.Null
+            let g = grid(v,state.planner.grid)?
+            let scale = shot(v,state.planner.scale,g)?
+            if boolean(v,"apply_pixels",scale is .Some(_))? {
+                if scale is .None { fail WireError { code:"missing_shot", message:"shot is required" } }
+            } else { scale = .None }
+            if state.planner.guard.home=="" { fail missing_home() }
+            let step = plan(mut state.planner,name,args,scale)
+            if step.index==0 { fail bad_index() }
+            field(mut body,"step",step_json(step))
+            if state.r#loop.active {
+                let id=required(call,"id")?
+                let encoded=call_json(id,name,raw(call,"args"))
+                state.r#loop.early.push(Planned { call:move encoded,id:move id,name:move name,step:move step })
+            }
+        },
+        "planner_done" => {
+            let .Some(n) = v.get_view("step_index") else { fail invalid() }
+            if !n.is_number() { fail invalid() }
+            let .Some(value) = n.as_f64() else { fail bad_index() }
+            if !std.f64.is_finite(value) || value<0.0 || value>4294967294.0 || value!=std.f64.floor(value) { fail bad_index() }
+            let index = value.to_u64()
+            if !complete(mut state.planner,index) { fail bad_index() }
+        },
+        _ => fail WireError { code:"unknown_op",message:"unknown operation: $op" },
+    }
+    body
+}
+
+priv fn failure(id: str, code: str, message: str) -> str {
+    "{\"v\":1,\"id\":$id,\"ok\":false,\"error\":{\"code\":${q(code)},\"message\":${q(message)}}}"
+}
+
+priv fn response(mut state: Session, bytes: [u8]) -> str needs { HardGuard } {
+    if !std.bytes.is_valid_utf8(bytes) { return failure("null","invalid_utf8","invalid UTF-8") }
+    let v = std.json.Value.parse_bytes(bytes) catch { std.json.Bad { .. } => return failure("null","malformed_json","invalid JSON") }
+    let id = if string_field(v,"id") is .Some(s) { q(s) } else { "null" }
+    if raw(v,"v")!="1" { return failure(id,"bad_version","v must be the number 1") }
+    if id=="null" { return failure(id,"invalid_id","id must be a string") }
+    let .Some(op) = string_field(v,"op") else { return failure(id,"missing_op","op must be a string") }
+    let body = dispatch(mut state,op,v) catch { e => return failure(id,e.code,e.message) }
+    let out = "{\"v\":1,\"id\":$id,\"ok\":true"
+    if body!="" {
+        out.push(",")
+        out.push(body)
+    }
+    out.push("}")
+    out
+}
+
+priv fn emit(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("$line\n")?
+}
+
+// The line reader accepts a final unterminated line. The protocol must
+// reject it, so frame at LF ourselves and discard oversized lines in place.
+priv fn serve() needs { std.sys.Stdio, HardGuard, AccessPolicy } fails { std.sys.IoError } {
+    let planner = Planner { full:AccessPolicy.is_full(),guard:Guard { home:"",folder:"" } }
+    let state = Session { stream:new_stream(),sse:new_sse(false),planner:move planner }
+    let buf = std.bytes.Bytes.with_capacity(8192)
+    let line = std.bytes.Bytes.new()
+    let over = false
+    let max: u64 = 1048576
+    loop {
+        buf.clear()
+        let n = std.sys.Stdio.read_in_max(mut buf,8192)?
+        if n==0 { break }
+        let pos: u64 = 0
+        while pos<n {
+            let end = std.bytes.find_byte(buf.view_of(),pos,n,10)
+            if !over {
+                if line.len()+end-pos>max+1 { over = true }
+                else { line.push_bytes(buf.view_of()[pos..end]) }
+            }
+            if end==n { break }
+            let size = line.len()
+            if size>0 && line.view_of()[size-1]==13 { line.truncate(size-1) }
+            if over || line.len()>max { emit(failure("null","line_too_long","line exceeds 1048576 bytes"))? }
+            else { emit(response(mut state,line.view_of()))? }
+            line.clear()
+            over = false
+            pos = end+1
+        }
+    }
+    if over || line.len()>max { emit(failure("null","line_too_long","line exceeds 1048576 bytes"))? }
+    else if !line.is_empty() { emit(failure("null","malformed_json","unterminated line"))? }
+}

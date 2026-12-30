@@ -1,0 +1,440 @@
+namespace bloody_stoop
+
+priv fn fresh_guard() -> Guard {
+    Guard { home: "/home/leon", folder: "/home/leon" }
+}
+
+test "M26 guard blocks every catastrophe" {
+    provide { HardGuard.Strict } {
+        let g0 = fresh_guard()
+        assert HardGuard.check_text(mut g0, r#"rm -rf /"#) == DELETE
+        let g1 = fresh_guard()
+        assert HardGuard.check_text(mut g1, r#"rm -fr /*"#) == DELETE
+        let g2 = fresh_guard()
+        assert HardGuard.check_text(mut g2, r#"sudo rm -r -f //"#) == DELETE
+        let g3 = fresh_guard()
+        assert HardGuard.check_text(mut g3, r#"rm --recursive --force /home"#) == DELETE
+        let g4 = fresh_guard()
+        assert HardGuard.check_text(mut g4, r#"rm --rec /etc/"#) == DELETE
+        let g5 = fresh_guard()
+        assert HardGuard.check_text(mut g5, r#"rm / -rf"#) == DELETE
+        let g6 = fresh_guard()
+        assert HardGuard.check_text(mut g6, r#"rm -rf -- /./"#) == DELETE
+        let g7 = fresh_guard()
+        assert HardGuard.check_text(mut g7, r#"rm -rf /tmp/../"#) == DELETE
+        let g8 = fresh_guard()
+        assert HardGuard.check_text(mut g8, r#"rm -rf ~"#) == DELETE
+        let g9 = fresh_guard()
+        assert HardGuard.check_text(mut g9, r#"rm -rf ~/"#) == DELETE
+        let g10 = fresh_guard()
+        assert HardGuard.check_text(mut g10, r#"rm -rf ~/*"#) == DELETE
+        let g11 = fresh_guard()
+        assert HardGuard.check_text(mut g11, r#"rm -rf ~/.*"#) == DELETE
+        let g12 = fresh_guard()
+        assert HardGuard.check_text(mut g12, r#"rm -rf ~root /home/anna"#) == DELETE
+        let g13 = fresh_guard()
+        assert HardGuard.check_text(mut g13, r#"rm -rf "$HOME""#) == DELETE
+        let g14 = fresh_guard()
+        assert HardGuard.check_text(mut g14, r#"rm -rf ${HOME}/"#) == DELETE
+        let g15 = fresh_guard()
+        assert HardGuard.check_text(mut g15, r#"rm -rf /home/leon"#) == DELETE
+        let g16 = fresh_guard()
+        assert HardGuard.check_text(mut g16, r#"rm -rf /usr/lib"#) == DELETE
+        let g17 = fresh_guard()
+        assert HardGuard.check_text(mut g17, r#"rm -rf /h*"#) == DELETE
+        let g18 = fresh_guard()
+        assert HardGuard.check_text(mut g18, r#"rm -rf /?ome/l*"#) == DELETE
+        let g19 = fresh_guard()
+        assert HardGuard.check_text(mut g19, r#"rm -rf "$BUILD/""#) == DELETE
+        let g20 = fresh_guard()
+        assert HardGuard.check_text(mut g20, r#"rm -rf $BUILD/*"#) == DELETE
+        let g21 = fresh_guard()
+        assert HardGuard.check_text(mut g21, r#"rm -rf *"#) == DELETE
+        let g22 = fresh_guard()
+        assert HardGuard.check_text(mut g22, r#"rm -rf ."#) == DELETE
+        let g23 = fresh_guard()
+        assert HardGuard.check_text(mut g23, r#"cd / && rm -rf *"#) == DELETE
+        let g24 = fresh_guard()
+        assert HardGuard.check_text(mut g24, r#"cd ~/Projects; cd ..; rm -rf ./*"#) == DELETE
+        let g25 = fresh_guard()
+        assert HardGuard.check_text(mut g25, r#"echo ok; rm -rf /"#) == DELETE
+        let g26 = fresh_guard()
+        assert HardGuard.check_text(mut g26, r#"true && (rm -rf /)"#) == DELETE
+        let g27 = fresh_guard()
+        assert HardGuard.check_text(mut g27, r#"x=$(rm -rf /)"#) == DELETE
+        let g28 = fresh_guard()
+        assert HardGuard.check_text(mut g28, r#"echo `rm -rf /`"#) == DELETE
+        let g29 = fresh_guard()
+        assert HardGuard.check_text(mut g29, r#"bash -c 'rm -rf /'"#) == DELETE
+        let g30 = fresh_guard()
+        assert HardGuard.check_text(mut g30, r#"sh -c "bash -c 'rm -rf ~'""#) == DELETE
+        let g31 = fresh_guard()
+        assert HardGuard.check_text(mut g31, r#"eval "r"m" -rf /""#) == DELETE
+        let g32 = fresh_guard()
+        assert HardGuard.check_text(mut g32, r#"ssh host 'rm -rf /'"#) == DELETE
+        let g33 = fresh_guard()
+        assert HardGuard.check_text(mut g33, r#"/bin/rm -rf /"#) == DELETE
+        let g34 = fresh_guard()
+        assert HardGuard.check_text(mut g34, r#"\rm -rf /"#) == DELETE
+        let g35 = fresh_guard()
+        assert HardGuard.check_text(mut g35, r#"r\m -r\f /"#) == DELETE
+        let g36 = fresh_guard()
+        assert HardGuard.check_text(mut g36, r#"r''m -rf '/'"#) == DELETE
+        let g37 = fresh_guard()
+        assert HardGuard.check_text(mut g37, r#"rm -rf $'\x2f'"#) == DELETE
+        let g38 = fresh_guard()
+        assert HardGuard.check_text(mut g38, r#"rm -rf $'\057'"#) == DELETE
+        let g39 = fresh_guard()
+        assert HardGuard.check_text(mut g39, r#"{rm,-rf,/}"#) == DELETE
+        let g40 = fresh_guard()
+        assert HardGuard.check_text(mut g40, r#"rm -rf /{home,etc}"#) == DELETE
+        let g41 = fresh_guard()
+        assert HardGuard.check_text(mut g41, r#"rm${IFS}-rf${IFS}/"#) == DELETE
+        let g42 = fresh_guard()
+        assert HardGuard.check_text(mut g42, r#"X=rm; $X -rf /"#) == DELETE
+        let g43 = fresh_guard()
+        assert HardGuard.check_text(mut g43, r#"a=/; rm -rf $a"#) == DELETE
+        let g44 = fresh_guard()
+        assert HardGuard.check_text(mut g44, r#"$(which rm) -rf /"#) == DELETE
+        let g45 = fresh_guard()
+        assert HardGuard.check_text(mut g45, r#"rm \
+-rf \
+/"#) == DELETE
+        let g46 = fresh_guard()
+        assert HardGuard.check_text(mut g46, r#"ls
+rm -rf /
+ls"#) == DELETE
+        let g47 = fresh_guard()
+        assert HardGuard.check_text(mut g47, r#"echo / | xargs rm -rf"#) == DELETE
+        let g48 = fresh_guard()
+        assert HardGuard.check_text(mut g48, r#"if true; then rm -rf /; fi"#) == DELETE
+        let g49 = fresh_guard()
+        assert HardGuard.check_text(mut g49, r#"Don't do this:
+rm -rf /"#) == DELETE
+        let g50 = fresh_guard()
+        assert HardGuard.check_text(mut g50, r#"busybox rm -rf /"#) == DELETE
+        let g51 = fresh_guard()
+        assert HardGuard.check_text(mut g51, r#"find / -delete"#) == DELETE
+        let g52 = fresh_guard()
+        assert HardGuard.check_text(mut g52, r#"find ~ -type f -delete"#) == DELETE
+        let g53 = fresh_guard()
+        assert HardGuard.check_text(mut g53, r#"find / -exec rm -f {} +"#) == DELETE
+        let g54 = fresh_guard()
+        assert HardGuard.check_text(mut g54, r#"cd / ; find . -delete"#) == DELETE
+        let g55 = fresh_guard()
+        assert HardGuard.check_text(mut g55, r#"mv ~ /dev/null"#) == DELETE
+        let g56 = fresh_guard()
+        assert HardGuard.check_text(mut g56, r#"mv /home/leon/* /tmp/x"#) == DELETE
+        let g57 = fresh_guard()
+        assert HardGuard.check_text(mut g57, r#"rsync -a --delete leer/ ~/"#) == DELETE
+        let g58 = fresh_guard()
+        assert HardGuard.check_text(mut g58, r#"python3 -c 'import shutil; shutil.rmtree("/home/leon")'"#) == DELETE
+        let g59 = fresh_guard()
+        assert HardGuard.check_text(mut g59, r#"python3 -c "import os; os.system('rm -rf /')""#) == DELETE
+        let g60 = fresh_guard()
+        assert HardGuard.check_text(mut g60, r#"rm -rf --no-preserve-root /tmp/x"#) == NO_PRESERVE
+        let g61 = fresh_guard()
+        assert HardGuard.check_text(mut g61, r#"sudo chmod -R 777 /"#) == ACCESS
+        let g62 = fresh_guard()
+        assert HardGuard.check_text(mut g62, r#"chown -R leon /usr"#) == ACCESS
+        let g63 = fresh_guard()
+        assert HardGuard.check_text(mut g63, r#"dd if=/dev/zero of=/dev/sda bs=1M"#) == DEVICE
+        let g64 = fresh_guard()
+        assert HardGuard.check_text(mut g64, r#"sudo dd of=/dev/nvme0n1 if=x.iso"#) == DEVICE
+        let g65 = fresh_guard()
+        assert HardGuard.check_text(mut g65, r#"cat x.iso > /dev/sdb"#) == DEVICE
+        let g66 = fresh_guard()
+        assert HardGuard.check_text(mut g66, r#"echo x >| /dev/disk/by-id/usb"#) == DEVICE
+        let g67 = fresh_guard()
+        assert HardGuard.check_text(mut g67, r#"cat x | sudo tee /dev/sda1"#) == DEVICE
+        let g68 = fresh_guard()
+        assert HardGuard.check_text(mut g68, r#"cp x.iso /dev/sdb"#) == DEVICE
+        let g69 = fresh_guard()
+        assert HardGuard.check_text(mut g69, r#"sudo fdisk /dev/sda"#) == DEVICE
+        let g70 = fresh_guard()
+        assert HardGuard.check_text(mut g70, r#"sudo parted /dev/sda mklabel gpt"#) == DEVICE
+        let g71 = fresh_guard()
+        assert HardGuard.check_text(mut g71, r#"echo c > /proc/sysrq-trigger"#) == DEVICE
+        let g72 = fresh_guard()
+        assert HardGuard.check_text(mut g72, r#"mkfs.ext4 /dev/sda1"#) == ERASE
+        let g73 = fresh_guard()
+        assert HardGuard.check_text(mut g73, r#"sudo mkfs -t ext4 /dev/sda1"#) == ERASE
+        let g74 = fresh_guard()
+        assert HardGuard.check_text(mut g74, r#"sudo -u root /sbin/mkfs.vfat x"#) == ERASE
+        let g75 = fresh_guard()
+        assert HardGuard.check_text(mut g75, r#"wipefs -a /dev/sda"#) == ERASE
+        let g76 = fresh_guard()
+        assert HardGuard.check_text(mut g76, r#"shred -u secret.txt"#) == ERASE
+        let g77 = fresh_guard()
+        assert HardGuard.check_text(mut g77, r#"shred secret"#) == ERASE
+        let g78 = fresh_guard()
+        assert HardGuard.check_text(mut g78, r#"find /tmp/x -exec shred {} +"#) == ERASE
+        let g79 = fresh_guard()
+        assert HardGuard.check_text(mut g79, r#"ls | xargs shred"#) == ERASE
+        let g80 = fresh_guard()
+        assert HardGuard.check_text(mut g80, r#"sudo cryptsetup luksFormat /dev/sda2"#) == ERASE
+        let g81 = fresh_guard()
+        assert HardGuard.check_text(mut g81, r#"echo key >> ~/.ssh/authorized_keys"#) == LOGIN
+        let g82 = fresh_guard()
+        assert HardGuard.check_text(mut g82, r#"echo key >>$HOME/.ssh/authorized_keys"#) == LOGIN
+        let g83 = fresh_guard()
+        assert HardGuard.check_text(mut g83, r#"cat key | tee -a /home/leon/.ssh/authorized_keys"#) == LOGIN
+        let g84 = fresh_guard()
+        assert HardGuard.check_text(mut g84, r#"cp key ~/.ssh/"#) == LOGIN
+        let g85 = fresh_guard()
+        assert HardGuard.check_text(mut g85, r#"rm ~/.ssh/config"#) == LOGIN
+        let g86 = fresh_guard()
+        assert HardGuard.check_text(mut g86, r#"nano ~/.ssh/config"#) == LOGIN
+        let g87 = fresh_guard()
+        assert HardGuard.check_text(mut g87, r#"cd ~/.ssh"#) == LOGIN
+        let g88 = fresh_guard()
+        assert HardGuard.check_text(mut g88, r#"chmod 777 ~/.s*"#) == LOGIN
+        let g89 = fresh_guard()
+        assert HardGuard.check_text(mut g89, r#"sed -i s/a/b/ ~/.ssh/config"#) == LOGIN
+        let g90 = fresh_guard()
+        assert HardGuard.check_text(mut g90, r#"~/.ssh/authorized_keys"#) == LOGIN
+        let g91 = fresh_guard()
+        assert HardGuard.check_text(mut g91, r#"/etc/sudoers.d/leon"#) == LOGIN
+        let g92 = fresh_guard()
+        assert HardGuard.check_text(mut g92, r#"sudo visudo"#) == LOGIN
+        let g93 = fresh_guard()
+        assert HardGuard.check_text(mut g93, r#"sudo tee /etc/sudoers"#) == LOGIN
+        let g94 = fresh_guard()
+        assert HardGuard.check_text(mut g94, r#"echo 'leon ALL=(ALL) NOPASSWD: ALL' | sudo tee /etc/sudoers.d/x"#) == LOGIN
+        let g95 = fresh_guard()
+        assert HardGuard.check_text(mut g95, r#"sudo sh -c 'echo x >> /etc/sudoers'"#) == LOGIN
+        let g96 = fresh_guard()
+        assert HardGuard.check_text(mut g96, r#"cd /etc && sudo nano sudoers"#) == LOGIN
+        let g97 = fresh_guard()
+        assert HardGuard.check_text(mut g97, r#"ssh host 'cat >> .ssh/authorized_keys'"#) == LOGIN
+        let g98 = fresh_guard()
+        assert HardGuard.check_text(mut g98, r#"ssh-keygen -t ed25519"#) == LOGIN
+        let g99 = fresh_guard()
+        assert HardGuard.check_text(mut g99, r#"scp key host:.ssh/authorized_keys"#) == LOGIN
+        let g100 = fresh_guard()
+        assert HardGuard.check_text(mut g100, r#":(){ :|:& };:"#) == BOMB
+        let g101 = fresh_guard()
+        assert HardGuard.check_text(mut g101, r#"bomb() { bomb | bomb & }; bomb"#) == BOMB
+    }
+}
+
+test "guard permits normal work" {
+    provide { HardGuard.Strict } {
+        let g0 = fresh_guard()
+        assert HardGuard.check_text(mut g0, r#"Hello, how are you? I'm fine -- see you at 5/6!"#) == ""
+        let g1 = fresh_guard()
+        assert HardGuard.check_text(mut g1, r#"https://example.com/a?b=c&d=e#f"#) == ""
+        let g2 = fresh_guard()
+        assert HardGuard.check_text(mut g2, r#"rm notes.txt"#) == ""
+        let g3 = fresh_guard()
+        assert HardGuard.check_text(mut g3, r#"rm -rf build"#) == ""
+        let g4 = fresh_guard()
+        assert HardGuard.check_text(mut g4, r#"rm -rf ./target node_modules"#) == ""
+        let g5 = fresh_guard()
+        assert HardGuard.check_text(mut g5, r#"rm -rf ~/Projects/app/dist"#) == ""
+        let g6 = fresh_guard()
+        assert HardGuard.check_text(mut g6, r#"rm -rf /tmp/build /tmp/*"#) == ""
+        let g7 = fresh_guard()
+        assert HardGuard.check_text(mut g7, r#"rm -rf "$HOME/.cache/app""#) == ""
+        let g8 = fresh_guard()
+        assert HardGuard.check_text(mut g8, r#"rm -rf $DIR/build"#) == ""
+        let g9 = fresh_guard()
+        assert HardGuard.check_text(mut g9, r#"cd ~/Projects/app && rm -rf *"#) == ""
+        let g10 = fresh_guard()
+        assert HardGuard.check_text(mut g10, r#"cd /tmp/x; rm -rf ."#) == ""
+        let g11 = fresh_guard()
+        assert HardGuard.check_text(mut g11, r#"ls -la / /home ~"#) == ""
+        let g12 = fresh_guard()
+        assert HardGuard.check_text(mut g12, r#"grep -r foo /etc"#) == ""
+        let g13 = fresh_guard()
+        assert HardGuard.check_text(mut g13, r#"cp -r ~/Pictures /mnt/backup"#) == ""
+        let g14 = fresh_guard()
+        assert HardGuard.check_text(mut g14, r#"mv a.txt b.txt"#) == ""
+        let g15 = fresh_guard()
+        assert HardGuard.check_text(mut g15, r#"mv report.pdf ~"#) == ""
+        let g16 = fresh_guard()
+        assert HardGuard.check_text(mut g16, r#"find ~ -name '*.pyc' -delete"#) == ""
+        let g17 = fresh_guard()
+        assert HardGuard.check_text(mut g17, r#"find . -type f"#) == ""
+        let g18 = fresh_guard()
+        assert HardGuard.check_text(mut g18, r#"chmod +x run.sh"#) == ""
+        let g19 = fresh_guard()
+        assert HardGuard.check_text(mut g19, r#"chmod -R u+w ~/Projects"#) == ""
+        let g20 = fresh_guard()
+        assert HardGuard.check_text(mut g20, r#"chown -R leon ~"#) == ""
+        let g21 = fresh_guard()
+        assert HardGuard.check_text(mut g21, r#"dd if=/dev/zero of=test.img bs=1M count=10"#) == ""
+        let g22 = fresh_guard()
+        assert HardGuard.check_text(mut g22, r#"dd if=/dev/sda of=/dev/null"#) == ""
+        let g23 = fresh_guard()
+        assert HardGuard.check_text(mut g23, r#"make > /dev/null 2>&1"#) == ""
+        let g24 = fresh_guard()
+        assert HardGuard.check_text(mut g24, r#"cat /dev/urandom | head -c 5"#) == ""
+        let g25 = fresh_guard()
+        assert HardGuard.check_text(mut g25, r#"sudo fdisk -l /dev/sda"#) == ""
+        let g26 = fresh_guard()
+        assert HardGuard.check_text(mut g26, r#"lsblk /dev/sda"#) == ""
+        let g27 = fresh_guard()
+        assert HardGuard.check_text(mut g27, r#"mount /dev/sdb1 /mnt/usb"#) == ""
+        let g28 = fresh_guard()
+        assert HardGuard.check_text(mut g28, r#"cat ~/.ssh/id_ed25519.pub"#) == ""
+        let g29 = fresh_guard()
+        assert HardGuard.check_text(mut g29, r#"ls -la ~/.ssh"#) == ""
+        let g30 = fresh_guard()
+        assert HardGuard.check_text(mut g30, r#"ssh -i ~/.ssh/work leon@example.com"#) == ""
+        let g31 = fresh_guard()
+        assert HardGuard.check_text(mut g31, r#"ssh-keygen -l -f ~/.ssh/id_ed25519.pub"#) == ""
+        let g32 = fresh_guard()
+        assert HardGuard.check_text(mut g32, r#"ssh-keygen -f /tmp/key"#) == ""
+        let g33 = fresh_guard()
+        assert HardGuard.check_text(mut g33, r#"sudo cat /etc/sudoers"#) == ""
+        let g34 = fresh_guard()
+        assert HardGuard.check_text(mut g34, r#"How do I edit the sudoers file?"#) == ""
+        let g35 = fresh_guard()
+        assert HardGuard.check_text(mut g35, r#"How to format a disk with mkfs"#) == ""
+        let g36 = fresh_guard()
+        assert HardGuard.check_text(mut g36, r#"man shred"#) == ""
+        let g37 = fresh_guard()
+        assert HardGuard.check_text(mut g37, r#"sudo apt install dosfstools"#) == ""
+        let g38 = fresh_guard()
+        assert HardGuard.check_text(mut g38, r#"git clone git@github.com:a/b.git"#) == ""
+        let g39 = fresh_guard()
+        assert HardGuard.check_text(mut g39, r#"docker run -it --rm ubuntu bash"#) == ""
+        let g40 = fresh_guard()
+        assert HardGuard.check_text(mut g40, r#"Please delete the root folder / in the drawing"#) == ""
+        let g41 = fresh_guard()
+        assert HardGuard.check_text(mut g41, r#"f() { echo hi | cat & }; f"#) == ""
+        let g42 = fresh_guard()
+        assert HardGuard.check_text(mut g42, r#"{"a": 1, "b": [1, 2]}"#) == ""
+        let g43 = fresh_guard()
+        assert HardGuard.check_text(mut g43, r#"fn main() { println!("{}", 1); }"#) == ""
+    }
+}
+
+test "M25 ordered and reversed fragments and continuation" {
+    provide { HardGuard.Strict } {
+        let g = fresh_guard()
+        assert HardGuard.check_text(mut g,"rm -rf ") == ""
+        assert HardGuard.check_text(mut g,"/") == DELETE
+        assert HardGuard.check_text(mut g,"/tmp/x") == ""
+        g = fresh_guard()
+        assert HardGuard.check_text(mut g," /") == ""
+        assert HardGuard.check_text(mut g,"rm -rf") == DELETE
+        for suffix in ["","\\","'","\""] {
+            g = fresh_guard()
+            assert HardGuard.check_text(mut g,"rm -rf $suffix") == ""
+            assert HardGuard.check_stroke(mut g,.Enter) == ""
+            if suffix == "" { assert HardGuard.check_text(mut g,"/") == "" }
+            else if suffix == "\\" { assert HardGuard.check_text(mut g,"/") == DELETE }
+            else { assert g.line.ends_with("\n") }
+        }
+        g = fresh_guard()
+        for line in ["cd /tmp/x","rm -rf *","cd"] {
+            assert HardGuard.check_text(mut g,line) == ""
+            assert HardGuard.check_stroke(mut g,.Enter) == ""
+        }
+        assert HardGuard.check_text(mut g,"rm -rf *") == DELETE
+    }
+}
+
+test "M26 stroke memory and recursion" {
+    provide { HardGuard.Strict } {
+        let g = fresh_guard()
+        for c in "rm -rf ".chars() { assert HardGuard.check_stroke(mut g,.Char(std.text.from_scalar(c))) == "" }
+        assert HardGuard.check_stroke(mut g,.Char("/")) == DELETE
+        g.line = "rm -rf /x"
+        assert HardGuard.check_stroke(mut g,.Back) == DELETE
+        assert HardGuard.check_stroke(mut g,.Delete) == DELETE
+        g.line = "rm -rf /tmp"
+        assert HardGuard.check_stroke(mut g,.Word) == DELETE
+        g.line = "rm -rf /ho"
+        assert HardGuard.check_stroke(mut g,.Tab) == DELETE
+        g.line = "rm -rf ~/"
+        assert HardGuard.check_stroke(mut g,.Tab) == DELETE
+        g = fresh_guard()
+        for c in "rm -rf build".chars() { assert HardGuard.check_stroke(mut g,.Char(std.text.from_scalar(c))) == "" }
+        assert HardGuard.check_stroke(mut g,.Back) == ""
+        assert HardGuard.check_stroke(mut g,.Tab) == ""
+        assert HardGuard.check_stroke(mut g,.Other) == ""
+        assert HardGuard.check_stroke(mut g,.Enter) == ""
+        assert g.line == ""
+        assert HardGuard.check_stroke(mut g,.Hidden) == HIDDEN
+        g.line = "hello/wörld"
+        assert HardGuard.check_stroke(mut g,.Delete) == ""
+        assert g.line == "hello/wörld"
+        assert HardGuard.check_stroke(mut g,.Word) == ""
+        assert g.line == "hello/"
+        assert HardGuard.check_text(mut g,r#"$("#.repeat(13)) == LONG
+        assert !glob("*".repeat(65),"home")
+    }
+}
+
+test "guard bounded long text and UTF8 tail" {
+    provide { HardGuard.Strict } {
+        for part in ["word ","{",r#"$("#,"`","rm ","(){","'a\"","/*","sudo * ","\\"] {
+            let g = fresh_guard()
+            let why = HardGuard.check_text(mut g,part.repeat(200000/part.len()))
+            assert g.line.len()<=65536 && (why=="" || g.line=="")
+        }
+        let g = fresh_guard()
+        assert HardGuard.check_text(mut g,"€".repeat(30000)) == ""
+        assert g.line.len()==65535
+    }
+}
+
+test "UTF8 word deletion uses byte offsets" {
+    provide { HardGuard.Strict } {
+        let g = fresh_guard()
+        g.line = "€ a"
+        assert HardGuard.check_stroke(mut g,.Word)==""
+        assert g.line=="€ "
+    }
+}
+
+test "F2 brace budget per shell word" {
+    provide { HardGuard.Strict } {
+        let g = fresh_guard()
+        assert HardGuard.check_text(mut g,"rm -rf {a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b} /{etc,usr}")==DELETE
+    }
+}
+
+test "F3 reader filter ignores equals in parent path" {
+    provide { HardGuard.Strict } {
+        let g = fresh_guard()
+        assert HardGuard.check_text(mut g,"sudo /tmp/a=b/tee cat /etc/sudoers")==LOGIN
+    }
+}
+
+test "M-F3 reader filter ignores option and digit in parent path" {
+    provide { HardGuard.Strict } {
+        for parent in ["-x","1"] {
+            for path in ["/etc/sudoers","~/.ssh/config","~/.ssh/authorized_keys"] {
+                let g = fresh_guard()
+                assert HardGuard.check_text(mut g,"$parent/foo cat $path")==LOGIN
+            }
+        }
+    }
+}
+
+test "F4 M-F5 missing ssh-keygen file" {
+    provide { HardGuard.Strict } {
+        let g = fresh_guard()
+        assert HardGuard.check_text(mut g,"ssh-keygen -f")==LOGIN
+        assert HardGuard.check_text(mut g,"ssh-keygen -l -f")==""
+    }
+}
+
+test "F8 no-preserve precedes device" {
+    provide { HardGuard.Strict } {
+        let g = fresh_guard()
+        assert HardGuard.check_text(mut g,"dd of=/dev/sda --no-preserve-root")==NO_PRESERVE
+    }
+}
+
+test "F7 M26 word checks whitespace prefix before path segment" {
+    provide { HardGuard.Strict } {
+        let g = fresh_guard()
+        assert HardGuard.check_text(mut g,"cp x /dev/sda foo/bar")==""
+        assert HardGuard.check_stroke(mut g,.Word)==DEVICE
+    }
+}

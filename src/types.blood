@@ -1,0 +1,152 @@
+namespace bloody_stoop
+
+// Wire fragments are encoded exactly once. An empty fragment means absent,
+// while "null" represents an explicit null value.
+priv fn q(s: str) -> str { std.json.encode(s) }
+
+priv fn field(mut body: str, key: str, value: str) {
+    if value == "" { return }
+    if !body.is_empty() { body.push(",") }
+    body.push(q(key))
+    body.push(":")
+    body.push(value)
+}
+
+priv fn optional(mut body: str, key: str, value: str) {
+    if value != "" { field(mut body,key,q(value)) }
+}
+
+priv fn obj(body: str) -> str { "{${body}}" }
+priv fn array(parts: Vec<str>) -> str { "[${std.text.join(parts,",")}]" }
+
+priv fn raw(v: std.json.Value, key: str) -> str {
+    if v.get_view(key) is .Some(x) { return x.encode() }
+    ""
+}
+
+priv fn string_field(v: std.json.Value, key: str) -> Option<str> {
+    let x = v.get_view(key)?
+    x.as_str()
+}
+
+priv fn number(v: std.json.Value, key: str) -> Option<f64> {
+    let x = v.get_view(key)?
+    let n = x.as_f64()?
+    if std.f64.is_finite(n) { .Some(n) } else { .None }
+}
+
+priv fn truthy(v: std.json.Value, key: str) -> bool {
+    let .Some(x) = v.get_view(key) else { return false }
+    if x.is_null() { return false }
+    if x.is_str() { return (x.as_str() ?? "") != "" }
+    if x.is_bool() { return x.as_bool() ?? false }
+    // Overflow represents ±Infinity in JS, so only numeric zero is falsy.
+    if x.is_number() && x.as_f64() is .Some(n) { return n != 0.0 }
+    true
+}
+
+priv fn js(v: std.json.Value) -> str {
+    if v.is_str() { return v.as_str() ?? "" }
+    if v.is_object() { return "[object Object]" }
+    if v.is_number() {
+        if v.as_f64() is .Some(n) { return num(n) }
+        return if v.encode().starts_with("-") { "-Infinity" } else { "Infinity" }
+    }
+    if v.is_array() {
+        let parts: Vec<str> = []
+        for i in 0u64..v.len() {
+            if v.at_view(i) is .Some(x) { parts.push(if x.is_null() { "" } else { js(x) }) }
+        }
+        return std.text.join(parts,",")
+    }
+    v.encode()
+}
+
+priv fn coerce(v: std.json.Value, key: str) -> str {
+    if v.get_view(key) is .Some(x) { return js(x) }
+    "undefined"
+}
+
+priv fn has_field(v: std.json.Value, key: str) -> bool { v.get_view(key) is .Some(_) }
+
+priv struct WireError { code: str, message: str }
+
+priv fn invalid() -> WireError { WireError { code:"invalid_type", message:"invalid field type" } }
+
+priv fn required(v: std.json.Value, key: str) -> str fails { WireError } {
+    let .Some(s) = string_field(v,key) else { fail invalid() }
+    move s
+}
+
+priv fn boolean(v: std.json.Value, key: str, fallback: bool) -> bool fails { WireError } {
+    let .Some(x) = v.get_view(key) else { return fallback }
+    let .Some(b) = x.as_bool() else { fail invalid() }
+    b
+}
+
+priv fn call_json(id: str, name: str, args: str) -> str {
+    let body = ""
+    field(mut body,"id",q(id))
+    field(mut body,"name",q(name))
+    field(mut body,"args",args)
+    obj(body)
+}
+
+priv fn valid_call(v: std.json.Value) -> bool {
+    string_field(v,"id") is .Some(_) && string_field(v,"name") is .Some(_)
+}
+
+// JSON.stringify visits canonical array indices first, then string keys in
+// insertion order. Repeated properties retain their position and last value.
+priv fn array_index(key: str) -> Option<u64> {
+    if key.is_empty() || key.len()>10 || (key.len()>1 && key.byte(0)==48) { return .None }
+    let n: u64=0
+    for i in 0u64..key.len() {
+        let digit=key.byte(i)
+        if !std.text.is_ascii_digit(digit) { return .None }
+        n=n*10+(digit-48).to_u64()
+    }
+    if n<4294967295 { .Some(n) } else { .None }
+}
+
+priv fn js_canonical(v: std.json.Value) -> str { js_encode(v,false) }
+
+priv fn js_encode(v: std.json.Value, omit_spots: bool) -> str {
+    if v.is_number() {
+        // Value.as_f64 rejects overflow; JSON.stringify maps it to null.
+        let .Some(n)=v.as_f64() else { return "null" }
+        return num(n)
+    }
+    if v.is_array() {
+        let parts: Vec<str>=[]
+        for i in 0u64..v.len() {
+            if v.at_view(i) is .Some(item) { parts.push(js_encode(item,omit_spots)) }
+        }
+        return array(parts)
+    }
+    if v is .Object { keys, values } {
+        let last: Map<str,u64>=Map.new()
+        let indices: Vec<u64>=[]
+        let names: Vec<u64>=[]
+        for i in 0u64..keys.len() {
+            let key: view str=keys[i]
+            if omit_spots && member(key,"x y to_x to_y") { continue }
+            if last.get_view(key) is .None {
+                if array_index(key) is .Some(n) { indices.push(n) }
+                else { names.push(i) }
+            }
+            last.insert(keys[i].clone(),i)
+        }
+        indices.sort()
+        let body=""
+        for n in indices {
+            let key="$n"
+            if last.remove(key) is .Some(i) { field(mut body,key,js_encode(values[i],omit_spots)) }
+        }
+        for j in names {
+            if last.remove(keys[j]) is .Some(i) { field(mut body,keys[j],js_encode(values[i],omit_spots)) }
+        }
+        return obj(body)
+    }
+    v.encode()
+}

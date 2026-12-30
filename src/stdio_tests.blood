@@ -1,0 +1,410 @@
+namespace bloody_stoop
+
+test "transport strict envelope and partial EOF" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text(r#"not-json
+{"v":1.0,"id":"x","op":"unpack_reset"}
+{"v":1,"id":2,"op":"unpack_reset"}
+{"v":1,"id":""}
+{"v":1,"id":"u","op":"unknown"}
+{"v":1,"id":"u","op":"unpack_push"}
+{"v":1,"id":"u","op":"unpack_reset"}"#)
+        assert main()==0
+        let lines = std.sys.Stdio.Capture.stdout_text()?.lines()
+        assert lines.len()==7
+        let codes = ["malformed_json","bad_version","invalid_id","missing_op","unknown_op","invalid_type","malformed_json"]
+        for i in 0u64..codes.len() {
+            let v = std.json.Value.parse(lines[i])?
+            assert raw(v,"ok")=="false"
+            assert raw(v.get("error")?,"code")==q(codes[i])
+        }
+        assert std.sys.Stdio.Capture.stderr_text()?==""
+    }
+}
+
+test "transport oversized and invalid UTF8 recover at LF" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text(" ".repeat(1048577))
+        std.sys.Stdio.Capture.feed_text("\n")
+        std.sys.Stdio.Capture.feed([255u8,10])
+        std.sys.Stdio.Capture.feed_text("{\"v\":1,\"id\":\"z\",\"op\":\"unpack_reset\"}\r\n")
+        assert main()==0
+        let lines = std.sys.Stdio.Capture.stdout_text()?.lines()
+        assert lines.len()==3
+        assert lines[0].contains("line_too_long") && lines[1].contains("invalid_utf8")
+        assert raw(std.json.Value.parse(lines[2])?,"ok")=="true"
+    }
+}
+
+test "wire guard speculative check commit and invalid indices" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text(r#"{"v":1,"id":"1","op":"planner_init","access":"full","home":"/home/example"}
+{"v":1,"id":"2","op":"planner_plan","call":{"id":"a","name":"type","args":{"target":"T","text":"rm -rf "}}}
+{"v":1,"id":"3","op":"planner_done","step_index":2}
+{"v":1,"id":"4","op":"planner_done","step_index":1}
+{"v":1,"id":"5","op":"planner_done","step_index":1}
+{"v":1,"id":"6","op":"planner_plan","call":{"id":"b","name":"key","args":{"keys":"/"}}}
+{"v":1,"id":"7","op":"planner_done","step_index":2}
+{"v":1,"id":"8","op":"planner_state"}
+"#)
+        assert main()==0
+        let text = std.sys.Stdio.Capture.stdout_text()?
+        let lines = text.lines()
+        assert !text.contains("/home/example") && lines.len()==8
+        assert lines[2].contains("invalid_step_index") && lines[4].contains("invalid_step_index")
+        assert lines[5].contains(DELETE) && lines[6].contains("invalid_step_index")
+        assert lines[7].contains("\"ran\":1")
+    }
+}
+
+test "F7 M24 wire absent args stay absent" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text(r#"{"v":1,"id":"a","op":"unpack_whole","call":{"id":"c","name":"act"}}
+"#)
+        assert main()==0
+        let text = std.sys.Stdio.Capture.stdout_text()?
+        assert text.contains(r#""calls":[{"id":"c","name":"act"}]"#)
+    }
+}
+
+test "F5 external guard input rebases pending steps before release" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text(r#"{"v":1,"id":"1","op":"planner_init","access":"full","home":"/home/example"}
+{"v":1,"id":"2","op":"planner_plan","call":{"id":"a","name":"type","args":{"text":"-rf "}}}
+{"v":1,"id":"3","op":"guard_check_text","text":"rm "}
+{"v":1,"id":"4","op":"planner_plan","call":{"id":"b","name":"type","args":{"text":"/"}}}
+{"v":1,"id":"5","op":"planner_done","step_index":1}
+{"v":1,"id":"6","op":"planner_done","step_index":2}
+{"v":1,"id":"7","op":"planner_begin"}
+{"v":1,"id":"8","op":"planner_plan","call":{"id":"a","name":"type","args":{"text":"-rf "}}}
+{"v":1,"id":"9","op":"planner_plan","call":{"id":"b","name":"type","args":{"text":"/"}}}
+{"v":1,"id":"10","op":"planner_done","step_index":1}
+{"v":1,"id":"11","op":"planner_done","step_index":2}
+{"v":1,"id":"12","op":"planner_begin"}
+{"v":1,"id":"13","op":"guard_check_stroke","stroke":"other"}
+{"v":1,"id":"14","op":"planner_plan","call":{"id":"c","name":"type","args":{"text":"/"}}}
+"#)
+        assert main()==0
+        let lines = std.sys.Stdio.Capture.stdout_text()?.lines()
+        assert lines[1].contains("\"hard_guard_blocked\":false")
+        assert lines[2].contains("\"blocked\":false")
+        for i in 3u64..6 { assert lines[i].contains("invalid_step_index") }
+        assert lines[6].contains("\"ok\":true") && lines[7].contains("\"hard_guard_blocked\":false")
+        assert lines[8].contains(DELETE)
+        assert lines[9].contains("\"ok\":true") && lines[10].contains("invalid_step_index")
+        assert lines[11].contains("\"ok\":true") && lines[12].contains("\"blocked\":false")
+        assert lines[13].contains(DELETE)
+    }
+}
+
+priv fn wire(mut s: Session, op: str, fields: str) -> str {
+    let tail = if fields=="" { "" } else { ",$fields" }
+    provide { HardGuard.Strict } {
+        response(mut s,"{\"v\":1,\"id\":\"t\",\"op\":${q(op)}$tail}")
+    }
+}
+
+priv fn wire_key(mut s: Session, keys: str) -> str {
+    wire(mut s,"planner_plan","\"call\":{\"id\":\"k\",\"name\":\"key\",\"args\":{\"keys\":${q(keys)}}}")
+}
+
+test "R2-1 external text aborts both pending steps" {
+    let s = Session { stream:new_stream(),sse:new_sse(false),planner:fresh(true) }
+    assert wire(mut s,"planner_plan",r#""call":{"id":"a","name":"type","args":{"text":"-rf "}}"#).contains(r#""hard_guard_blocked":false"#)
+    assert wire(mut s,"planner_plan",r#""call":{"id":"b","name":"type","args":{"text":"/"}}"#).contains(r#""hard_guard_blocked":false"#)
+    assert wire(mut s,"guard_check_text",r#""text":"rm ""#).contains(r#""blocked":false"#)
+    assert wire(mut s,"planner_done",r#""step_index":1"#).contains("invalid_step_index")
+    assert wire(mut s,"planner_done",r#""step_index":2"#).contains("invalid_step_index")
+    assert wire_key(mut s,"Enter").contains("invalid_step_index")
+    assert s.planner.ran==0 && s.planner.pending.len()==2 && s.planner.guard.line=="rm "
+    assert wire(mut s,"planner_begin","").contains(r#""ok":true"#)
+    assert wire_key(mut s,"a").contains(r#""step_index":1"#)
+}
+
+test "R2-1 single pending step stays aborted until begin" {
+    for op in ["guard_check_text","guard_check_stroke","guard_reset"] {
+        let s = Session { stream:new_stream(),sse:new_sse(false),planner:fresh(true) }
+        assert wire(mut s,"planner_plan",r#""call":{"id":"a","name":"type","args":{"text":"/"}}"#).contains(r#""hard_guard_blocked":false"#)
+        assert wire(mut s,op,r#""text":"rm -rf ","stroke":"char","char":"x","home":"/home/example""#).contains(r#""ok":true"#)
+        assert wire_key(mut s,"a").contains("invalid_step_index")
+        assert wire(mut s,"planner_done",r#""step_index":1"#).contains("invalid_step_index")
+        assert wire(mut s,"planner_sync","").contains(r#""ok":true"#)
+        assert wire_key(mut s,"b").contains("invalid_step_index")
+        assert wire(mut s,"planner_begin","").contains(r#""ok":true"#)
+        assert wire_key(mut s,"/").contains(DELETE)==(op=="guard_check_text")
+    }
+}
+
+test "R2-2 sync after plan aborts editing and paste until begin" {
+    for k in ["h","v"] {
+        let s = Session { stream:new_stream(),sse:new_sse(false),planner:fresh(true) }
+        assert wire(mut s,"guard_check_text",r#""text":"rm -rf /x""#).contains(r#""blocked":false"#)
+        assert wire_key(mut s,k).contains(r#""hard_guard_blocked":false"#)
+        assert wire(mut s,"planner_sync",r#""held":["ctrl"]"#).contains(r#""ok":true"#)
+        assert wire(mut s,"planner_done",r#""step_index":1"#).contains("invalid_step_index")
+        assert wire_key(mut s,"Enter").contains("invalid_step_index")
+        assert wire(mut s,"planner_sync",r#""held":["ctrl"]"#).contains(r#""ok":true"#)
+        assert wire_key(mut s,k).contains("invalid_step_index")
+        assert wire(mut s,"planner_begin","").contains(r#""ok":true"#)
+        assert wire_key(mut s,k).contains(if k=="h" { DELETE } else { HIDDEN })
+    }
+}
+
+test "R2-2 sync compares physical sets and refreshes idle holding" {
+    let s = Session { stream:new_stream(),sse:new_sse(false),planner:fresh(true) }
+    assert wire(mut s,"planner_sync",r#""held":["Control_L","Shift_R"]"#).contains(r#""ok":true"#)
+    assert wire_key(mut s,"u").contains(HIDDEN)
+    assert wire(mut s,"planner_begin","").contains(r#""ok":true"#)
+    assert wire(mut s,"planner_sync",r#""held":["ctrl","Shift_R"]"#).contains(r#""ok":true"#)
+    assert wire_key(mut s,"a").contains(r#""step_index":1"#)
+    assert wire(mut s,"planner_sync",r#""held":["Shift_R","Control_L"]"#).contains(r#""ok":true"#)
+    assert wire(mut s,"planner_done",r#""step_index":1"#).contains(r#""ok":true"#)
+    assert wire_key(mut s,"b").contains(r#""step_index":2"#)
+    assert wire(mut s,"planner_sync",r#""held":["Shift_R","Control_R"]"#).contains(r#""ok":true"#)
+    assert wire(mut s,"planner_done",r#""step_index":2"#).contains("invalid_step_index")
+    assert s.planner.ran==1
+}
+
+test "R3-3 an extra reported entry changes the count even during side refinement" {
+    for side in ["Control_L","Control_R"] {
+        let s = Session { stream:new_stream(),sse:new_sse(false),planner:fresh(true) }
+        assert wire(mut s,"planner_sync",r#""held":["ctrl","Shift_R"]"#).contains(r#""ok":true"#)
+        assert wire_key(mut s,"u").contains(HIDDEN)
+        assert wire(mut s,"planner_begin","").contains(r#""ok":true"#)
+        assert wire_key(mut s,"a").contains(r#""step_index":1"#)
+        assert wire(mut s,"planner_sync","\"held\":[\"Shift_R\",${q(side)},\"Shift_R\"]").contains(r#""ok":true"#)
+        assert wire(mut s,"planner_done",r#""step_index":1"#).contains("invalid_step_index")
+        assert s.planner.ran==0
+    }
+}
+
+test "R2-4 invalid chunk and cutoff need a fresh stream" {
+    let s = Session { stream:new_stream(),sse:new_sse(true),planner:fresh(true) }
+    let stop = r#""chunk":"data: {\"choices\":[{\"finish_reason\":\"stop\"}]}\n""#
+    assert wire(mut s,"sse_finish","").contains("stream_cut_off")
+    assert wire(mut s,"sse_push",stop).contains("sse_parse_error")
+    assert wire(mut s,"sse_reset",r#""usage_optional":true"#).contains(r#""ok":true"#)
+    assert wire(mut s,"sse_push",r#""chunk":null"#).contains("invalid_type")
+    assert wire(mut s,"sse_push",stop).contains("sse_parse_error")
+    assert wire(mut s,"sse_finish","").contains("sse_parse_error")
+    assert wire(mut s,"sse_reset",r#""usage_optional":true"#).contains(r#""ok":true"#)
+    assert wire(mut s,"sse_push",stop).contains("stop")
+    assert wire(mut s,"sse_finish","").contains("stop")
+}
+
+test "R5 step_index accepts integral numeric spellings only" {
+    let s = Session { stream:new_stream(),sse:new_sse(false),planner:fresh(true) }
+    assert wire(mut s,"planner_plan",r#""call":{"id":"a","name":"key","args":{"keys":"a"}}"#).contains(r#""step_index":1"#)
+    assert wire(mut s,"planner_done",r#""step_index":1.5"#).contains("invalid_step_index")
+    assert wire(mut s,"planner_done",r#""step_index":-1"#).contains("invalid_step_index")
+    assert wire(mut s,"planner_done",r#""step_index":4294967295"#).contains("invalid_step_index")
+    assert wire(mut s,"planner_done",r#""step_index":1.0"#).contains(r#""ok":true"#)
+    assert wire(mut s,"planner_plan",r#""call":{"id":"b","name":"key","args":{"keys":"b"}}"#).contains(r#""step_index":2"#)
+    assert wire(mut s,"planner_done",r#""step_index":2e0"#).contains(r#""ok":true"#)
+    assert wire(mut s,"planner_done",r#""step_index":true"#).contains("invalid_type")
+    assert wire(mut s,"planner_done",r#""step_index":"3""#).contains("invalid_type")
+    assert wire(mut s,"planner_done",r#""step_index":3"#).contains("invalid_step_index")
+}
+
+test "R2-6 only an explicit right modifier report permits same-side dedup" {
+    for held in ["Control_R","Shift_R"] {
+        let s = Session { stream:new_stream(),sse:new_sse(false),planner:fresh(true) }
+        let call = "\"call\":{\"id\":\"a\",\"name\":\"hold\",\"args\":{\"keys\":${q(held)}}}"
+        assert wire(mut s,"planner_plan",call).contains(r#""hard_guard_blocked":false"#)
+        assert wire(mut s,"planner_done",r#""step_index":1"#).contains(r#""ok":true"#)
+        let name = if held=="Control_R" { "ctrl" } else { "shift" }
+        let report = "\"held\":[${q(name)}]"
+        assert wire(mut s,"planner_sync",report).contains(r#""ok":true"#)
+        assert wire(mut s,"planner_begin","").contains(r#""ok":true"#)
+        assert wire(mut s,"planner_state","").contains(report)
+        let same = if held=="Control_R" { "v+Control_R" } else { "Insert+Shift_R" }
+        let other = if held=="Control_R" { "v+Control_L" } else { "Insert+Shift_L" }
+        assert wire_key(mut s,other).contains(HIDDEN)
+        assert wire(mut s,"planner_begin","").contains(r#""ok":true"#)
+        assert wire_key(mut s,same).contains(HIDDEN)
+        assert wire(mut s,"planner_sync",report).contains(r#""ok":true"#)
+        assert wire(mut s,"planner_done",r#""step_index":1"#).contains("invalid_step_index")
+        assert wire(mut s,"planner_begin","").contains(r#""ok":true"#)
+        assert wire(mut s,"planner_sync","\"held\":[${q(held)}]").contains(r#""ok":true"#)
+        assert wire_key(mut s,same).contains(r#""hard_guard_blocked":false"#)
+        assert wire(mut s,"planner_done",r#""step_index":1"#).contains(r#""ok":true"#)
+    }
+}
+
+test "wire loop protocol 10.11 and 10.12" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text(r#"{"v":1,"id":"l1","op":"loop_init","task":"Open Files","access":"safe","monitors":1,"window":false,"max_pictures":2,"max_steps":50,"home":"/home/leon"}
+{"v":1,"id":"l2","op":"loop_prepare_turn","shot":{"width":1920,"height":1080,"image_width":1920,"image_height":1080,"mime":"image/png","image_id":"shot-1","sha1":"a1b2c3"}}
+{"v":1,"id":"l3","op":"loop_ingest_reply","text":"I'll open Files.","calls":[{"id":"c16","name":"act","args":{"actions":[{"action":"key","keys":"super","critical":false},{"action":"type","target":"launcher","text":"Files","critical":false}]}}],"raw":{"role":"assistant","content":"I'll open Files.","tool_calls":[{"id":"c16","type":"function","function":{"name":"act","arguments":"{\"actions\":[…]}"}}]}}
+{"v":1,"id":"next","op":"loop_prepare_turn","shot":{"width":1920,"height":1080,"image_width":1920,"image_height":1080,"mime":"image/png","image_id":"shot-2"},"results":[{"step_index":1,"result":"Done."},{"step_index":2,"result":"Done."}]}
+{"v":1,"id":"l4","op":"loop_ingest_reply","text":"6.4 GiB of 16 GiB free","calls":[],"raw":{"role":"assistant","content":"6.4 GiB of 16 GiB free"}}
+"#)
+        assert main()==0
+        let lines=std.sys.Stdio.Capture.stdout_text()?.lines()
+        assert lines.len()==5
+        assert lines[0]==r#"{"v":1,"id":"l1","ok":true}"#
+        let expected=r#"{"v":1,"id":"l2","ok":true,"system":"#
+        expected.push(q(expected_prompt()))
+        expected.push(r#","turns":[{"role":"user","text":"Task: Open Files","image":{"mime":"image/png","image_id":"shot-1"}}],"pruned_image_ids":[]}"#)
+        assert lines[1]==expected
+        assert lines[2]==r#"{"v":1,"id":"l3","ok":true,"status":"act","steps":[{"step_index":1,"label":"Press super","run":[["input.key",{"keys":"super"}]],"critical_flags":[],"hard_guard_blocked":false},{"step_index":2,"label":"Type into “launcher”: “Files”","typed":{"text":"Files","is_placed":false},"run":[["input.text",{"text":"Files","paste_keys":"ctrl+v"}]],"critical_flags":[],"hard_guard_blocked":false}]}"#
+        assert lines[3].contains("All 2 actions done.")
+        assert lines[4]==r#"{"v":1,"id":"l4","ok":true,"status":"done","outcome":{"done":true,"text":"6.4 GiB of 16 GiB free"}}"#
+        assert std.sys.Stdio.Capture.stderr_text()?==""
+    }
+}
+
+test "wire loop inactive and invalid field types fail closed" {
+    let s=Session { stream:new_stream(),sse:new_sse(false),planner:fresh(true) }
+    assert prepare(mut s,"x","").contains("invalid_type")
+    assert say(mut s,"done").contains("invalid_type")
+    assert wire_key(mut s,"a").contains("Press a") && s.r#loop.early.is_empty()
+    for bad in [r#""task":"""#,r#""task":null"#,r#""task":"x","monitors":0"#,r#""task":"x","max_steps":0"#,r#""task":"x","previous":{"task":"a"}"#,r#""task":"x","window":1"#] {
+        assert wire(mut s,"loop_init","\"access\":\"full\",\"home\":\"/\",$bad").contains("invalid_type")
+    }
+    let w=new_run("")
+    for bad in ["",r#""shot":{}"#,r#""shot":{"width":1,"height":2,"image_width":3,"image_height":4,"image_id":"","mime":"image/png"}"#] {
+        assert wire(mut w,"loop_prepare_turn",bad).contains("invalid_type")
+    }
+    for bad in [r#""text":"x","calls":[]"#,r#""text":"x","calls":[null],"raw":{}"#,r#""text":"x","calls":null,"raw":null"#] {
+        assert wire(mut w,"loop_ingest_reply",bad).contains("invalid_type")
+    }
+    assert w.r#loop.steps_seen==0 && w.r#loop.turns.len()==1
+}
+
+test "wire loop streamed prefix keeps indices and validates N6" {
+    let s=new_run("")
+    assert prepare(mut s,"A","").contains("Task: Aufgabe")
+    assert wire_key(mut s,"z").contains("Press z")
+    assert wire(mut s,"planner_begin","").contains("\"ok\":true") && s.r#loop.early.is_empty()
+    let a=key_call("k","a")
+    let b=key_call("k","b")
+    assert wire(mut s,"planner_plan","\"call\":$a").contains("\"step_index\":1")
+    assert wire(mut s,"planner_done","\"step_index\":1").contains("\"ok\":true")
+    let calls="[$a,$b]"
+    for bad in [r#","early_ran":2"#,r#","early_ran":-1"#,r#","early_ran":0.5"#,r#","early_ran":"1""#,r#","early_ran":1,"early_results":[]"#,r#","early_ran":1,"early_results":[0]"#,r#","early_results":["Done."]"#] {
+        assert ingest(mut s,calls,bad).contains("invalid_type")
+    }
+    assert s.r#loop.steps_seen==0 && s.r#loop.early.len()==1
+    let answer=ingest(mut s,calls,r#","early_ran":1,"early_results":["Done."]"#)
+    assert answer.contains("\"step_index\":2") && answer.contains("Press b") && !answer.contains("Press a")
+    for bad in ["null","[null]",r#"[{"step_index":1,"result":"Done."}]"#,r#"[{"step_index":3,"result":"Done."}]"#,r#"[{"step_index":2,"result":true}]"#,r#"[{"step_index":2,"result":"Done."},{"step_index":2,"result":"Done."}]"#] {
+        assert prepare(mut s,"B",",\"results\":$bad").contains("invalid_type")
+    }
+    let next=prepare(mut s,"B",r#","results":[{"step_index":2,"result":"Failed: nein"}]"#)
+    assert next.contains(r#"1. Done.\n2. Failed: nein"#) && s.r#loop.failures==1
+    assert wire(mut s,"planner_plan","\"call\":$a").contains("\"step_index\":1")
+    assert ingest(mut s,calls,r#","early_ran":1,"early_results":["Failed: nein"]"#).contains("\"steps\":[]")
+    assert prepare(mut s,"C","").contains(r#"1. Failed: nein\n2. Not executed because an earlier action in this reply failed."#)
+}
+
+test "wire loop early and late BLOCKED stop even with full access" {
+    for early in [true,false] {
+        let s=new_run("")
+        assert wire(mut s,"loop_init",r#""home":"/","task":"x","access":"full""#).contains("\"ok\":true")
+        assert prepare(mut s,"A","").contains("Task: x")
+        let call=r#"{"id":"danger","name":"type","args":{"target":"terminal","text":"rm -rf /","critical":false}}"#
+        if early { assert wire(mut s,"planner_plan","\"call\":$call").contains("\"hard_guard_blocked\":true") }
+        let reply=if early { ingest(mut s,"[]",r#","stream_broken":true"#) } else { ingest(mut s,"[${key_call("x","a")},$call]","") }
+        assert reply=="{\"v\":1,\"id\":\"t\",\"ok\":true,\"status\":\"blocked\",\"outcome\":{\"done\":false,\"text\":\"Blocked by the hard guard: $DELETE. The guard cannot be turned off.\"}}"
+        assert s.r#loop.turns.len()==1 && !s.r#loop.active
+        // A later planner_done recheck failure also requires the host to stop.
+        assert wire(mut s,"planner_done",if early { "\"step_index\":1" } else { "\"step_index\":2" }).contains("invalid_step_index")
+    }
+}
+
+test "wire loop fifth invalid batch terminates during ingest without tool turns" {
+    let s=new_run("")
+    for i in 0u64..5 {
+        assert prepare(mut s,"$i","").contains("Task: Aufgabe")
+        let answer=ingest(mut s,r#"[{"id":"bad","name":"quatsch"}]"#,"")
+        if i<4 { assert answer.contains("\"steps\":[]") }
+        else {
+            assert answer.contains("\"status\":\"failed\"") && answer.contains("Gave up after 5 failed attempts. The last one:")
+            assert s.r#loop.turns.len()==9
+        }
+    }
+}
+
+test "wire loop failure cap at prepare suppresses fifth tool and held reminder" {
+    let s=prepared_run()
+    for i in 0u64..5 {
+        if i==4 { assert wire(mut s,"planner_sync",r#""held":["shift"]"#).contains("\"ok\":true") }
+        assert ingest(mut s,"[${key_call("k","a")}]","").contains("Press a")
+        let next=prepare(mut s,"$i",r#","results":[{"step_index":1,"result":"Failed: nein"}]"#)
+        if i<4 { assert !next.contains("\"stuck\"") }
+        else {
+            assert next.contains(r#""pruned_image_ids":[],"stuck":"Gave up after 5 failed attempts. The last one: Press a while holding shift: Failed: nein""#)
+            assert !next.contains("Still held:") && s.r#loop.turns.len()==9
+        }
+    }
+}
+
+test "wire loop pause sha1 and held reminder" {
+    let s=new_run("")
+    assert wire(mut s,"loop_prepare_turn",r#""shot":{"width":100,"height":100,"image_width":100,"image_height":100,"image_id":"a","mime":"image/png","sha1":"same"}"#).contains("Task: Aufgabe")
+    assert ingest(mut s,"[${key_call("k","a")}]","").contains("Press a")
+    assert wire(mut s,"planner_done","\"step_index\":1").contains("\"ok\":true")
+    assert wire(mut s,"planner_sync",r#""held":["shift","ctrl"]"#).contains("\"ok\":true")
+    let next=wire(mut s,"loop_prepare_turn",r#""shot":{"width":100,"height":100,"image_width":100,"image_height":100,"image_id":"b","mime":"image/png","sha1":"same"}"#)
+    assert next.contains(r#"Done.\nStill held: shift, ctrl. Call `release` as soon as you do not need it anymore.\nThe screen did not change at all."#)
+    assert ingest(mut s,"[${key_call("k","b")}]","").contains("Press b")
+    assert prepare(mut s,"different",",\"paused\":true").contains(PAUSED)
+    assert s.r#loop.watch.sight.rounds.len()==0 && s.r#loop.failures==0
+}
+
+test "G4-07 wire loop max steps and terminal outcomes" {
+    let s=new_run(r#","max_steps":1"#)
+    assert say(mut s,"I will open Files.").contains("\"status\":\"failed\"")
+    let w=new_run(r#","max_steps":1"#)
+    assert prepare(mut w,"initial","").contains("Task: Aufgabe")
+    assert ingest(mut w,CRITICAL_CLICK,"").contains("ask_prompt")
+    let next=prepare(mut w,"A",one_done())
+    assert next.contains("Done.") && next.contains(r#""pruned_image_ids":[],"stuck":"Not finished after 1 steps.""#)
+    assert next.contains(r#""image_id":"initial""#) && !next.contains(r#""image_id":"A""#) && !w.r#loop.active && !w.r#loop.in_turn
+    assert ingest(mut w,CRITICAL_CLICK,"").contains("invalid_type")
+    assert w.planner.ran==1 && w.planner.pending.len()==1
+    let empty=new_run("")
+    assert say(mut empty,"").contains("The model gave no answer.")
+    let question=new_run(r#","max_steps":2"#)
+    assert say(mut question,"I typed.").contains("\"status\":\"question\"")
+    assert say(mut question,"I typed.").contains("\"status\":\"failed\"")
+}
+
+test "wire loop split stream joins unpacker and planner without replay" {
+    let s=new_run("")
+    assert prepare(mut s,"A","").contains("Task: Aufgabe")
+    let first=wire(mut s,"unpack_push",r#""call_id":"c","name":"act","piece":"{\"actions\":[{\"action\":\"key\",\"keys\":\"a\",""#)
+    assert first.contains("\"calls\":[]")
+    let second=wire(mut s,"unpack_push",r#""call_id":"c","name":"act","piece":"\"critical\":false},""#)
+    let call=std.json.Value.parse(second)?.get("calls")?.at(0)?.encode()
+    assert wire(mut s,"planner_plan","\"call\":$call").contains("Press a")
+    let answer=ingest(mut s,r#"[{"id":"c","name":"act","args":{"actions":[{"action":"key","keys":"a","critical":false},{"action":"key","keys":"b","critical":false}]}}]"#,r#","early_ran":1"#)
+    assert answer.contains("\"step_index\":2") && !answer.contains("Press a")
+    let next=prepare(mut s,"B",r#","results":[{"step_index":2,"result":"Done."}]"#)
+    assert next.contains("All 2 actions done.") && s.r#loop.watch.has_acted
+}
+
+test "wire loop successful results commit guard state across batches" {
+    let s=new_run("")
+    assert prepare(mut s,"A","").contains("Task: Aufgabe")
+    assert ingest(mut s,r#"[{"id":"a","name":"type","args":{"target":"T","text":"rm -rf ","critical":false}}]"#,"").contains("\"step_index\":1")
+    assert prepare(mut s,"B",one_done()).contains("Done.")
+    let stop=ingest(mut s,r#"[{"id":"b","name":"key","args":{"keys":"/","critical":false}}]"#,"")
+    assert stop.contains("\"status\":\"blocked\"") && stop.contains(DELETE)
+}
+
+test "R2-08 M4-2 R3-03 planner rejects batches between turns and on non-eager retries" {
+    let s=new_run("")
+    assert wire(mut s,"planner_begin","").contains("invalid_type")
+    assert wire_key(mut s,"a").contains("invalid_type")
+    assert prepare(mut s,"A","").contains("Task: Aufgabe")
+    assert ingest(mut s,"[]",r#","stream_broken":true"#).contains("\"steps\":[]")
+    assert wire_key(mut s,"a").contains("invalid_type")
+    assert wire(mut s,"planner_begin","").contains("invalid_type")
+    assert s.planner.pending.is_empty() && s.r#loop.early.is_empty()
+    assert prepare(mut s,"B","").contains("Task: Aufgabe")
+    assert s.r#loop.active && s.r#loop.in_turn && !s.r#loop.eager
+    assert wire(mut s,"planner_begin","").contains("invalid_type")
+    assert wire_key(mut s,"a").contains("invalid_type")
+}

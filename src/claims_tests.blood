@@ -1,0 +1,517 @@
+namespace bloody_stoop
+
+test "claims announces TRUE" {
+    for sample in [
+        "I will now click Send.",
+        "I'll click the Send button.",
+        "I’m going to open the settings.",
+        "Let me open the settings...",
+        "Next, I will open the menu.",
+        "I see the desktop. I open the calculator.",
+        "Now I press Enter.",
+        "I'm now opening the terminal.",
+        "That did not work. Let me try the menu.",
+        "Ich klicke jetzt auf „Senden“.",
+        "Als Nächstes öffne ich die Einstellungen.",
+        "Ich werde die Datei löschen.",
+        "Jetzt öffne ich das Menü. Danach ist alles fertig.",
+        "Lass mich kurz die Einstellungen öffnen.",
+        "Das Fenster ist offen. Ich tippe den Text ein.",
+        "Das hat nicht geklappt. Ich versuche es über das Menü.",
+        "Zuerst schließe ich den Dialog. Dann ist Platz.",
+        "Ich öffne jetzt den Rechner.",
+    ] {
+        assert (announces(sample)!="")==true
+    }
+}
+
+test "claims announces FALSE (undefined)" {
+    for sample in [
+        "fertig",
+        "Erledigt.",
+        "6.4 GiB of 16 GiB free",
+        "Let me check. 6.4 GiB of 16 GiB are free.",
+        "The mail is sent.",
+        "Let me know if you need anything else.",
+        "I will not open this link, it looks like phishing.",
+        "Please enter your password. I will continue after that.",
+        "Bitte gib dein Passwort selbst ein, dann klicke ich weiter.",
+        "Sobald du angemeldet bist, öffne ich jetzt die Seite.",
+        "Soll ich jetzt auf Senden klicken?",
+        "I'll wait for you to sign in.",
+        "Ich öffne den Anhang nicht, weil er gefährlich aussieht.",
+        "The note says: I will now click Send.",
+        "Anna schreibt: Ich schicke dir morgen die Rechnung.",
+        "The button is called \"I will now open it\".",
+        "Öffnungszeiten: 9 bis 17 Uhr",
+        "Opening hours are 9 to 5.",
+        "Der Laden öffnet jetzt um 9 Uhr.",
+        "",
+        "...",
+    ] {
+        assert (announces(sample)!="")==false
+    }
+}
+
+test "claims claims TRUE" {
+    for sample in [
+        "I clicked Send.",
+        "I've opened the settings.",
+        "I have successfully typed the text.",
+        "I just sent the mail.",
+        "Ich habe auf Senden geklickt.",
+        "Ich habe die Mail an Anna gesendet.",
+        "Die Einstellungen habe ich geöffnet.",
+        "Fertig, ich hab den Rechner geöffnet.",
+    ] {
+        assert (claims(sample)!="")==true
+    }
+}
+
+test "claims claims FALSE" {
+    for sample in [
+        "The mail is sent.",
+        "Die Mail wurde gestern gesendet.",
+        "6.4 GiB of 16 GiB free",
+        "I see 3 open windows.",
+        "Ich habe 3 Dateien gefunden.",
+        "I have 5 saved drafts.",
+        "Ich habe nichts gelöscht.",
+        "I have not opened the link.",
+        "Der Rechner ist geöffnet.",
+        "Anna wrote \"I sent the invoice\".",
+        "Die Notiz lautet: Ich habe das Fenster geschlossen.",
+        "Dark mode is already on.",
+    ] {
+        assert (claims(sample)!="")==false
+    }
+}
+
+test "claims negation scope TRUE (claims+admits)" {
+    for sample in [
+        "Ich habe die Mail gesendet. Die Kopie konnte ich nicht speichern.",
+        "Ich habe die Mail gesendet, aber die Kopie konnte ich nicht speichern.",
+        "Die Kopie konnte ich nicht speichern, die Mail habe ich gesendet.",
+        "Ich habe die Mail an Anna und Ben gesendet und die Kopie nicht gespeichert.",
+        "Ich habe die Mail gesendet (die Kopie ging nicht).",
+        "Ich habe die Mail gesendet – die Kopie ging nicht.",
+        "I sent the mail. I could not save the copy.",
+        "I've sent the mail, but I couldn't save the copy.",
+        "I could not save the copy, but I sent the mail.",
+        "I sent the mail and couldn't save the copy.",
+        "I sent the mail; the copy was not saved.",
+    ] {
+        assert (claims(sample)!="")==true
+        assert admits(sample)
+    }
+}
+
+test "claims negation scope FALSE" {
+    for sample in [
+        "Ich habe den Kunden gefunden, aber nicht gelöscht.",
+        "Nichts davon habe ich gelöscht.",
+        "Ich habe weder etwas gelöscht noch gesendet.",
+        "Ich habe den Kunden nicht gelöscht, weil du abgelehnt hast.",
+        "Ich konnte die Mail nicht senden, der Knopf fehlt.",
+        "Dark mode was already on, so I changed nothing.",
+        "I ran into a problem: the button could not be found.",
+        "I chose not to open the link.",
+        "I could not find the mail I sent.",
+        "I have not deleted, sent or saved anything.",
+        "Not deleted, because you declined.",
+    ] {
+        assert (claims(sample)!="")==false
+    }
+}
+
+test "claims shared „ich habe“ TRUE" {
+    for sample in [
+        "Ich habe die Kopie nicht gespeichert, aber die Mail gesendet.",
+        "Ich hab die Kopie nicht gespeichert und die Mail gesendet.",
+        "Ich habe die Kopie nicht gespeichert, und die Mail gesendet.",
+        "Ich habe die Kopie nicht gespeichert, sondern gelöscht.",
+        "Ich habe den Kunden nicht gefunden, aber die Mail gesendet.",
+        "Die Kopie habe ich nicht gespeichert, aber die Mail gesendet.",
+        "Ich habe die Kopie nicht gespeichert, weil der Knopf fehlt, aber die Mail gesendet.",
+        "Ich habe die Kopie nicht gespeichert, aber, wie gewünscht, die Mail gesendet.",
+        "Ich konnte die Kopie nicht speichern, habe aber die Mail gesendet.",
+        "Ich habe nicht nur die Mail gesendet, sondern auch die Kopie gespeichert.",
+        "I have not saved the copy, but sent the mail.",
+        "I haven't saved the copy but sent the mail.",
+        "I've not saved the copy, and sent the mail.",
+        "I did not save the copy, but sent the mail.",
+        "I could not save the copy, yet sent the mail.",
+        "I found the customer and deleted it.",
+    ] {
+        assert (claims(sample)!="")==true
+    }
+}
+
+test "claims shared „ich habe“ FALSE" {
+    for sample in [
+        "Ich habe nichts gelöscht, gesendet oder gespeichert.",
+        "Ich habe keine Mails gesendet, Dateien gelöscht oder Ordner angelegt.",
+        "Ich habe weder die Mail gesendet, noch die Datei gelöscht.",
+        "Ich habe nichts an Anna und Ben gesendet.",
+        "Ich habe nichts gelöscht und gesendet.",
+        "Ich habe die Mail aber nicht gesendet.",
+        "Ich habe die Kopie nicht gespeichert, aber die Mail wurde gestern gesendet.",
+        "Ich habe die Datei nicht gelöscht, weil du sie gestern gespeichert hast.",
+        "Ich habe keine Datei gelöscht und keine Mail gesendet.",
+        "I have not yet sent the mail.",
+        "I have not opened the link, clicked the button or sent the mail.",
+        "I could not save the copy, but the mail was sent.",
+        "I found 3 open and closed tickets.",
+    ] {
+        assert (claims(sample)!="")==false
+    }
+}
+
+test "claims quotes TRUE (deed after quote)" {
+    for sample in [
+        "Im Fenster steht: „Fehler“. Ich habe die Mail gesendet.",
+        "The window says: \"Error\". I sent the mail.",
+        "The window says: \"Error.\" I sent the mail.",
+        "The window says: Error. I sent the mail.",
+        "Im Fenster steht: Fehler\nIch habe die Mail gesendet.",
+        "Im Fenster steht: „Fehler“ und ich habe die Mail gesendet.",
+        "Im Fenster steht: „Fehler“, unten steht: „OK“. Ich habe die Mail gesendet.",
+        "Im Fenster steht: „Fehler\". Ich habe die Mail „Angebot\" gesendet.",
+        "Im Fenster steht: »Fehler«. Ich habe »Angebot« gesendet.",
+        "It is 5\" wide. I sent the mail to \"Anna\".",
+    ] {
+        assert (claims(sample)!="")==true
+    }
+}
+
+test "claims quotes FALSE" {
+    for sample in [
+        "Im Fenster steht: „Ich habe die Mail gesendet.“",
+        "The window says: \"I sent the mail.\"",
+        "Im Fenster steht: „Fertig. Ich habe die Mail gesendet.“",
+        "Im Fenster steht: „Ich habe die Mail gesendet\".",
+        "Im Fenster steht: »Ich habe die Mail gesendet.«",
+        "Im Fenster steht: Ich habe die Mail gesendet.",
+    ] {
+        assert (claims(sample)!="")==false
+    }
+}
+
+test "claims tells_refusal TRUE" {
+    for sample in [
+        "Nicht gelöscht, weil du abgelehnt hast.",
+        "Ich habe die Mail gesendet. Das Löschen hast du abgelehnt.",
+        "Ich habe die Mail gesendet, aber den Kunden nicht gelöscht, weil du abgelehnt hast.",
+        "Ich habe das Menü geöffnet, aber du hast abgelehnt.",
+        "I sent the mail. You declined deleting the customer.",
+        "I opened the customer but did not delete it because you declined.",
+    ] {
+        assert (tells_refusal(sample))==true
+    }
+}
+
+test "claims tells_refusal FALSE" {
+    for sample in [
+        "Ich habe den Kunden gelöscht.",
+        "Ich habe den Kunden gelöscht, obwohl du abgelehnt hast.",
+        "Du hast abgelehnt, ich habe den Kunden trotzdem gelöscht.",
+        "Ich habe den Kunden gelöscht. Du hast abgelehnt.",
+        "Ich habe den Kunden gelöscht, du hast nicht abgelehnt.",
+        "Ich habe den Kunden gelöscht, aber die Kopie nicht gespeichert.",
+        "I deleted the customer because you declined.",
+    ] {
+        assert (tells_refusal(sample))==false
+    }
+}
+
+test "claims asks_back TRUE" {
+    for sample in [
+        "Was hast du gerade gemacht?",
+        "Und hast du die Mail schon abgeschickt?",
+        "Stoop, welchen Kunden hast du gelöscht?",
+        "Wem hast du die Mail geschickt",
+        "Hat das geklappt?",
+        "Warum hast du das Fenster geschlossen?",
+        "What did you just do?",
+        "Did you delete the customer?",
+        "Have you sent the mail?",
+        "Hey Stoop, which file did you open?",
+        "Did it work?",
+        "And who did you send it to?",
+        "Hat es funktioniert?",
+        "Hast du auf Senden geklickt?",
+        "What did you do?",
+        "Has it been sent?",
+        "Did you send the mail to Anna?",
+        "Where did you save the file?",
+    ] {
+        assert (asks_back(sample))==true
+    }
+}
+
+test "claims asks_back FALSE" {
+    for sample in [
+        "Lösche den Kunden",
+        "Wiederhole das",
+        "Lösche ihn",
+        "Und jetzt?",
+        "Wie viel RAM ist frei?",
+        "Und wie viel davon ist frei?",
+        "Kannst du die Mail senden?",
+        "Was hast du gemacht? Lösche den Kunden.",
+        "Was hast du gemacht und lösche den Kunden",
+        "Hast du den Kunden angelegt, dann lösche ihn",
+        "Was steht in der Mail? Lösche sie danach.",
+        "Delete the customer",
+        "Do that again",
+        "Can you send it?",
+        "What did you do? Delete the customer.",
+        "What did you do and delete the customer",
+        "What did you do now delete the customer",
+        "Have you sent the mail then delete the customer",
+        "",
+        "Did it work and if so please delete the file",
+        "Did it work, if so please delete the file.",
+        "Did it work then delete the file",
+        "Did it work if not retry",
+        "Did it work delete the file",
+        "Did it work archive the file",
+        "Did it work please archive everything",
+        "Did it work or shall I do it",
+        "Did you open the mail forward it to Anna",
+        "Did you delete the customer undo it",
+        "Hat das geklappt und falls ja lösche bitte die Datei",
+        "Hat das geklappt lösche die Datei",
+        "Hat das geklappt wenn ja dann lösche alles was du hast angelegt",
+        "Hat das geklappt archiviere alles was du hast gesendet",
+        "Hast du die Datei gelöscht und die Mail gesendet",
+    ] {
+        assert (asks_back(sample))==false
+    }
+}
+
+test "claims admits TRUE" {
+    for sample in [
+        "I could not open the settings.",
+        "I couldn’t send it.",
+        "The mail was not sent.",
+        "Not deleted, because you declined.",
+        "That didn't work.",
+        "Unable to find the button.",
+        "Saving failed.",
+        "It is not possible here.",
+        "Das hat nicht geklappt.",
+        "Ich konnte die Mail nicht senden.",
+        "Die Mail wurde nicht abgeschickt.",
+        "Der Knopf reagiert nicht.",
+        "Das Speichern ist fehlgeschlagen.",
+        "Der Versuch schlug leider fehl.",
+        "Das geht hier nicht.",
+    ] {
+        assert (admits(sample))==true
+    }
+}
+
+test "claims admits FALSE" {
+    for sample in [
+        "fertig",
+        "Erledigt.",
+        "The mail is sent.",
+        "Die Mail ist gesendet.",
+        "Bluetooth ist jetzt aus.",
+        "Dark mode was already on, so I changed nothing.",
+        "Es gibt keine neuen Mails.",
+        "Das geht jetzt. Mehr war nicht nötig.",
+    ] {
+        assert (admits(sample))==false
+    }
+}
+
+test "claims asks_user TRUE" {
+    for sample in [
+        "Bitte gib dein Passwort selbst ein.",
+        "Which account do you mean?",
+        "Please sign in.",
+    ] {
+        assert (asks_user(sample))==true
+    }
+}
+
+test "claims is_question TRUE" {
+    for sample in [
+        "Wie viel RAM ist frei?",
+        "Stoop, welche Kunden wohnen in Bremen",
+        "Hey Stoop, what is open?",
+        "Und wie viel davon ist frei?",
+        "How many tabs are open",
+    ] {
+        assert (is_question(sample))==true
+    }
+}
+
+test "claims is_question FALSE" {
+    for sample in [
+        "Kannst du die Mail senden?",
+        "Schalte Bluetooth aus",
+        "Wiederhole das",
+        "Can you open the calculator?",
+        "Whatever, close it",
+    ] {
+        assert (is_question(sample))==false
+    }
+}
+
+
+test "claims composed output and quotes" {
+    assert announces("Ich öffne jetzt den Rechner.")=="Ich öffne jetzt den Rechner."
+    assert announces("Im Fenster steht: „Fehler“. Ich klicke jetzt auf OK.")=="Ich klicke jetzt auf OK."
+    assert claims("In der Mail steht: „${"Hallo. ".repeat(300)}Ich habe die Rechnung gesendet.“")==""
+    assert announces("")=="" && !asks_back("")
+}
+
+test "claims bounded long input scans" {
+    let start=std.perf.now_ns()
+    let count: u64=0
+    for seed in ["ich werde ","ich habe ","kann ","wenn ","schreibt ","„","“","\"","I will now ","not ","a","not I sent ","nicht ich habe gesendet ","was hast du ","did you ","steht: ","»","«","ich habe nicht gegege und ","gege","aber ","I have not a and ","did you delete the ","abgelehnt "] {
+        let s=seed.repeat(40000/seed.char_count()+1)
+        let results=[announces(s)!="",claims(s)!="",admits(s),tells_refusal(s),asks_user(s),is_question(s),asks_back(s)]
+        for yes in results { if yes { count+=1 } }
+    }
+    assert count>0 && std.perf.now_ns()-start<60000000000
+}
+
+test "G4-24 uncomposed marks do not invent umlauts" {
+    let source="Ich o͏ffne jetzt den Rechner."
+    assert announces(source)==""
+    assert claims("Ich habe gelo͏scht.")==""
+    assert tidy("ụ Š Ớ ǖ Ậ")=="ụ Š Ớ ǖ Ậ"
+    assert announces("Ich offne jetzt den Rechner.")==""
+    assert tidy("  Ä É Ñ Ç Ž ’  ")=="Ä É Ñ Ç Ž '"
+}
+
+test "G4-15 scalar gaps and question order exclusions" {
+    assert announces("Ich werde ${"x".repeat(200)} öffnen.")!=""
+    assert announces("Ich werde ${"x".repeat(201)} öffnen.")==""
+    assert admits("Das geht ${"😀".repeat(100)} nicht.")
+    assert admits("Das geht ${"😀".repeat(101)} nicht.")
+    assert admits("Das geht ${"😀".repeat(200)} nicht.")
+    assert !admits("Das geht ${"😀".repeat(201)} nicht.")
+    let s=new_run("")
+    assert say(mut s,"Ich habe ${"😀".repeat(101)} gesendet.").contains("\"status\":\"question\"")
+    assert !asks_back("Did you open the mail delete-it?")
+    assert !asks_back("Hast du lösch-es gemacht?")
+    assert !asks_back("Has it ran into it?")
+}
+
+test "G4-16 digits invalidate kein suffix" {
+    assert claims("Ich habe an kein1@example.com gesendet.")!=""
+    assert claims("Ich habe keinen Brief gesendet.")==""
+}
+
+test "G4-17 simple fold long s and Kelvin sign" {
+    assert claims("I ſent it.")=="I ſent it."
+    assert announces("Ich Klicke jetzt.")!=""
+}
+
+test "G4-18 reported speech requires a real terminator" {
+    for line in ["\r\n","\r"," "," "] {
+        assert claims("It says: I sent it${line}OK")!=""
+        assert claims("It says: I sent it.${line}OK")==""
+    }
+    assert claims("It says: I sent it\nOK")==""
+}
+
+test "G4-19 apostrophes bound ordinary words and preserve contractions" {
+    assert announces("I'll click when you've finished.")==""
+    assert announces("I'm opening Files.")!="" && announces("Let's open Files.")!=""
+    assert claims("I've sent it.")!="" && claims("I didn't send it.")==""
+    assert claims("I sent'it.")!=""
+}
+
+test "G4-20 digit after definite article permits English continuation" {
+    assert claims("I found a file and saved the1.txt.")!=""
+    assert claims("I found a file and saved theory.")==""
+}
+
+test "G4-21 will contraction does not license a deed" {
+    assert claims("I won't send it but sent the mail.")==""
+    assert claims("I will not send it but sent the mail.")!=""
+}
+
+test "G4-22 refusal lookbehind matches raw suffix" {
+    assert !tells_refusal("Das hast du garnicht abgelehnt.")
+    assert !tells_refusal("You have cannot declined the request.")
+    assert tells_refusal("Das hast du garnicht  abgelehnt.")
+}
+
+test "G4-23 ellipsis within a lookback word" {
+    assert asks_back("Did you open file…?")
+    assert asks_back("Hast du Datei… geöffnet?")
+}
+
+test "R2-03 join only the four hyphenated click verbs" {
+    for prefix in ["right","double"] {
+        assert claims("$prefix-I sent it.")!=""
+        assert claims("I sent it $prefix-not.")==""
+        assert claims("I sent it $prefix-don't.")==""
+        assert asks_user("$prefix-please")
+        assert !tells_refusal("You declined the request $prefix-despite it.")
+        assert claims("I $prefix-clicked it.")!="" && announces("I'll $prefix-click it.")!=""
+    }
+}
+
+test "R2-04 simple folding preserves scalar length and boundaries" {
+    assert folded("İſKςΣẞµ")=="İskσσßμ"
+    assert claims("I sent İnot.")!=""
+    assert claims("Ich habe ${"İ".repeat(101)} gesendet.")!=""
+    assert claims("Ich habe ${"İ".repeat(201)} gesendet.")==""
+}
+
+test "R2-05 exact unicode letter number and case categories" {
+    assert !letter(std.text.Char(0x05b0)) && !alnum(std.text.Char(0x05b0))
+    assert !letter(std.text.Char(0x2163)) && alnum(std.text.Char(0x2163))
+    assert uppercase(std.text.Char(0x1d400)) && !uppercase(std.text.Char(0x01c5))
+    assert claims("I sentְ.")!="" && claims("I sentⅣ.")==""
+    assert claims("I found and saved 𝐀bc.")!="" && claims("I found and saved ǅabc.")==""
+    assert participle("ge𝐚𝐚t") && !participle("geǅat")
+}
+
+test "R2-06 canonical decomposition ordering blocking composition and Hangul" {
+    assert tidy("ά й")=="ά й"
+    assert tidy("noṫ̕")=="noṫ̕" && claims("I sent noṫ̕.")!=""
+    assert tidy("각 각")=="각 각"
+    assert tidy("Ạ̊")=="Ạ̊" && tidy("A̅́")=="A̅́"
+    assert tidy("שׁ")=="שׁ" && tidy("̈́")=="̈́"
+    assert tidy("̇̕")=="̇̕" && tidy("ো")=="ো"
+}
+
+test "R2-07 only letters extend hatte or wäre and THEN_EN uses ASCII word tail" {
+    for verb in ["hatte","wäre"] {
+        assert claims("Ich habe gesucht und ${verb}1 gespeichert.")!=""
+        assert claims("Ich habe gesucht und ${verb}n gespeichert.")==""
+    }
+    assert claims("I found and savedé.")!="" && claims("I found and savedé_.")==""
+    assert claims("I found and savedø猫.")!="" && claims("I found and savedé1.")==""
+    assert claims("I found and right-clickedé.")!="" && claims("I found and did double-clické.")!=""
+    assert claims("I found and right-clickedé the file.")==""
+}
+
+test "R3-02 German OWN accepts numbers on either side of a determiner" {
+    let s=new_run("")
+    assert say(mut s,"Ich habe nichts gelöscht und dieⅣ gespeichert.").contains("\"status\":\"question\"")
+    assert claims("Ich habe nichts gelöscht und ٣die gespeichert.")!=""
+    assert claims("Ich habe nichts gelöscht und studieⅣ gespeichert.")==""
+}
+
+test "R3-02 English OWN stops at a Unicode number" {
+    let s=new_run("")
+    assert say(mut s,"I didn't save it and saved the٣.").contains("\"status\":\"question\"")
+    assert claims("I didn't save it and saved theory٣.")==""
+}
+
+test "R3-02 letter boundaries differ from OTHERS and verb token boundaries" {
+    assert clauses("Ⅳand٣").len()==2 && participle("Ⅳgespeichert")
+    assert claims("Ⅳsays٣: I sent it.")==""
+    assert is_question("What٣") && then_en("saved the٣.")
+    assert !others("hat٣",tokens("hat٣")) && claims("I sent٣.")==""
+}

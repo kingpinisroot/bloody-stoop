@@ -1,0 +1,8 @@
+namespace bloody_stoop
+
+test "empty stdin exits cleanly" {
+    provide { std.sys.Stdio.Capture } {
+        assert main() == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+    }
+}
