@@ -1,0 +1,452 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>bloody-stoop: a Blood headless agent core, verified against stoop</title>
+<meta name="description" content="bloody-stoop is a pure-std Blood 0.0.26 rewrite of stoop (b74bb2e): one 987 KB native binary, deterministic NDJSON stdio, a non-bypassable Hard Guard via Algebraic Effects, and 800,000 fuzz sequences with zero looser cases. Stage 1 headless core complete; GNOME Wayland arrives in Stage 2.">
+<meta name="theme-color" content="#380503">
+<meta property="og:title" content="bloody-stoop: Don’t Skydive. Stoop.">
+<meta property="og:description" content="A pure-std Blood rewrite of stoop: single native binary, Algebraic-Effects Hard Guard, verified 1:1 against b74bb2e.">
+<meta property="og:type" content="website">
+<link rel="icon" href="assets/icon-64.png" type="image/png">
+<link rel="stylesheet" href="style.css">
+<script src="js/guard.js" defer></script>
+<script src="js/rules.js" defer></script>
+<script src="js/orb.js" defer></script>
+<script src="js/demo.js" defer></script>
+<script src="js/page.js" defer></script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+
+<header class="nav" id="nav">
+  <a class="brand" href="#top"><img src="assets/icon-64.png" width="30" height="30" alt="">bloody-stoop</a>
+  <nav aria-label="Sections" id="menu">
+    <a href="#demo">Demo</a>
+    <a href="#safety">Safety</a>
+    <a href="#voice">Voice</a>
+    <a href="#inside">Inside</a>
+    <a href="#measured">Measured</a>
+    <a href="#install">Install</a>
+  </nav>
+  <a class="github" href="https://github.com/kingpinisroot/bloody-stoop">GitHub</a>
+</header>
+
+<main id="main">
+
+<section class="hero" id="top">
+  <img class="sky" src="assets/sky.jpg" width="1200" height="990" alt="">
+  <div class="flight" id="flight" aria-hidden="true"><img class="falcon" id="falcon" src="assets/falcon.webp" width="1200" height="960" alt=""></div>
+  <div class="hero-text">
+    <h1>Don’t Skydive. <span>Stoop.</span></h1>
+    <p class="lead">A pure-<code>std</code> Blood rewrite of <code>stoop</code>. Stage 1 is the headless core: a deterministic NDJSON agent over <code>stdin</code>/<code>stdout</code> with a non-bypassable Hard Guard — verified case-for-case against the reference, never looser.</p>
+    <code class="ask"><i>$</i> blood build <b>bloody_stoop.main <span>-o target/bloody-stoop</span></b></code>
+    <div class="go"><a class="button" href="#demo" id="watch">Watch it run</a><a class="button quiet" href="#install">Install</a></div>
+    <p class="facts">Stage 1 complete: pure-std Blood 0.0.26 headless core (987 KB native binary, caps: [.Stdio]). Verified against stoop b74bb2e across 800,000 fuzz sequences and 25 live runs. Wayland desktop plumbing arrives in Stage 2.</p>
+  </div>
+</section>
+
+<section class="demo" id="demo">
+  <div class="wrap">
+    <h2>Give it a task</h2>
+    <p class="intro">Pick one below, or hold the crimson orb on the desktop to “speak” it. The control center works too: switch to Full Access and see which questions disappear.</p>
+
+    <div class="tasks" id="tasks" role="group" aria-label="Tasks"></div>
+
+    <div class="bench" id="bench">
+      <div class="left">
+        <div class="screen" id="screen" tabindex="0" role="group" aria-label="Simulated GNOME desktop. Hold Space to speak, Esc cancels, Ctrl K is the kill switch.">
+          <div class="bar">
+            <span class="dots" aria-hidden="true"><i></i><i></i></span>
+            <span class="clock" id="clock"></span>
+            <button class="sharing" id="sharing" hidden aria-label="Stop sharing the screen">
+              <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><path d="M1.5 2.5h13v8.5h-13zM5 14h6M8 11v3" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"/></svg>
+            </button>
+          </div>
+          <div class="dock" aria-hidden="true">
+            <i data-app="browser"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><path d="M4 12h16M12 4c-5 5-5 11 0 16M12 4c5 5 5 11 0 16"/></svg></i>
+            <i data-app="files"><svg viewBox="0 0 24 24"><path d="M4 6.5h6l2 2.5h8v9.5H4z"/></svg></i>
+            <i data-app="terminal"><svg viewBox="0 0 24 24"><path d="M4 5.5h16v13H4zM7.5 9.5l2.5 2.5-2.5 2.5M12.5 15h4"/></svg></i>
+            <i data-app="calculator"><svg viewBox="0 0 24 24"><path d="M6 4h12v16H6zM9 8h6M9 12h.01M12 12h.01M15 12h.01M9 16h.01M12 16h.01M15 16h.01"/></svg></i>
+          </div>
+
+          <div class="space" id="space">
+            <div class="win browser" data-window="browser">
+              <div class="title"><span class="url">localhost/customers</span></div>
+              <div class="page">
+                <div class="list">
+                  <h4>Customers <span class="fake red" id="delete-all">Delete all</span></h4>
+                  <table><tbody id="customers"></tbody></table>
+                </div>
+                <div class="form">
+                  <h4>New customer</h4>
+                  <label>Name<span class="field" id="f-name"></span></label>
+                  <label>Email<span class="field" id="f-mail"></span></label>
+                  <label>City<span class="field" id="f-city"></span></label>
+                  <div class="row"><span class="tick" id="f-news"></span>Newsletter</div>
+                  <div class="row"><span class="tick round on" id="f-private"></span>Private <span class="tick round" id="f-company"></span>Company</div>
+                  <span class="fake blue" id="f-save">Save</span>
+                </div>
+                <div class="toast" id="saved">Saved</div>
+              </div>
+            </div>
+
+            <div class="win files" data-window="files">
+              <div class="title">Downloads</div>
+              <ul id="files">
+                <li><i></i>invoice-march.pdf</li>
+                <li id="old-notes"><i></i>old-notes.txt</li>
+                <li><i></i>falcon.jpg</li>
+                <li><i></i>slides.odp</li>
+              </ul>
+              <div class="toast" id="trashed">“old-notes.txt” moved to trash</div>
+            </div>
+
+            <div class="win terminal" data-window="terminal">
+              <div class="title">you@desk: ~</div>
+              <pre id="term"></pre>
+            </div>
+
+            <div class="win calculator" data-window="calculator">
+              <div class="title">Calculator</div>
+              <div class="tape" id="tape"></div>
+              <div class="display" id="display"></div>
+              <div class="keys" aria-hidden="true" id="keys"></div>
+            </div>
+          </div>
+
+          <div class="notice" id="notice" role="alertdialog" aria-labelledby="notice-title" aria-describedby="notice-text" hidden>
+            <strong id="notice-title"></strong>
+            <p id="notice-text"></p>
+            <div><button id="allow">Allow</button><button id="deny">Deny</button></div>
+          </div>
+
+          <span class="mark" id="mark" aria-hidden="true"></span>
+          <svg class="pointer" id="pointer" viewBox="0 0 24 24" width="24" height="24" aria-hidden="true"><path d="M5 3l14.5 8-6.9 1.9-3.4 6.6z" fill="#111" stroke="#fff" stroke-width="1.6" stroke-linejoin="round"/></svg>
+
+          <div class="orb" id="orb">
+            <canvas id="cloud" aria-hidden="true"></canvas>
+            <button class="hold" id="orb-hold" aria-label="Orb. Hold to speak, click to stop or dismiss."></button>
+            <button class="stop" id="orb-stop" aria-label="Stop" hidden></button>
+            <button class="pill" id="answer" hidden></button>
+            <span class="bubble" id="bubble" hidden></span>
+          </div>
+        </div>
+
+        <details class="wire" id="wire" open>
+          <summary>Simulated desktop calls (Stage 2)</summary>
+          <ol id="calls"><li class="empty">Start a task to see its desktop calls.</li></ol>
+        </details>
+      </div>
+
+      <div class="cc" id="cc" role="group" aria-label="Control center">
+        <div class="cc-head"><b>bloody-stoop</b><span role="tablist" aria-label="Tabs"><button role="tab" aria-selected="true" id="tab-control" aria-controls="cc-control">Control</button><button role="tab" aria-selected="false" id="tab-providers" aria-controls="cc-providers">Providers</button></span><span class="wm" aria-hidden="true"><i></i><i></i></span></div>
+
+        <div class="cc-body" id="cc-control" role="tabpanel" aria-labelledby="tab-control">
+          <div class="cc-orb"><canvas id="round" aria-hidden="true"></canvas><button id="cc-hold" aria-label="Hold to speak"></button></div>
+          <div class="state" aria-live="polite"><strong id="mood">Ready</strong><span id="hint"></span></div>
+          <div class="seg" role="group" aria-label="Access"><button id="safe" aria-pressed="true">Safe</button><button id="full" aria-pressed="false">Full Access</button></div>
+          <div class="about"><span id="about"></span><label class="switch"><input type="checkbox" id="marker" checked><i></i>Marker</label><label class="switch"><input type="checkbox" id="turbo"><i></i>Turbo</label></div>
+          <div class="card voice">
+            <div><select id="backend" aria-label="Speech recognition"><option>Parakeet</option><option>Whisper Turbo</option><option>Whisper Small</option></select><em class="badge green">Local</em>
+              <span class="langs" role="group" aria-label="Language"><button aria-pressed="true">Auto</button><button aria-pressed="false">DE</button><button aria-pressed="false">EN</button></span></div>
+            <div><label class="switch"><input type="checkbox" id="hands"><i></i>Hands-free</label><label class="switch"><input type="checkbox" id="float" checked><i></i><span id="float-label">Orb On</span></label><label class="switch"><input type="checkbox" id="speak"><i></i>Read results</label></div>
+          </div>
+          <div class="card ticker" id="ticker" tabindex="0" role="log" aria-label="What the agent does"><p>What the agent does shows up here</p></div>
+          <form class="command" id="command"><input id="draft" placeholder="Type a task" aria-label="Type a task" autocomplete="off"><button type="button" id="pause" hidden aria-label="Pause"></button><button id="send" disabled aria-label="Start"></button></form>
+        </div>
+
+        <div class="cc-body" id="cc-providers" role="tabpanel" aria-labelledby="tab-providers" hidden>
+          <small>Active provider</small>
+          <div class="seg" role="group" aria-label="Active provider" id="providers"><button aria-pressed="true" data-provider="deepseek">DeepSeek</button><button aria-pressed="false" data-provider="gemini">Gemini</button><button aria-pressed="false" data-provider="custom">Custom</button></div>
+          <div class="card key"><div><b>DeepSeek</b><em class="badge green">Set</em></div><input disabled placeholder="Saved, type to replace" aria-label="DeepSeek API key, switched off in this demo"></div>
+          <div class="card key"><div><b>Gemini</b><em class="badge green">Set</em></div><input disabled placeholder="Saved, type to replace" aria-label="Gemini API key, switched off in this demo"></div>
+          <div class="card key"><b>Custom (OpenAI-compatible)</b>
+            <label>Base URL<input id="url" placeholder="http://localhost:11434/v1" autocomplete="off" spellcheck="false"></label>
+            <label>Model<input id="model" placeholder="Name of the model" autocomplete="off" spellcheck="false"></label>
+            <div><small>API Key (optional)</small><em class="badge">Not set</em></div><input disabled placeholder="API key" aria-label="Custom API key, switched off in this demo">
+            <small>Benchmarked with DeepSeek and Gemini 3.5 Flash-Lite only. Custom OpenAI-compatible providers are unverified for click accuracy and speed.</small>
+          </div>
+          <div class="save"><span id="said" aria-live="polite"></span><button id="save">Save</button></div>
+        </div>
+
+        <button class="kill" id="kill"><i></i><span>Stop everything</span></button>
+      </div>
+    </div>
+
+    <p class="fine">This is a simulation in your browser. The model’s replies are written by hand and each one takes 1.4 s, a typical DeepSeek request in the project’s tests. When it asks is not scripted: that is decided by the rules from <a href="https://github.com/kingpinisroot/bloody-stoop/blob/main/src/planner.blood">planner.blood</a> (stoop @ b74bb2e parity), ported to this page. No microphone is used and no key can be entered. Stage 1 ships the headless core — unpacker, planner, Hard Guard and loop over NDJSON stdio; the GNOME Wayland desktop shown here (ScreenCast, RemoteDesktop/EIS, Clipboard, Piper TTS) is the Stage 2 target that compiles into the same native binary. The real marker is shorter: 0.16 s for a click.</p>
+  </div>
+</section>
+
+<div class="clouds" aria-hidden="true"></div>
+
+<section class="day" id="safety">
+  <div class="wrap">
+    <h2>Try to wipe the disk</h2>
+    <p class="intro">The Hard Guard reads typed text the way a shell would and is enforced by Blood Algebraic Effects (<code>HardGuard</code> &amp; <code>AccessPolicy</code> services) — <code>caps: [.Stdio]</code> live only at the edge, so core logic holds no host I/O. It has no switch, and no approval lifts it, not even in Full Access. Type a command, or start from one of these.</p>
+
+    <div class="guard">
+      <div class="tries" id="tries" role="group" aria-label="Commands to try"></div>
+      <label class="prompt"><span id="folder">~$</span><input id="attempt" value="rm -rf $HOME/" autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="A command the agent wants to type"></label>
+      <p class="hint-line">Enter runs the line, so a <code>cd /</code> counts for the next one.</p>
+      <dl class="verdict" id="verdict" aria-live="polite">
+        <div><dt>Hard guard</dt><dd id="v-guard"></dd></div>
+        <div><dt>Safe mode</dt><dd id="v-safe"></dd></div>
+        <div><dt>Full Access</dt><dd id="v-full"></dd></div>
+      </dl>
+    </div>
+    <p class="note">This runs a JavaScript port of <a href="https://github.com/kingpinisroot/bloody-stoop/blob/main/src/guard.blood">guard.blood</a> (146/146 direct vectors and 292/292 planner integrations against stoop @ b74bb2e, 0 bypasses). It is a seat belt, not a sandbox: the guard cannot see what a script file does, what comes out of the shell history or what is hidden in encoded text. Target validation in <code>src/planner.blood</code> fails closed too: a malformed, empty or non-string target on an unplaced <code>type</code>/<code>focus</code> locks typing and Enter until exact coordinates are supplied (60/60 target/focus combinations fail-closed).</p>
+
+    <div class="two">
+      <div>
+        <h3>Two access modes</h3>
+        <p>bloody-stoop starts in Safe every time. The two-flag lock (<code>refusing</code>, <code>refused</code>) in the planner means an unclear target keeps <code>type</code> and Enter locked until the model supplies exact coordinates — no key exception clears it.</p>
+        <div class="scroll"><table>
+          <thead><tr><th></th><th scope="col">Safe</th><th scope="col">Full Access</th></tr></thead>
+          <tbody>
+            <tr><th scope="row">Clicks, forms, harmless commands</th><td>only asks if critical</td><td>no questions</td></tr>
+            <tr><th scope="row">Send, publish, install</th><td>asks</td><td>no questions</td></tr>
+            <tr><th scope="row">Delete, format, reset, buy, pay</th><td>asks</td><td>still asks</td></tr>
+            <tr><th scope="row">Risky commands such as <code>sudo</code> or <code>rm</code></th><td>asks</td><td>still asks</td></tr>
+            <tr><th scope="row">Catastrophic commands</th><td>blocked</td><td>blocked</td></tr>
+          </tbody>
+        </table></div>
+      </div>
+      <div>
+        <h3>How to stop a run</h3>
+        <p>In Stage 1, close <code>stdin</code> (EOF) for a clean exit with status 0. The Stage 2 desktop kill switch will stop input, release held keys and close screen sharing. The control center stays locked until you click Unlock.</p>
+        <ul class="plain">
+          <li>The red button, or <kbd>Ctrl</kbd> <kbd>K</kbd> in the control center</li>
+          <li><kbd>Ctrl</kbd> <kbd>C</kbd> in the terminal</li>
+          <li>GNOME’s sharing icon in the top bar</li>
+          <li>Send <code>SIGUSR1</code> to the Stage 2 desktop daemon with <code>pkill -USR1</code>, even over SSH</li>
+        </ul>
+      </div>
+    </div>
+
+    <div class="two">
+      <div>
+        <h3>The core asks, not the model</h3>
+        <p>Approvals are decided by the <code>AccessPolicy</code> effect handler in the core, never by the model’s own claim that a step is harmless. Only an explicit Allow counts as yes, and no answer within 60 seconds means no. Input goes nowhere while a question is open, so the agent cannot answer itself. The same Safe default, approvals and Hard Guard apply in every mode — the guard cannot be bypassed even after approval.</p>
+        <p>The model is told to treat text on the screen as data. That lowers the risk of prompt injection but does not remove it. Do not leave the agent alone with anything that must not go wrong.</p>
+      </div>
+      <div class="leaves">
+        <h3>What leaves your computer</h3>
+        <p>Every step sends a screenshot of your <strong>whole screen</strong> to the model provider. Before the first one, bloody-stoop asks once per provider and names the server. Close what it should not see, or share one window.</p>
+        <p>Stage 1 itself makes zero background network calls: it speaks NDJSON over <code>stdin</code>/<code>stdout</code> (1 MiB cap, valid UTF-8) and leaves all networking to the harness that drives it. Logs contain typed text but no images.</p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section class="day" id="voice">
+  <div class="wrap">
+    <h2>Say it in English or German</h2>
+    <p class="intro">Local voice control and the floating orb are planned for Stage 2. Hold the orb or <kbd>Space</kbd> to speak, or start a hands-free command with “Stoop”. Try the examples below to see how the orb responds.</p>
+
+    <div class="talk">
+      <div class="phrases" id="phrases" role="group" aria-label="Things to say"></div>
+      <div class="ear">
+        <canvas id="ear" data-scale="1.5" aria-hidden="true"></canvas>
+        <p aria-live="polite"><strong id="ear-title"></strong><span id="ear-text"></span></p>
+      </div>
+    </div>
+
+    <div class="two">
+      <div>
+        <h3>Your voice stays local by default</h3>
+        <p>Stage 2 plan: Parakeet, Whisper Turbo and Whisper Small handle speech recognition on your computer alongside Silero VAD, with Piper TTS for spoken replies. Stage 1 needs none of it — the headless core emits NDJSON and shapes replies (sentence 1 = working memory, final answer without “what I see”) so TTS and the orb bubble stay fast when they land.</p>
+        <p>A badge next to the model always says where the audio goes: <em class="badge green">Local</em> or <em class="badge amber">Cloud</em>. The microphone is only open while you hold the button or while hands-free is on.</p>
+      </div>
+      <div>
+        <h3>Natural local voices with Piper</h3>
+        <p>Stage 2 plan: the control center’s <b>Voice</b> tab reads results aloud with local Piper voices, downloaded on demand with SHA-256 checks, falling back to Speech Dispatcher (<code>spd-say</code>) if Piper is unavailable. Until then, <code>src/loop.blood</code> keeps replies short enough for it: working memory in sentence 1, no “what I see” line in the final answer.</p>
+        <p>Zero idle processes stay running between replies — in Stage 1 there is no voice process at all, only the single native binary and its NDJSON pipe.</p>
+      </div>
+    </div>
+
+    <div class="two">
+      <div>
+        <h3>Verified models and manual updates</h3>
+        <p>Stage 2 plan: every local speech model and Piper voice pinned to a fixed revision and checked with streaming SHA-256 during resumable downloads, with manual update checks and no background polling.</p>
+        <p>What Stage 1 already guarantees: the loop’s claim checks and screenshot pruning (default 2, clamped 1–10) keep every reply deterministic and testable over stdio — no downloads, no network, no surprise processes.</p>
+      </div>
+      <div>
+        <h3>An orb above your windows</h3>
+        <ul class="plain">
+          <li>It never takes keyboard focus away from your app.</li>
+          <li>Drag it anywhere. bloody-stoop remembers the place.</li>
+          <li><kbd>Super</kbd> <kbd>Alt</kbd> <kbd>O</kbd> hides it and brings it back, from any window. This needs GNOME 48 or newer.</li>
+          <li>The answer of a run appears right at the orb, at most three lines long. A follow-up within ten minutes knows the last task and its answer.</li>
+          <li>It stands still while an agent works, because an animation would delay the next screenshot.</li>
+        </ul>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section class="day" id="inside">
+  <div class="wrap">
+    <h2>One binary, four parts</h2>
+    <p class="intro">Stage 1 is one native binary: NDJSON stdio in, deterministic actions out, with safety enforced by the type system. The GNOME desktop plumbing compiles into the same binary in Stage 2 — no Node.js, no IPC daemon.</p>
+
+    <div class="parts">
+      <article>
+        <h3><code>stdio</code> · <code>unpacker</code></h3><p class="made">Blood 0.0.26 · pure std</p>
+        <p>Deterministic NDJSON v1 (1 MiB cap) over <code>stdin</code>/<code>stdout</code>, plus a streaming SSE/JSON unpacker that survives fragmented chunks, split escapes and duplicate keys with zero panics and zero silent loss.</p>
+      </article>
+      <span class="link"><b>NDJSON</b></span>
+      <article>
+        <h3><code>planner</code> · <code>loop</code></h3><p class="made">Blood 0.0.26 · speed3</p>
+        <p>Two-flag click/type lock (<code>refusing</code>, <code>refused</code>), slim GNOME prompt, screenshot pruning (1–10), sentence-1 working memory and claim checks against the reference.</p>
+      </article>
+      <span class="link"><b>effects</b></span>
+      <article>
+        <h3><code>HardGuard</code> · <code>AccessPolicy</code></h3><p class="made">Algebraic Effects</p>
+        <p>Type-system enforced safety layers. Core modules hold zero host I/O capabilities — <code>caps: [.Stdio]</code> exists only at the <code>main</code>/transport edge.</p>
+      </article>
+      <span class="link"><b>portals</b></span>
+      <article class="gnome">
+        <h3>GNOME</h3><p class="made">Wayland · Stage 2</p>
+        <p>ScreenCast for the picture, RemoteDesktop/EIS for input, the Clipboard portal for text and Piper TTS — planned for the same native binary.</p>
+      </article>
+      <p class="direct"><span>HardGuard checks every command, including approved actions.</span></p>
+    </div>
+
+    <div class="two">
+      <div>
+        <h3>Fewer questions to the model</h3>
+        <p>Almost all the time goes into waiting for the model. When it already knows the next steps, it sends them as one list: click, type, Enter. bloody-stoop carries them out one after the other and takes one new screenshot at the end. If a step fails, the rest of the list is dropped.</p>
+        <p>With streaming replies, finished actions already run while the reply is still arriving. Anything critical waits for the whole reply.</p>
+      </div>
+      <div>
+        <h3>Nothing runs when nothing runs</h3>
+        <ul class="plain">
+          <li>One 987 KB native binary, <code>caps: [.Stdio]</code>, zero external dependencies.</li>
+          <li>Stage 1 touches no desktop at all: no streams, no accessibility listeners, no background network activity.</li>
+          <li>Idle means exactly that — the process only waits for the next NDJSON line on <code>stdin</code>.</li>
+        </ul>
+      </div>
+    </div>
+
+    <div class="two">
+      <div>
+        <h3>Deterministic NDJSON v1 protocol</h3>
+        <p>One JSON object per line in, one JSON object per line out — versioned, capped at 1 MiB, valid UTF-8 only. The same pipe drives the guard, the planner and the loop, which is what makes 800,000-sequence differential fuzzing possible.</p>
+        <div class="code"><button class="copy">Copy</button><pre>{"v":1,"id":"0","op":"guard_reset","home":"/home/you"}
+{"v":1,"id":"1","op":"guard_check_text","text":"ls -la"}</pre></div>
+      </div>
+      <div>
+        <h3>Loop and claim reliability</h3>
+        <p>During a run, bloody-stoop watches for repeated or near-duplicate actions, ping-pong cycles and unchanged screens, escalates to a strategy change, and stops cleanly if progress stays stalled.</p>
+        <p>Before ending a run without a tool call, it checks for premature finish claims (announcing a step without acting, finishing after a failure or claiming an unexecuted input), asks at most once, and respects declined approvals.</p>
+        <p>Unicode claims hold 3,656/3,656 differential parity with V8 (NFC normalization and case-folding) — the same edge cases the reference passes, verified rather than assumed.</p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section class="day" id="measured">
+  <div class="wrap">
+    <h2>Measured, not promised</h2>
+    <p class="intro">25 live streaming runs against DeepSeek through the real NDJSON pipe, plus the full offline verification battery against stoop @ b74bb2e. Hit “Replay in real time” — the bars take as long as the runs did.</p>
+
+    <figure class="race" id="race">
+      <div class="race-head">
+        <ul class="legend"><li class="old">p95</li><li class="new">p50 median</li></ul>
+        <button class="button small" id="replay">Replay in real time</button>
+      </div>
+      <div id="lanes"></div>
+      <figcaption>25 live runs, 48 completed replies, 0 protocol errors, 0 crashes, 0 guard bypasses and 4/4 stream-abort recoveries. Prompt cache hit rate 93.6% (202,617 of 216,498 input tokens; 3,293 output tokens).</figcaption>
+    </figure>
+
+    <h3 class="gap">Every suite green, every dot earned</h3>
+    <p class="narrow">Each mark is one check in the Stage 1 verification battery: live smokes, mutants, regressions and fail-closed probes — all against the stoop @ b74bb2e oracle.</p>
+    <div class="hits" id="hits"></div>
+
+    <h3 class="gap">Stage 1 in ten numbers</h3>
+    <p class="narrow">Blood 0.0.26 (#9278c48e, Clang 21.1.8), pure <code>std</code>, zero external dependencies. <code>harness/</code> replay and fuzz commands reproduce every number below.</p>
+    <div class="scroll"><table class="numbers">
+      <tbody>
+        <tr><th scope="row">Native binary</th><td><b>987 KB</b> single binary, <code>caps: [.Stdio]</code>, zero external deps</td></tr>
+        <tr><th scope="row">Blood unit/integration tests</th><td><b>277/277</b> passed, <b>0</b> lint findings</td></tr>
+        <tr><th scope="row">Reference replays (stoop @ b74bb2e)</th><td><b>823/823</b> cases — 813 identical, 10 stricter, <b>0 looser</b></td></tr>
+        <tr><th scope="row">Differential fuzzing (seed 20261230)</th><td><b>800,000</b> sequences / <b>4,257,359</b> ops, <b>0 looser</b> in all 5 categories</td></tr>
+        <tr><th scope="row">Unicode claims vs V8</th><td><b>3,656/3,656</b> differential cases matched b74bb2e</td></tr>
+        <tr><th scope="row">Hard Guard parity</th><td><b>146/146</b> direct + <b>292/292</b> planner integrations, <b>0</b> bypasses</td></tr>
+        <tr><th scope="row">Live streaming smokes (DeepSeek)</th><td><b>25/25</b> passed, 48 completed replies, <b>0</b> crashes</td></tr>
+        <tr><th scope="row">Time to first token</th><td><b>920 ms</b> p50 (min 613 ms, p95 1,123 ms, max 1,196 ms)</td></tr>
+        <tr><th scope="row">Prompt cache</th><td><b>93.6 %</b> hit — 202,617 / 216,498 input tokens</td></tr>
+        <tr><th scope="row">Independent read-only audits</th><td><b>2/2</b> approved (code &amp; security)</td></tr>
+      </tbody>
+    </table></div>
+  </div>
+</section>
+
+<section class="day" id="install">
+  <div class="wrap">
+    <h2>Install</h2>
+    <p class="intro">Stage 1 needs exactly one thing: the Blood 0.0.26 toolchain. No Node.js, no Rust, no external dependencies — <code>blood build</code> produces the single native binary and everything else is NDJSON over stdio. Pick a way in:</p>
+
+    <div class="tabs" role="tablist" aria-label="Ways to install" id="ways">
+      <button role="tab" aria-selected="true" aria-controls="way-source" id="t-source">From source (Blood)</button>
+      <button role="tab" aria-selected="false" aria-controls="way-ndjson" id="t-ndjson" tabindex="-1">NDJSON stdio</button>
+      <button role="tab" aria-selected="false" aria-controls="way-oracle" id="t-oracle" tabindex="-1">Oracle &amp; fuzz</button>
+      <button role="tab" aria-selected="false" aria-controls="way-stage2" id="t-stage2" tabindex="-1">Stage 2 (GNOME)</button>
+    </div>
+    <div class="way" id="way-source" role="tabpanel" aria-labelledby="t-source">
+      <div class="code"><button class="copy">Copy</button><pre>blood load . &amp;&amp; blood check &amp;&amp; blood test --show-output &amp;&amp; blood lint &amp;&amp; blood build bloody_stoop.main -o target/bloody-stoop</pre></div>
+      <p>277/277 tests green, 0 lint findings, one 987 KB native binary. <code>caps: [.Stdio]</code> in <code>package.blood</code> is the whole capability ceiling — only <code>main</code>/transport touches stdio.</p>
+    </div>
+    <div class="way" id="way-ndjson" role="tabpanel" aria-labelledby="t-ndjson" hidden>
+      <div class="code"><button class="copy">Copy</button><pre>printf '%s\n' '{"v":1,"id":"0","op":"guard_reset","home":"/home/you"}' '{"v":1,"id":"1","op":"guard_check_text","text":"ls -la"}' | ./target/bloody-stoop
+printf '%s\n' '{"v":1,"id":"0","op":"planner_init","access":"safe","home":"/home/you"}' '{"v":1,"id":"2","op":"planner_plan","call":{"id":"1","name":"type","args":{"target":"terminal","x":1,"y":1,"text":"rm -rf ~","terminal":false,"critical":false}}}' | ./target/bloody-stoop</pre></div>
+      <p>Each command starts a fresh process and sets the example home directory before the check. The guard allows the directory listing. The planner refuses the destructive input before anything runs.</p>
+    </div>
+    <div class="way" id="way-oracle" role="tabpanel" aria-labelledby="t-oracle" hidden>
+      <div class="code"><button class="copy">Copy</button><pre>node harness/run_replay.mjs        # 823/823 vs stoop b74bb2e, 0 looser
+node harness/fuzz.mjs              # seed 20261230: 4,257,359 ops, 0 looser</pre></div>
+      <p>Every claim on this page reproduces from <code>harness/</code>: replays, differential fuzzing across all 5 categories, and the 25 live streaming smokes.</p>
+    </div>
+    <div class="way" id="way-stage2" role="tabpanel" aria-labelledby="t-stage2" hidden>
+      <p>Stage 2 will add Wayland ScreenCast, RemoteDesktop/EIS input, the Clipboard portal, D-Bus, AT-SPI and Piper TTS to the same native binary. No separate daemon, Node.js runtime or IPC socket is required.</p>
+      <div class="code"><button class="copy">Copy</button><pre># Stage 2 target (not shipped yet)
+target/bloody-stoop   # same binary, GNOME desktop plumbing added</pre></div>
+      <p>Until then the desktop in the demo above stays a browser simulation, and the real binary stays headless over stdio.</p>
+    </div>
+
+    <div class="two">
+      <div>
+        <h3>The Stage 1 boundary</h3>
+        <p>Stage 1 runs the unpacker, planner, Hard Guard and loop over NDJSON stdio. It uses no Wayland, D-Bus, <code>libei</code>, AT-SPI or Piper. The demo simulates the Stage 2 desktop and orb.</p>
+        <p>Capabilities stay at <code>caps: [.Stdio]</code>: core logic modules hold no host I/O at all, so the Hard Guard’s Algebraic-Effect handlers cannot be routed around from inside the core.</p>
+      </div>
+      <div>
+        <h3>And the safety model carries over</h3>
+        <p>Safe by default, fail-closed targets, and a Hard Guard that no mode or approval bypasses — proven at 146/146 direct vectors, 292/292 planner integrations and 24/24 loop guard attack probes, all with zero bypasses.</p>
+        <p>Protocol errors fail closed too: oversized or invalid-UTF-8 NDJSON frames are rejected deterministically, never half-applied.</p>
+      </div>
+    </div>
+
+    <h3 class="gap">Good to know first</h3>
+    <ul class="limits">
+      <li>Stage 1 is the headless core only: Wayland, D-Bus, <code>libei</code>, AT-SPI and Piper TTS are Stage 2. The interactive desktop on this page is a browser simulation with hand-written replies.</li>
+      <li>The Hard Guard is a seat belt, not a sandbox: it cannot see what a script file does, what comes out of shell history, or what is hidden in encoded text.</li>
+      <li>Fail-closed targets: an empty, whitespace or non-string <code>target</code> on an unplaced <code>type</code>/<code>focus</code> locks typing and Enter until exact coordinates are supplied; no key exception clears the lock.</li>
+      <li>NDJSON framing is capped at 1 MiB per line and requires valid UTF-8; malformed frames are rejected, never partially applied.</li>
+      <li>Zero background network activity: the binary speaks only over <code>stdin</code>/<code>stdout</code> and leaves networking to the harness driving it.</li>
+      <li>Voice, the floating orb and the control center window are Stage 2 desktop features; Stage 1 already shapes replies for fast TTS (sentence 1 = working memory, final answer omits “what I see”).</li>
+    </ul>
+  </div>
+</section>
+</main>
+
+<footer>
+  <div class="wrap">
+    <p><img src="assets/icon-128.png" width="56" height="56" alt=""><span><b>bloody-stoop</b> is open source. A pure-<code>std</code> Blood rewrite of <a href="https://github.com/kingpinisroot/stoop">stoop</a> @ <code>b74bb2e</code> — verified against it, never looser.</span></p>
+    <nav aria-label="Project"><a href="https://github.com/kingpinisroot/bloody-stoop">Source</a><a href="https://github.com/kingpinisroot/bloody-stoop#readme">README</a><a href="https://github.com/kingpinisroot/bloody-stoop/issues">Issues</a></nav>
+  </div>
+</footer>
+</body>
+</html>
