@@ -1,0 +1,737 @@
+namespace bloody_stoop_gui
+
+// Stage 2a Effect Service Boundaries (Blueprint §5.1).
+// Real Gate 6/7/8 layers plug in without changing draw/on signatures.
+
+pub struct ModelState {
+    active_run: bool = false,
+    last_task: str = "",
+}
+
+// Gate 6: http + http.tls SSE client. Gate 5: Stub = offline.
+pub service ModelBackend default ModelBackend.Stub {
+    fn ready() -> bool;
+    fn start_task(mut b: ModelState, task: str) -> bool;
+    fn send_approval(mut b: ModelState, yes: bool);
+    fn cancel(mut b: ModelState);
+    fn kill(mut b: ModelState);
+}
+
+pub layer ModelBackend.Stub: ModelBackend {
+    fn ready() -> bool { false }
+    fn start_task(mut b: ModelState, _task: str) -> bool {
+        b.active_run = false
+        false
+    }
+    fn send_approval(mut _b: ModelState, _yes: bool) {}
+    fn cancel(mut b: ModelState) {
+        b.active_run = false
+    }
+    fn kill(mut b: ModelState) {
+        b.active_run = false
+    }
+}
+
+// Gate 7: GNOME Wayland portals, PipeWire ScreenCast, RemoteDesktop/EIS/libei, clipboard.
+@derive(Copy, Eq, Show)
+pub enum DesktopError {
+    Unavailable,
+    Denied,
+}
+
+pub service DesktopBackend default DesktopBackend.Stub {
+    fn screenshot() -> str fails { DesktopError };
+    fn act(move action: str) -> bool;
+    fn clipboard_read() -> str fails { DesktopError };
+}
+
+// Stub MUST fail closed — never fake success.
+pub layer DesktopBackend.Stub: DesktopBackend {
+    fn screenshot() -> str fails { DesktopError } {
+        fail .Unavailable
+    }
+    fn act(move _action: str) -> bool { false }
+    fn clipboard_read() -> str fails { DesktopError } {
+        fail .Unavailable
+    }
+}
+
+// Gate 8: Parakeet/Whisper STT + Silero VAD + Piper TTS.
+pub service VoiceBackend default VoiceBackend.Stub {
+    fn backends() -> Vec<str>;
+    fn speak(text: str, voice_ix: u64) -> bool;
+    fn stop_speaking();
+    fn preview(sample: Sample) -> bool;
+    fn stop_preview();
+}
+
+pub layer VoiceBackend.Stub: VoiceBackend {
+    fn backends() -> Vec<str> { [] }
+    fn speak(_text: str, _voice_ix: u64) -> bool { false }
+    fn stop_speaking() {}
+    fn preview(_sample: Sample) -> bool { false }
+    fn stop_preview() {}
+}
+
+// Gate 5 (real local store): ~/.config/bloody-stoop/.env (0700 dir, 0600 file, atomic rename).
+@derive(Copy, Eq, Show)
+pub enum ConfigError {
+    MissingHome,
+    InvalidPath,
+    InsecurePath,
+    MalformedConfig,
+    IoFailed,
+}
+
+pub struct StoredConfig {
+    provider: Provider = .DeepSeek,
+    key_deepseek: KeyStatus = .Missing,
+    key_gemini: KeyStatus = .Missing,
+    key_url: KeyStatus = .Missing,
+    key_model: KeyStatus = .Missing,
+    key_custom: KeyStatus = .Missing,
+    custom_url: str = "",
+    custom_model: str = "",
+}
+
+pub struct SaveRequest {
+    provider: Provider,
+    url: str,
+    model: str,
+    deepseek_key: Typed,
+    gemini_key: Typed,
+    custom_key: Typed,
+}
+
+pub struct SaveResult {
+    config: StoredConfig,
+    feedback: str,
+}
+
+pub struct ClearResult {
+    config: StoredConfig,
+    feedback: str,
+}
+
+pub service ConfigStore default ConfigStore.Fs {
+    fn load_config() -> StoredConfig fails { ConfigError };
+    fn save_provider(req: SaveRequest) -> SaveResult fails { ConfigError };
+    fn clear_key(field: Field) -> ClearResult fails { ConfigError };
+    fn model_status() -> DiscoverySnapshot;
+}
+
+priv const PROVIDER_ENV_KEY: str = "BLOODY_STOOP_PROVIDER"
+priv const MAX_ENV_FILE_BYTES: u64 = 1_048_576u64
+priv const MODE_DIR_0700: u32 = 448u32
+priv const MODE_FILE_0600: u32 = 384u32
+priv const MODE_MASK_PERM: u16 = 4095u16
+
+priv fn validate_abs_dir_path(raw: str) -> Option<str> {
+    if raw.is_empty() || raw.byte(0u64) != 47u8 {
+        return .None
+    }
+    for i in 0u64..raw.len() {
+        let b = raw.byte(i)
+        if b <= 31u8 || b == 127u8 {
+            return .None
+        }
+    }
+    let parts = raw.split("/")
+    let segs: Vec<str> = []
+    for p in parts {
+        if p.is_empty() {
+            continue
+        }
+        if p == ".." || p == "." {
+            return .None
+        }
+        segs.push(p.clone())
+    }
+    if segs.is_empty() {
+        return .None
+    }
+    let out = ""
+    for seg in segs {
+        out.push("/")
+        out.push(seg)
+    }
+    .Some(move out)
+}
+
+priv fn config_dir() -> str needs { std.sys.Env } fails { ConfigError } {
+    let xdg_opt = std.sys.Env.var_strict("XDG_CONFIG_HOME") catch {
+        std.Malformed { .. } => fail .InvalidPath,
+    }
+    if xdg_opt is .Some(xdg) {
+        if !xdg.is_empty() {
+            match validate_abs_dir_path(xdg) {
+                .Some(clean) => return "$clean/bloody-stoop",
+                .None => fail .InvalidPath,
+            }
+        }
+    }
+    let home_opt = std.sys.Env.var_strict("HOME") catch {
+        std.Malformed { .. } => fail .InvalidPath,
+    }
+    match home_opt {
+        .Some(home) => {
+            if home.is_empty() {
+                fail .MissingHome
+            }
+            match validate_abs_dir_path(home) {
+                .Some(clean) => "$clean/.config/bloody-stoop",
+                .None => fail .InvalidPath,
+            }
+        },
+        .None => fail .MissingHome,
+    }
+}
+
+priv fn env_file_path(dir: str) -> str {
+    "$dir/.env"
+}
+
+priv fn parse_env_entries(raw: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for line in raw.lines() {
+        let trimmed: view str = line.trim_view()
+        if trimmed.is_empty() || trimmed.starts_with("#") {
+            continue
+        }
+        let eq = trimmed.find("=") ?? trimmed.len()
+        if eq == 0u64 || eq == trimmed.len() {
+            continue
+        }
+        let k = trimmed[0..eq].trim().clone()
+        let v = trimmed[eq + 1u64..trimmed.len()].trim().clone()
+        if !k.is_empty() {
+            out.push((move k, move v))
+        }
+    }
+    dedup_entries(move out)
+}
+
+// Collapse duplicate keys consistently (last value wins, matching lookup_entry).
+priv fn dedup_entries(move entries: Vec<(str, str)>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for entry in move entries {
+        let updated = false
+        for i in 0u64..out.len() {
+            if out[i].0 == entry.0 {
+                out[i] = (entry.0.clone(), entry.1.clone())
+                updated = true
+            }
+        }
+        if !updated {
+            out.push(move entry)
+        }
+    }
+    out
+}
+
+priv fn lookup_entry(entries: [(str, str)], key: str) -> Option<str> {
+    let found: Option<str> = .None
+    for i in 0u64..entries.len() {
+        if entries[i].0 == key {
+            found = .Some(entries[i].1.clone())
+        }
+    }
+    found
+}
+
+priv fn upsert_entry(mut entries: Vec<(str, str)>, key: str, value: str) {
+    let kept: Vec<(str, str)> = []
+    let inserted = false
+    for entry in move std.mem.take(mut entries) {
+        if entry.0 == key {
+            if !inserted {
+                kept.push((key.clone(), value.clone()))
+                inserted = true
+            }
+        } else {
+            kept.push(move entry)
+        }
+    }
+    if !inserted {
+        kept.push((key.clone(), value.clone()))
+    }
+    entries = move kept
+}
+
+priv fn remove_entry(mut entries: Vec<(str, str)>, key: str) {
+    let kept: Vec<(str, str)> = []
+    for entry in move std.mem.take(mut entries) {
+        if entry.0 != key {
+            kept.push(move entry)
+        }
+    }
+    entries = move kept
+}
+
+priv fn serialize_env(entries: [(str, str)]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    for i in 0u64..entries.len() {
+        b.push_str(entries[i].0)
+        b.push_byte(61u8)
+        b.push_str(entries[i].1)
+        b.push_byte(10u8)
+    }
+    b
+}
+
+priv fn str_to_bytes(s: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_str(s)
+    b
+}
+
+// Anchor existing config directory component-by-component from "/" with O_DIRECTORY | O_NOFOLLOW
+// on EVERY ancestor, and verify mode == 0700 on the opened DirFd (zero TOCTOU).
+priv fn open_anchored_config_dir_ro(dir: str) -> Option<std.os.DirFd> needs { std.os.Libc } fails { ConfigError } {
+    let parts = dir.split("/")
+    let segs: Vec<str> = []
+    for p in parts {
+        if !p.is_empty() {
+            segs.push(p.clone())
+        }
+    }
+    if segs.is_empty() {
+        fail .InvalidPath
+    }
+    let root_b = str_to_bytes("/")
+    let cur = std.os.DirFd.open_dir_nofollow_bytes(root_b.view_of()) catch {
+        std.os.Errno { .. } => fail .IoFailed,
+    }
+    for i in 0u64..segs.len() {
+        let seg_b = str_to_bytes(segs[i])
+        let step_res = try cur.open_dir_at_nofollow_bytes(seg_b.view_of())
+        cur.close_quiet()
+        cur = match move step_res {
+            .Ok(d) => move d,
+            .Err(std.os.Errno { code }) => {
+                if code == std.os.ENOENT {
+                    return .None
+                } else if code == std.os.ELOOP || code == std.os.ENOTDIR {
+                    fail .InsecurePath
+                } else {
+                    fail .IoFailed
+                }
+            },
+        }
+    }
+    let cst_res = try cur.borrow().fstat()
+    match cst_res {
+        .Err(_) => {
+            cur.close_quiet()
+            fail .IoFailed
+        },
+        .Ok(cst) => {
+            let st = std.sys.stat_meta(cst)
+            if st.kind != .Dir || (st.mode & MODE_MASK_PERM) != MODE_DIR_0700.to_u16() {
+                cur.close_quiet()
+                fail .InsecurePath
+            }
+            .Some(move cur)
+        },
+    }
+}
+
+priv fn read_env_from_fd(fd: std.os.Fd) -> Vec<(str, str)> needs { std.sys.Fs } fails { ConfigError } {
+    let st = std.sys.Fs.stat_fd(fd) catch {
+        std.sys.IoError { .. } => fail .IoFailed,
+    }
+    if st.kind != .File || (st.mode & MODE_MASK_PERM) != MODE_FILE_0600.to_u16() || st.nlink != 1u64 {
+        fail .InsecurePath
+    }
+    let raw = std.sys.Fs.read_regular_bounded_fd(fd, MAX_ENV_FILE_BYTES) catch {
+        std.sys.IoError { .. } => fail .IoFailed,
+    }
+    let text = raw.to_str() catch {
+        std.Malformed { .. } => fail .MalformedConfig,
+    }
+    parse_env_entries(text)
+}
+
+priv fn read_env_from_dir(dfd: std.os.DirFd) -> Vec<(str, str)> needs { std.sys.Fs, std.os.Libc } fails { ConfigError } {
+    let env_b = str_to_bytes(".env")
+    let flags = std.os.O_RDONLY | std.os.o_nofollow() | std.os.O_CLOEXEC
+    let open_res = try dfd.open_at_bytes(env_b.view_of(), flags, 0u32)
+    let fd = match move open_res {
+        .Ok(f) => move f,
+        .Err(std.os.Errno { code }) => {
+            if code == std.os.ENOENT {
+                return []
+            } else if code == std.os.ELOOP || code == std.os.ENOTDIR || code == std.os.EISDIR {
+                fail .InsecurePath
+            } else {
+                fail .IoFailed
+            }
+        },
+    }
+    let res = try read_env_from_fd(fd)
+    std.os.close_quiet(move fd)
+    match move res {
+        .Ok(entries) => move entries,
+        .Err(e) => fail e,
+    }
+}
+
+// Read .env fail-closed via anchored 0700 DirFd and O_NOFOLLOW FD stat verification:
+// only confirmed NotFound returns empty; wider modes (0755/0644), symlinks, hardlinks,
+// non-regular files, EACCES, and malformed UTF-8 all fail without overwriting.
+priv fn read_env_entries(dir: str) -> Vec<(str, str)> needs { std.sys.Fs, std.os.Libc } fails { ConfigError } {
+    let dfd_opt = open_anchored_config_dir_ro(dir)?
+    let .Some(dfd) = move dfd_opt else { return [] }
+    let res = try read_env_from_dir(dfd)
+    dfd.close_quiet()
+    match move res {
+        .Ok(entries) => move entries,
+        .Err(e) => fail e,
+    }
+}
+
+priv fn resolve_key_status(entries: [(str, str)], field: Field) -> KeyStatus needs { std.sys.Env } {
+    let var_name = field.env_var()
+    if lookup_entry(entries, var_name) is .Some(v) {
+        if !v.trim().is_empty() {
+            return .Saved
+        }
+    }
+    if std.sys.Env.var_non_empty(var_name) is .Some(_) {
+        return .Inherited
+    }
+    .Missing
+}
+
+priv fn config_from_entries(entries: [(str, str)]) -> StoredConfig needs { std.sys.Env } {
+    let prov = match lookup_entry(entries, PROVIDER_ENV_KEY) {
+        .Some(p) => Provider.from_id(p),
+        .None => Provider.DeepSeek,
+    }
+    let url = lookup_entry(entries, Field.Url.env_var()) ?? ""
+    let model = lookup_entry(entries, Field.Model.env_var()) ?? ""
+    StoredConfig {
+        provider: prov,
+        key_deepseek: resolve_key_status(entries, .DeepSeek),
+        key_gemini: resolve_key_status(entries, .Gemini),
+        key_url: if !url.trim().is_empty() { .Saved } else { .Missing },
+        key_model: if !model.trim().is_empty() { .Saved } else { .Missing },
+        key_custom: resolve_key_status(entries, .Key),
+        custom_url: move url,
+        custom_model: move model,
+    }
+}
+
+priv fn step_or_create_dir_at(cur: std.os.DirFd, seg: [u8]) -> std.os.DirFd needs { std.os.Libc } fails { ConfigError } {
+    let open_res = try cur.open_dir_at_nofollow_bytes(seg)
+    match move open_res {
+        .Ok(d) => return move d,
+        .Err(std.os.Errno { code }) => {
+            if code == std.os.ENOENT {
+                let mk_res = try cur.mkdir_at_bytes(seg, MODE_DIR_0700)
+                match mk_res {
+                    .Ok(_) => {},
+                    .Err(std.os.Errno { code: mk_code }) => {
+                        if mk_code != std.os.EEXIST {
+                            if mk_code == std.os.ELOOP || mk_code == std.os.ENOTDIR {
+                                fail .InsecurePath
+                            }
+                            fail .IoFailed
+                        }
+                    },
+                }
+                let open2 = try cur.open_dir_at_nofollow_bytes(seg)
+                match move open2 {
+                    .Ok(d2) => return move d2,
+                    .Err(std.os.Errno { code: c2 }) => {
+                        if c2 == std.os.ELOOP || c2 == std.os.ENOTDIR {
+                            fail .InsecurePath
+                        }
+                        fail .IoFailed
+                    },
+                }
+            } else if code == std.os.ELOOP || code == std.os.ENOTDIR {
+                fail .InsecurePath
+            } else {
+                fail .IoFailed
+            }
+        },
+    }
+}
+
+// Traverse and create missing components strictly relative to anchored DirFds (O_DIRECTORY | O_NOFOLLOW),
+// then verify the final config directory FD has kind == .Dir and mode == 0700.
+priv fn ensure_anchored_config_dir(dir: str) -> std.os.DirFd needs { std.os.Libc } fails { ConfigError } {
+    let parts = dir.split("/")
+    let segs: Vec<str> = []
+    for p in parts {
+        if !p.is_empty() {
+            segs.push(p.clone())
+        }
+    }
+    if segs.is_empty() {
+        fail .InvalidPath
+    }
+    let root_b = str_to_bytes("/")
+    let cur = std.os.DirFd.open_dir_nofollow_bytes(root_b.view_of()) catch {
+        std.os.Errno { .. } => fail .IoFailed,
+    }
+    for i in 0u64..segs.len() {
+        let seg_b = str_to_bytes(segs[i])
+        let next_res = try step_or_create_dir_at(cur, seg_b.view_of())
+        cur.close_quiet()
+        cur = match move next_res {
+            .Ok(d) => move d,
+            .Err(e) => fail e,
+        }
+    }
+    let cst_res = try cur.borrow().fstat()
+    match cst_res {
+        .Err(_) => {
+            cur.close_quiet()
+            fail .IoFailed
+        },
+        .Ok(cst) => {
+            let st = std.sys.stat_meta(cst)
+            if st.kind != .Dir || (st.mode & MODE_MASK_PERM) != MODE_DIR_0700.to_u16() {
+                cur.close_quiet()
+                fail .InsecurePath
+            }
+            cur
+        },
+    }
+}
+
+priv fn verify_dir_fd_strict(dfd: std.os.DirFd) needs { std.os.Libc } fails { ConfigError } {
+    let cst = dfd.borrow().fstat() catch {
+        std.os.Errno { .. } => fail .IoFailed,
+    }
+    let st = std.sys.stat_meta(cst)
+    if st.kind != .Dir || (st.mode & MODE_MASK_PERM) != MODE_DIR_0700.to_u16() {
+        fail .InsecurePath
+    }
+}
+
+priv fn verify_existing_target_env_at(dfd: std.os.DirFd, leaf: [u8]) needs { std.os.Libc } fails { ConfigError } {
+    let st_res = try dfd.fstatat_bytes(leaf, std.os.AT_SYMLINK_NOFOLLOW)
+    match st_res {
+        .Err(std.os.Errno { code }) => {
+            if code == std.os.ENOENT {
+                return
+            } else if code == std.os.ELOOP || code == std.os.ENOTDIR {
+                fail .InsecurePath
+            } else {
+                fail .IoFailed
+            }
+        },
+        .Ok(cst) => {
+            let st = std.sys.stat_meta(cst)
+            if st.kind != .File || (st.mode & MODE_MASK_PERM) != MODE_FILE_0600.to_u16() || st.nlink != 1u64 {
+                fail .InsecurePath
+            }
+        },
+    }
+}
+
+priv fn create_staging_file_at(dfd: std.os.DirFd) -> (str, std.os.Fd) needs { std.os.Libc } fails { ConfigError } {
+    let pid = std.os.current_pid()
+    let flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.o_nofollow() | std.os.O_CLOEXEC
+    for attempt in 0u64..64u64 {
+        let name = ".env.tmp.$pid.${std.perf.now_ns()}.$attempt"
+        let name_b = str_to_bytes(name)
+        let open_res = try dfd.open_at_bytes(name_b.view_of(), flags, MODE_FILE_0600)
+        match move open_res {
+            .Ok(fd) => return (move name, move fd),
+            .Err(std.os.Errno { code }) => {
+                if code == std.os.EEXIST {
+                    continue
+                } else if code == std.os.ELOOP || code == std.os.ENOTDIR {
+                    fail .InsecurePath
+                } else {
+                    fail .IoFailed
+                }
+            },
+        }
+    }
+    fail .IoFailed
+}
+
+priv fn unlink_quiet_at(dfd: std.os.DirFd, leaf: [u8]) -> bool needs { std.os.Libc } {
+    dfd.unlink_at_bytes(leaf, 0) catch {
+        std.os.Errno { .. } => return false,
+    }
+    true
+}
+
+priv fn write_staging_fd_secure(move fd: std.os.Fd, bytes: [u8]) -> Option<ConfigError> needs { std.sys.Fs } {
+    let err: Option<ConfigError> = .None
+    // Enforce 0600 on the open FD BEFORE writing any secrets.
+    std.sys.set_file_mode(fd, MODE_FILE_0600) catch {
+        std.sys.IoError { .. } => { err = .Some(.IoFailed) },
+    }
+    if err is .None {
+        let fst = std.sys.Fs.stat_fd(fd) catch {
+            std.sys.IoError { .. } => {
+                err = .Some(.IoFailed)
+                std.sys.Stat { kind: .Other, len: 0u64, modified: std.time.Timestamp { ns: 0 }, inode: 0u64 }
+            },
+        }
+        if err is .None {
+            if fst.kind != .File || (fst.mode & MODE_MASK_PERM) != MODE_FILE_0600.to_u16() || fst.nlink != 1u64 {
+                err = .Some(.InsecurePath)
+            }
+        }
+    }
+    if err is .None {
+        std.sys.Fs.write_all(fd, bytes) catch {
+            std.sys.IoError { .. } => { err = .Some(.IoFailed) },
+        }
+    }
+    if err is .None {
+        std.sys.Fs.sync(fd, .Ordered) catch {
+            std.sys.IoError { .. } => { err = .Some(.IoFailed) },
+        }
+    }
+    std.sys.Fs.close(move fd) catch {
+        std.sys.IoError { .. } => {
+            if err is .None {
+                err = .Some(.IoFailed)
+            }
+        },
+    }
+    err
+}
+
+priv fn write_env_in_dir(dfd: std.os.DirFd, entries: [(str, str)]) needs { std.sys.Fs, std.os.Libc } fails { ConfigError } {
+    let env_b = str_to_bytes(".env")
+    verify_dir_fd_strict(dfd)?
+    verify_existing_target_env_at(dfd, env_b.view_of())?
+
+    let raw = serialize_env(entries)
+    let (tmp_name, tmp_fd) = create_staging_file_at(dfd)?
+    let tmp_b = str_to_bytes(tmp_name)
+    if write_staging_fd_secure(move tmp_fd, raw.view_of()) is .Some(err) {
+        let _ = unlink_quiet_at(dfd, tmp_b.view_of())
+        fail err
+    }
+
+    // Re-verify anchored DirFd and existing .env before atomic rename_at.
+    verify_dir_fd_strict(dfd) catch {
+        ConfigError.MissingHome | ConfigError.InvalidPath | ConfigError.InsecurePath | ConfigError.MalformedConfig | ConfigError.IoFailed => {
+            let _ = unlink_quiet_at(dfd, tmp_b.view_of())
+            fail .InsecurePath
+        },
+    }
+    verify_existing_target_env_at(dfd, env_b.view_of()) catch {
+        ConfigError.MissingHome | ConfigError.InvalidPath | ConfigError.InsecurePath | ConfigError.MalformedConfig | ConfigError.IoFailed => {
+            let _ = unlink_quiet_at(dfd, tmp_b.view_of())
+            fail .InsecurePath
+        },
+    }
+
+    dfd.rename_at_bytes(tmp_b.view_of(), dfd, env_b.view_of()) catch {
+        std.os.Errno { .. } => {
+            let _ = unlink_quiet_at(dfd, tmp_b.view_of())
+            fail .IoFailed
+        },
+    }
+    dfd.sync() catch {
+        std.os.Errno { .. } => fail .IoFailed,
+    }
+
+    // Verify final .env inside anchored DirFd is a regular file with mode 0600 and nlink == 1.
+    let final_cst = dfd.fstatat_bytes(env_b.view_of(), std.os.AT_SYMLINK_NOFOLLOW) catch {
+        std.os.Errno { .. } => fail .IoFailed,
+    }
+    let final_st = std.sys.stat_meta(final_cst)
+    if final_st.kind != .File || (final_st.mode & MODE_MASK_PERM) != MODE_FILE_0600.to_u16() || final_st.nlink != 1u64 {
+        fail .InsecurePath
+    }
+}
+
+priv fn write_env_atomic(dir: str, entries: [(str, str)]) needs { std.sys.Fs, std.os.Libc } fails { ConfigError } {
+    let dfd = ensure_anchored_config_dir(dir)?
+    let res = try write_env_in_dir(dfd, entries)
+    dfd.close_quiet()
+    match res {
+        .Ok(_) => {},
+        .Err(e) => fail e,
+    }
+}
+
+priv fn sanitize_env_value(raw: str) -> str {
+    raw.trim().replace("\n", "").replace("\r", "")
+}
+
+pub layer ConfigStore.Fs: ConfigStore needs { std.sys.Fs, std.sys.Env, std.os.Libc } {
+    fn load_config() -> StoredConfig fails { ConfigError } {
+        let dir = config_dir()?
+        let entries = read_env_entries(dir)?
+        config_from_entries(entries.view_of())
+    }
+
+    fn save_provider(req: SaveRequest) -> SaveResult fails { ConfigError } {
+        let dir = config_dir()?
+        let entries = read_env_entries(dir)?
+
+        upsert_entry(mut entries, PROVIDER_ENV_KEY, req.provider.id())
+
+        // Secret fields: empty means keep saved key; Clear is the only removal.
+        if !req.deepseek_key.is_empty() {
+            upsert_entry(mut entries, Field.DeepSeek.env_var(), sanitize_env_value(req.deepseek_key.trimmed()))
+        }
+        if !req.gemini_key.is_empty() {
+            upsert_entry(mut entries, Field.Gemini.env_var(), sanitize_env_value(req.gemini_key.trimmed()))
+        }
+        if !req.custom_key.is_empty() {
+            upsert_entry(mut entries, Field.Key.env_var(), sanitize_env_value(req.custom_key.trimmed()))
+        }
+
+        // Non-secret fields: empty deletes the line.
+        let url = sanitize_env_value(req.url)
+        if url.is_empty() {
+            remove_entry(mut entries, Field.Url.env_var())
+        } else {
+            upsert_entry(mut entries, Field.Url.env_var(), url)
+        }
+        let model = sanitize_env_value(req.model)
+        if model.is_empty() {
+            remove_entry(mut entries, Field.Model.env_var())
+        } else {
+            upsert_entry(mut entries, Field.Model.env_var(), model)
+        }
+
+        write_env_atomic(dir, entries.view_of())?
+        let cfg = config_from_entries(entries.view_of())
+        let needs_key = match cfg.provider {
+            .DeepSeek => !cfg.key_deepseek.is_present(),
+            .Gemini => !cfg.key_gemini.is_present(),
+            .Custom => false,
+        }
+        let msg = if needs_key {
+            "Saved. ${cfg.provider.name()} still needs an API key."
+        } else {
+            "Saved. It applies from the next task on."
+        }
+        SaveResult { config: move cfg, feedback: move msg }
+    }
+
+    fn clear_key(field: Field) -> ClearResult fails { ConfigError } {
+        let dir = config_dir()?
+        let entries = read_env_entries(dir)?
+        remove_entry(mut entries, field.env_var())
+        write_env_atomic(dir, entries.view_of())?
+        let cfg = config_from_entries(entries.view_of())
+        let inherited = std.sys.Env.var_non_empty(field.env_var()) is .Some(_)
+        let msg = if inherited {
+            "Key removed. Another one from the environment still applies."
+        } else {
+            "Key removed."
+        }
+        ClearResult { config: move cfg, feedback: move msg }
+    }
+
+    fn model_status() -> DiscoverySnapshot {
+        discover_default_models()
+    }
+}

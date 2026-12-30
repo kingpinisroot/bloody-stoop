@@ -1,0 +1,754 @@
+namespace bloody_stoop_gui
+
+// Tests #1-#13, #18, #23, #24 from ETAPPE2_GUI_BLUEPRINT.md §5.3
+// + real core HardGuard submit blocking & DesktopBackend.Stub fail-closed tests.
+
+priv fn scene_text(w: ui.Scene<Msg>) -> str {
+    std.text.from_utf8_lossy(w.slab.v.decl.bytes.view_of())
+}
+
+test "mood_resting_is_idle_and_settled" {
+    provide { bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, ModelBackend.Stub, VoiceBackend.Stub, ConfigStore.Fs } {
+        let s = AppState {}
+        assert s.mood() == .Offline
+        assert s.orb.is_settled()
+
+        let cmds = ui.Cmds.new<Msg>()
+        on(mut s, .BackendReady { ready: true }, mut cmds)
+        assert s.mood() == .Idle
+        assert s.orb.is_settled()
+        assert !s.orb.is_moving()
+        assert cmds.is_empty()
+    }
+}
+
+test "mood_transitions_listening_thinking_acting_speaking" {
+    provide { bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, ModelBackend.Stub, VoiceBackend.Stub, ConfigStore.Fs } {
+        let s = AppState {}
+        let cmds = ui.Cmds.new<Msg>()
+        on(mut s, .BackendReady { ready: true }, mut cmds)
+        assert s.mood().activity() == ""
+
+        on(mut s, .ListeningChanged { listening: true }, mut cmds)
+        assert s.mood() == .Listening
+        assert s.mood().activity() == "Listening"
+
+        on(mut s, .ListeningChanged { listening: false }, mut cmds)
+        on(mut s, .AgentPending, mut cmds)
+        assert s.mood() == .Thinking
+        assert s.mood().activity() == "Thinking"
+
+        on(mut s, .AgentStarted, mut cmds)
+        assert s.mood() == .Acting
+        assert s.mood().activity() == "Working"
+
+        on(mut s, .AgentFinished, mut cmds)
+        on(mut s, .SpeakingChanged { speaking: true }, mut cmds)
+        assert s.mood() == .Speaking
+        assert s.mood().activity() == "Speaking"
+    }
+}
+
+test "mood_asking_and_paused_and_locked_tones" {
+    provide { bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, ModelBackend.Stub, VoiceBackend.Stub, ConfigStore.Fs } {
+        let s = AppState {}
+        let cmds = ui.Cmds.new<Msg>()
+        on(mut s, .BackendReady { ready: true }, mut cmds)
+
+        on(mut s, .AgentAsking { prompt: "Allow?" }, mut cmds)
+        assert s.mood() == .Asking
+        assert s.mood().activity() == "Confirm"
+        assert s.mood().tone() == color_amber()
+        assert s.hint().contains("Allow or Deny")
+
+        on(mut s, .Consent { allow: true }, mut cmds)
+        on(mut s, .AgentStarted, mut cmds)
+        on(mut s, .Pause { paused: true }, mut cmds)
+        assert s.mood() == .Paused
+        assert s.mood().activity() == "Paused"
+        assert s.mood().tone() == color_text()
+
+        on(mut s, .Kill, mut cmds)
+        assert s.mood() == .Locked
+        assert s.mood().tone() == color_danger_text()
+        assert s.hint().contains("Nothing can act on your desktop")
+    }
+}
+
+priv layer ModelBackend.Accepting: ModelBackend {
+    fn ready() -> bool { true }
+    fn start_task(mut b: ModelState, task: str) -> bool {
+        b.active_run = true
+        b.last_task = task.clone()
+        true
+    }
+    fn send_approval(mut _b: ModelState, _yes: bool) {}
+    fn cancel(mut b: ModelState) { b.active_run = false }
+    fn kill(mut b: ModelState) { b.active_run = false }
+}
+
+priv layer VoiceBackend.Accepting: VoiceBackend {
+    fn backends() -> Vec<str> { ["Parakeet"] }
+    fn speak(_text: str, _voice_ix: u64) -> bool { true }
+    fn stop_speaking() {}
+    fn preview(_sample: Sample) -> bool { true }
+    fn stop_preview() {}
+}
+
+test "settings_lock_blocks_access_provider_save_while_running" {
+    provide { bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, ModelBackend.Accepting, VoiceBackend.Accepting, ConfigStore.Fs } {
+        let s = AppState {}
+        let cmds = ui.Cmds.new<Msg>()
+        on(mut s, .BackendReady { ready: true }, mut cmds)
+        on(mut s, .HandsFree { on: true }, mut cmds)
+        on(mut s, .Preview { sample: .Some(.Voice { ix: 0u64 }) }, mut cmds)
+        assert s.hands_free
+        assert s.previewing is .Some(_)
+
+        // Start a run -> locked!
+        on(mut s, .AgentStarted, mut cmds)
+        assert s.is_locked()
+
+        // Guarded settings are all no-ops under lock
+        on(mut s, .Access { mode: .Full }, mut cmds)
+        assert s.access == .Safe
+        on(mut s, .Turbo { on: true }, mut cmds)
+        assert !s.turbo
+        on(mut s, .Speak { on: false }, mut cmds)
+        assert s.speak_results
+        on(mut s, .LanguagePick { lang: .De }, mut cmds)
+        assert s.speech_lang == .Auto
+        on(mut s, .DraftChanged { text: "blocked draft" }, mut cmds)
+        assert s.draft == ""
+        on(mut s, .SelectProvider { provider: .Gemini }, mut cmds)
+        assert s.providers.provider == .DeepSeek
+        on(mut s, .ProviderFieldChange { field: .Url, text: "http://x" }, mut cmds)
+        assert s.providers.typed_url == ""
+        on(mut s, .SaveProvider, mut cmds)
+        assert s.providers.feedback is .None
+        on(mut s, .ChooseVoice { ix: 2u64 }, mut cmds)
+        assert s.chosen_de == 0u64
+
+        // HandsFree OFF and Preview STOP still work under lock!
+        on(mut s, .HandsFree { on: false }, mut cmds)
+        assert !s.hands_free
+        on(mut s, .HandsFree { on: true }, mut cmds)
+        assert !s.hands_free
+        on(mut s, .Preview { sample: .None }, mut cmds)
+        assert s.previewing is .None
+
+        // Orb toggle and tab switching remain allowed under lock
+        on(mut s, .OrbToggle { on: true }, mut cmds)
+        assert s.orb_floating
+        on(mut s, .SwitchTab { tab: .Providers }, mut cmds)
+        assert s.tab == .Providers
+    }
+}
+
+test "settings_unlock_after_run_ends" {
+    provide { bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, ModelBackend.Stub, VoiceBackend.Stub, ConfigStore.Fs } {
+        let s = AppState {}
+        let cmds = ui.Cmds.new<Msg>()
+        on(mut s, .BackendReady { ready: true }, mut cmds)
+        on(mut s, .AgentStarted, mut cmds)
+        assert s.is_locked()
+        on(mut s, .Access { mode: .Full }, mut cmds)
+        assert s.access == .Safe
+
+        on(mut s, .AgentFinished, mut cmds)
+        assert !s.is_locked()
+        on(mut s, .Access { mode: .Full }, mut cmds)
+        assert s.access == .Full
+        on(mut s, .SelectProvider { provider: .Gemini }, mut cmds)
+        assert s.providers.provider == .Gemini
+    }
+}
+
+test "kill_switch_enters_down_and_locks_all" {
+    provide { bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, ModelBackend.Stub, VoiceBackend.Stub, ConfigStore.Fs } {
+        let s = AppState {}
+        let cmds = ui.Cmds.new<Msg>()
+        on(mut s, .BackendReady { ready: true }, mut cmds)
+        on(mut s, .AgentStarted, mut cmds)
+        on(mut s, .Kill, mut cmds)
+
+        assert s.is_down()
+        assert s.is_locked()
+        assert s.mood() == .Locked
+        assert !s.can_unlock()
+
+        // Headless draw shows "Locked" on kill button
+        let w = ui.Scene.open<Msg>(1024u64, 400.0, 700.0)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        let txt = scene_text(w)
+        assert txt.contains("Locked")
+    }
+}
+
+test "kill_debounce_unlock_too_early_rearms_1500ms" {
+    provide { bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, ModelBackend.Stub, VoiceBackend.Stub, ConfigStore.Fs } {
+        let s = AppState {}
+        let cmds = ui.Cmds.new<Msg>()
+        on(mut s, .BackendReady { ready: true }, mut cmds)
+        on(mut s, .Kill, mut cmds)
+        on(mut s, .KillDone, mut cmds)
+        let gen1 = s.unlock_gen
+
+        // Advance only 1000ms (< 1500ms) and click Unlock -> re-arms!
+        on(mut s, .Tick { now_ns: 1_000_000_000u64 }, mut cmds)
+        assert !s.can_unlock()
+        let cmds_rearm = ui.Cmds.new<Msg>()
+        on(mut s, .Unlock, mut cmds_rearm)
+        assert s.is_down()
+        assert s.unlock_gen == gen1 + 1u64
+        assert !cmds_rearm.is_empty()
+
+        // Stale Unlockable(gen1) is ignored!
+        on(mut s, .Unlockable { gen: gen1 }, mut cmds)
+        assert !s.can_unlock()
+        on(mut s, .Unlock, mut cmds)
+        assert s.is_down()
+
+        // Fresh gen2 after full 1500ms makes unlock available
+        let gen3 = s.unlock_gen
+        on(mut s, .Tick { now_ns: s.unlock_deadline_ns }, mut cmds)
+        on(mut s, .Unlockable { gen: gen3 }, mut cmds)
+        assert s.can_unlock()
+    }
+}
+
+test "kill_unlock_after_debounce_restores_idle" {
+    provide { bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, ModelBackend.Stub, VoiceBackend.Stub, ConfigStore.Fs } {
+        let s = AppState {}
+        let cmds = ui.Cmds.new<Msg>()
+        on(mut s, .BackendReady { ready: true }, mut cmds)
+        on(mut s, .Kill, mut cmds)
+        on(mut s, .KillDone, mut cmds)
+        let g = s.unlock_gen
+
+        // G5-01: Unlockable alone without monotonic >= 1.5s Tick must NOT forge now_ns or allow unlock!
+        on(mut s, .Unlockable { gen: g }, mut cmds)
+        assert s.now_ns == 0u64
+        assert !s.can_unlock()
+        on(mut s, .Unlock, mut cmds)
+        assert s.is_down()
+
+        // Advance monotonic clock past the newly armed deadline + matching Unlockable -> unlocks cleanly
+        let g2 = s.unlock_gen
+        on(mut s, .Tick { now_ns: s.unlock_deadline_ns }, mut cmds)
+        on(mut s, .Unlockable { gen: g2 }, mut cmds)
+        assert s.can_unlock()
+
+        on(mut s, .Unlock, mut cmds)
+        assert !s.is_down()
+        assert !s.is_locked()
+        assert s.mood() == .Idle
+    }
+}
+
+test "g5_01_kill_debounce_ignores_regressive_tick_and_handles_u64_max" {
+    provide { bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, ModelBackend.Stub, VoiceBackend.Stub, ConfigStore.Fs } {
+        let s = AppState {}
+        let cmds = ui.Cmds.new<Msg>()
+        on(mut s, .BackendReady { ready: true }, mut cmds)
+        on(mut s, .Tick { now_ns: 5_000_000_000u64 }, mut cmds)
+        assert s.now_ns == 5_000_000_000u64
+
+        // Regressive timestamp must be ignored
+        on(mut s, .Tick { now_ns: 1_000_000_000u64 }, mut cmds)
+        assert s.now_ns == 5_000_000_000u64
+
+        // Near u64.MAX must not overflow/trap on Kill and must stay locked
+        on(mut s, .Tick { now_ns: std.u64.MAX - 100u64 }, mut cmds)
+        on(mut s, .Kill, mut cmds)
+        on(mut s, .KillDone, mut cmds)
+        let g = s.unlock_gen
+        on(mut s, .Unlockable { gen: g }, mut cmds)
+        assert !s.can_unlock()
+    }
+}
+
+test "ctrl_k_kills_from_any_tab_and_focus" {
+    provide { bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, ModelBackend.Stub, VoiceBackend.Stub, ConfigStore.Fs } {
+        let tabs: [Tab; 3] = [.Control, .Voice, .Providers]
+        for i in 0u64..3u64 {
+            let s = AppState {}
+            let cmds = ui.Cmds.new<Msg>()
+            on(mut s, .BackendReady { ready: true }, mut cmds)
+            on(mut s, .SwitchTab { tab: tabs[i] }, mut cmds)
+            on(mut s, .FieldFocus { focused: true }, mut cmds)
+
+            let m = handle_window_key(s.tab, .Char { ch: 107u32 }, ui.Mods { ctrl: true }, false, true)
+            assert m is .Some(.Kill)
+            if m is .Some(km) {
+                on(mut s, move km, mut cmds)
+            }
+            assert s.is_down()
+            assert s.mood() == .Locked
+        }
+    }
+}
+
+test "escape_cancels_and_space_talks_only_when_unhandled" {
+    provide { bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, ModelBackend.Stub, VoiceBackend.Stub, ConfigStore.Fs } {
+        let s = AppState {}
+        let cmds = ui.Cmds.new<Msg>()
+        on(mut s, .BackendReady { ready: true }, mut cmds)
+
+        // Space when text NOT focused -> Talk(true) on down, Talk(false) on up
+        let sp_down = handle_window_key(s.tab, .Space, ui.Mods {}, false, false)
+        assert sp_down is .Some(.Talk { active: true })
+        if sp_down is .Some(m1) { on(mut s, move m1, mut cmds) }
+        assert s.listening
+
+        let sp_up = handle_window_key(s.tab, .Space, ui.Mods {}, true, false)
+        assert sp_up is .Some(.Talk { active: false })
+        if sp_up is .Some(m2) { on(mut s, move m2, mut cmds) }
+        assert !s.listening
+
+        // Space while text field IS focused -> None (passes to text field, no Talk)
+        let sp_focused = handle_window_key(s.tab, .Space, ui.Mods {}, false, true)
+        assert sp_focused is .None
+
+        // Esc cancels active run / speaking
+        on(mut s, .AgentStarted, mut cmds)
+        on(mut s, .SpeakingChanged { speaking: true }, mut cmds)
+        let esc = handle_window_key(s.tab, .Escape, ui.Mods {}, false, false)
+        assert esc is .Some(.Cancel)
+        if esc is .Some(m3) { on(mut s, move m3, mut cmds) }
+        assert !s.speaking
+        assert s.cancelling
+    }
+}
+
+test "safe_full_toggle_flips_blurb_and_is_locked_out" {
+    provide { bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, ModelBackend.Stub, VoiceBackend.Stub, ConfigStore.Fs } {
+        let s = AppState {}
+        let cmds = ui.Cmds.new<Msg>()
+        on(mut s, .BackendReady { ready: true }, mut cmds)
+
+        assert s.access == .Safe
+        assert s.access_blurb() == "Asks before anything risky"
+
+        on(mut s, .Access { mode: .Full }, mut cmds)
+        assert s.access == .Full
+        assert s.access_blurb() == "At your own risk: rarely asks"
+
+        // Lock blocks toggling back
+        on(mut s, .AgentStarted, mut cmds)
+        on(mut s, .Access { mode: .Safe }, mut cmds)
+        assert s.access == .Full
+
+        // Hard Guard indicator unchanged in Full Access
+        let w = ui.Scene.open<Msg>(1024u64, 400.0, 700.0)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        assert scene_text(w).contains(HARD_GUARD_LABEL)
+    }
+}
+
+test "tab_switching_control_voice_providers" {
+    provide { bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, ModelBackend.Stub, VoiceBackend.Stub, ConfigStore.Fs } {
+        let s = AppState {}
+        let cmds = ui.Cmds.new<Msg>()
+        let w = ui.Scene.open<Msg>(1024u64, 400.0, 700.0)
+        let sh = ui.FakeShell {}
+
+        // Control tab
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        let t_ctrl = scene_text(w)
+        assert t_ctrl.contains("Stop everything")
+        assert t_ctrl.contains(HARD_GUARD_LABEL)
+        let kill_id = ui.key("root").child("kill-footer").child("kill-switch")
+        let r_ctrl = w.rect_of(kill_id)
+        assert r_ctrl is .Some(_)
+
+        // Voice tab
+        on(mut s, .SwitchTab { tab: .Voice }, mut cmds)
+        assert s.tab == .Voice
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        let t_voice = scene_text(w)
+        assert t_voice.contains("Read results with")
+        assert t_voice.contains("Stop everything")
+        let r_voice = w.rect_of(kill_id)
+        assert r_voice == r_ctrl
+
+        // Providers tab
+        on(mut s, .SwitchTab { tab: .Providers }, mut cmds)
+        assert s.tab == .Providers
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        let t_prov = scene_text(w)
+        assert t_prov.contains("Active provider")
+        assert t_prov.contains("Stop everything")
+        let r_prov = w.rect_of(kill_id)
+        assert r_prov == r_ctrl
+    }
+}
+
+test "ticker_cap_12_and_role_labels" {
+    let s = AppState {}
+    for i in 1u64..=15u64 {
+        s.push_line(.Step, "  step   $i \n\t done  ")
+    }
+    assert s.ticker.len() == 12u64
+    assert s.ticker[0u64].text == "step 4 done"
+    assert s.ticker[11u64].text == "step 15 done"
+
+    assert TickerRole.Task.label() == "You"
+    assert TickerRole.Step.label() == "Done"
+    assert TickerRole.Failure.label() == "Failed"
+    assert TickerRole.Stopped.label() == "Stopped"
+    assert TickerRole.Answer.label() == "bloody-stoop"
+}
+
+test "hard_guard_indicator_always_present" {
+    provide { bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, ModelBackend.Stub, VoiceBackend.Stub, ConfigStore.Fs } {
+        let w = ui.Scene.open<Msg>(1024u64, 400.0, 700.0)
+        let sh = ui.FakeShell {}
+
+        // 1. Offline + Safe
+        let s = AppState {}
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        assert scene_text(w).contains(HARD_GUARD_LABEL)
+
+        // 2. Idle + Full Access
+        let cmds = ui.Cmds.new<Msg>()
+        on(mut s, .BackendReady { ready: true }, mut cmds)
+        on(mut s, .Access { mode: .Full }, mut cmds)
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        assert scene_text(w).contains(HARD_GUARD_LABEL)
+
+        // 3. Locked
+        on(mut s, .Kill, mut cmds)
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        assert scene_text(w).contains(HARD_GUARD_LABEL)
+    }
+}
+
+test "headless_draw_all_tabs_no_alloc_steady_state" {
+    let hl_win = ui.Window.headless(.Dark)
+    assert !hl_win.is_open()
+
+    let tabs: [Tab; 3] = [.Control, .Voice, .Providers]
+    for i in 0u64..3u64 {
+        let s = AppState {}
+        s.tab = tabs[i]
+        s.backend_ready = true
+        s.orb = OrbState.new(.Idle)
+
+        let w = ui.Scene.open<Msg>(1024u64, 400.0, 700.0)
+        let sh = ui.FakeShell {}
+
+        // Warm twice
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+
+        // Measure steady-state re-draw
+        w.invalidate()
+        let before = std.perf.heap_allocs()
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        let after = std.perf.heap_allocs()
+        assert after == before
+        assert sh.presented >= 3u64
+    }
+}
+
+test "draft_submit_gates" {
+    provide { bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, ModelBackend.Accepting, VoiceBackend.Stub, ConfigStore.Fs } {
+        let s = AppState {}
+        let cmds = ui.Cmds.new<Msg>()
+        on(mut s, .BackendReady { ready: true }, mut cmds)
+
+        // 1. Blank draft blocked
+        on(mut s, .DraftChanged { text: "   \t  " }, mut cmds)
+        on(mut s, .Submit, mut cmds)
+        assert !s.run_pending && !s.run_active
+        assert s.ticker.is_empty()
+
+        // 2. Enter in text field produces Submit just like button
+        on(mut s, .DraftChanged { text: "open firefox" }, mut cmds)
+        let enter_msg = handle_window_key(s.tab, .Enter, ui.Mods {}, false, true)
+        assert enter_msg is .Some(.Submit)
+        if enter_msg is .Some(m) {
+            on(mut s, move m, mut cmds)
+        }
+        assert s.run_pending
+        assert s.draft == ""
+        assert s.ticker.len() == 1u64
+        assert s.ticker[0u64].role == .Task
+
+        // 3. Running/locked blocks Submit
+        s.draft = "second task"
+        on(mut s, .Submit, mut cmds)
+        assert s.ticker.len() == 1u64
+
+        // 4. Down/killed blocks Submit
+        on(mut s, .Kill, mut cmds)
+        s.draft = "third task"
+        let before_len = s.ticker.len()
+        on(mut s, .Submit, mut cmds)
+        assert s.ticker.len() == before_len
+    }
+}
+
+test "hard_guard_blocks_catastrophic_submit_even_in_full_access_and_offline" {
+    provide { bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, ModelBackend.Stub, VoiceBackend.Stub, ConfigStore.Fs } {
+        let s = AppState {}
+        let cmds = ui.Cmds.new<Msg>()
+        // Full Access + offline (Stage 2a default)
+        on(mut s, .Access { mode: .Full }, mut cmds)
+        on(mut s, .DraftChanged { text: "rm -rf $$HOME/" }, mut cmds)
+        on(mut s, .Submit, mut cmds)
+
+        assert !s.run_pending && !s.run_active
+        assert s.ticker.len() == 1u64
+        assert s.ticker[0u64].role == .Failure
+        assert s.ticker[0u64].text.contains("Hard Guard")
+
+        // Normal offline task reports offline cleanly (not Hard Guard blocked)
+        on(mut s, .DraftChanged { text: "open calendar" }, mut cmds)
+        on(mut s, .Submit, mut cmds)
+        assert !s.run_pending && !s.run_active
+        assert s.ticker.len() == 2u64
+        assert s.ticker[1u64].text.contains("offline")
+    }
+}
+
+test "desktop_backend_stub_fails_closed" {
+    provide { DesktopBackend.Stub } {
+        let shot_err = false
+        let _ = DesktopBackend.screenshot() catch {
+            DesktopError.Unavailable | DesktopError.Denied => {
+                shot_err = true
+                ""
+            },
+        }
+        assert shot_err
+        assert !DesktopBackend.act("click 10 20")
+
+        let clip_res = try DesktopBackend.clipboard_read()
+        assert clip_res is .Err(.Unavailable)
+    }
+}
+
+priv layer ConfigStore.MockPiper: ConfigStore {
+    fn load_config() -> StoredConfig fails { ConfigError } { StoredConfig {} }
+    fn save_provider(_req: SaveRequest) -> SaveResult fails { ConfigError } { fail .IoFailed }
+    fn clear_key(_field: Field) -> ClearResult fails { ConfigError } { fail .IoFailed }
+    fn model_status() -> DiscoverySnapshot {
+        let snap = DiscoverySnapshot.empty()
+        snap.has_piper = true
+        snap
+    }
+}
+
+test "g5_06_provider_field_change_restricted_to_non_secret_fields" {
+    provide { bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, ModelBackend.Stub, VoiceBackend.Stub, ConfigStore.Fs } {
+        let s = AppState {}
+        let cmds = ui.Cmds.new<Msg>()
+        // Msg.ProviderFieldChange only accepts NonSecretField (.Url | .Model); secret fields
+        // cannot be constructed in ProviderFieldChange at compile time and flow solely via Typed.
+        on(mut s, .ProviderFieldChange { field: NonSecretField.Url, text: "http://localhost:11434/v1" }, mut cmds)
+        on(mut s, .ProviderFieldChange { field: NonSecretField.Model, text: "qwen2.5" }, mut cmds)
+        assert s.providers.typed_url == "http://localhost:11434/v1"
+        assert s.providers.typed_model == "qwen2.5"
+        assert s.providers.typed_deepseek.is_empty()
+
+        on(mut s, .ProviderSecretChange { field: .DeepSeek, value: Typed.from_raw("sk-typed-only") }, mut cmds)
+        assert !s.providers.typed_deepseek.is_empty()
+    }
+}
+
+test "g5_09_refresh_discovery_blocked_while_locked" {
+    provide { bloody_stoop.HardGuard.Strict, ModelBackend.Stub, VoiceBackend.Stub, ConfigStore.MockPiper } {
+        let s = AppState {}
+        let cmds = ui.Cmds.new<Msg>()
+        assert !s.discovery.has_piper
+
+        // Locked by running agent -> RefreshDiscovery must be ignored
+        on(mut s, .AgentStarted, mut cmds)
+        assert s.is_locked()
+        on(mut s, .RefreshDiscovery, mut cmds)
+        assert !s.discovery.has_piper
+
+        // Unlocked -> RefreshDiscovery updates discovery
+        on(mut s, .AgentFinished, mut cmds)
+        assert !s.is_locked()
+        on(mut s, .RefreshDiscovery, mut cmds)
+        assert s.discovery.has_piper
+
+        // Killed -> RefreshDiscovery and Download remain blocked
+        on(mut s, .Kill, mut cmds)
+        s.discovery.has_piper = false
+        on(mut s, .RefreshDiscovery, mut cmds)
+        on(mut s, .Download { accept: true }, mut cmds)
+        assert !s.discovery.has_piper
+    }
+}
+
+test "g5_10_stub_failures_not_presented_as_success" {
+    provide { bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, ModelBackend.Stub, VoiceBackend.Stub, ConfigStore.Fs } {
+        let s = AppState {}
+        let cmds = ui.Cmds.new<Msg>()
+        on(mut s, .BackendReady { ready: true }, mut cmds)
+
+        // ModelBackend.Stub returns false on start_task -> must NOT mark run_pending
+        on(mut s, .DraftChanged { text: "open calculator" }, mut cmds)
+        on(mut s, .Submit, mut cmds)
+        assert !s.run_pending
+        assert s.ticker.len() == 1u64
+        assert s.ticker[0u64].role == .Failure
+
+        // VoiceBackend.Stub returns false on preview -> must NOT set previewing = .Some
+        on(mut s, .Preview { sample: .Some(.Voice { ix: 0u64 }) }, mut cmds)
+        assert s.previewing is .None
+    }
+}
+
+test "g5_13_preview_cli_argument_validation" {
+    let empty_args: Vec<str> = []
+    assert parse_preview_cli(empty_args.view_of()) is .RunGui
+
+    // Missing path arg -> rejected (no silent default)
+    let missing: Vec<str> = ["--preview"]
+    assert parse_preview_cli(missing.view_of()) is .UsageError { .. }
+
+    // Extra trailing arg -> rejected
+    let extra: Vec<str> = ["--preview", "/tmp/out.png", "extra"]
+    assert parse_preview_cli(extra.view_of()) is .UsageError { .. }
+
+    // Empty path, non-.png, bare .png, traversal -> rejected
+    let empty_p: Vec<str> = ["--preview", ""]
+    assert parse_preview_cli(empty_p.view_of()) is .UsageError { .. }
+    let non_png: Vec<str> = ["--preview", "/tmp/out.jpg"]
+    assert parse_preview_cli(non_png.view_of()) is .UsageError { .. }
+    let bare_png: Vec<str> = ["--preview", "/tmp/.png"]
+    assert parse_preview_cli(bare_png.view_of()) is .UsageError { .. }
+    let trav: Vec<str> = ["--preview", "/tmp/../escape.png"]
+    assert parse_preview_cli(trav.view_of()) is .UsageError { .. }
+
+    // Control char in path -> rejected
+    let b = std.bytes.Bytes.new()
+    b.push_str("/tmp/bad")
+    b.push_byte(10u8)
+    b.push_str(".png")
+    let ctrl_args: Vec<str> = ["--preview", b.to_str()?]
+    assert parse_preview_cli(ctrl_args.view_of()) is .UsageError { .. }
+
+    // Unknown flag -> rejected
+    let unk: Vec<str> = ["--bogus"]
+    assert parse_preview_cli(unk.view_of()) is .UsageError { .. }
+
+    // Valid --preview <path.png> -> accepted
+    let ok_args: Vec<str> = ["--preview", "/tmp/bloody-stoop-gui-preview.png"]
+    match parse_preview_cli(ok_args.view_of()) {
+        .Preview { path } => assert path == "/tmp/bloody-stoop-gui-preview.png",
+        _ => assert false,
+    }
+}
+
+test "r2_05_hard_guard_blocks_rm_rf_tilde_with_relative_home" {
+    provide { bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, ModelBackend.Accepting, VoiceBackend.Stub, ConfigStore.Fs } {
+        std.sys.Env.Test.set("HOME", "rel")
+        let s = AppState.boot()
+        let cmds = ui.Cmds.new<Msg>()
+
+        on(mut s, .Access { mode: .Full }, mut cmds)
+        assert s.access == .Full
+        on(mut s, .DraftChanged { text: "rm -rf ~" }, mut cmds)
+        on(mut s, .Submit, mut cmds)
+
+        assert !s.run_pending
+        assert !s.run_active
+        assert !s.model_state.active_run
+        assert s.ticker.len() == 1u64
+        assert s.ticker[0u64].role == .Failure
+        assert s.ticker[0u64].text.contains("Hard Guard")
+    }
+}
+
+test "r2_06_preview_cli_rejects_dot_segment" {
+    let dot_abs: Vec<str> = ["--preview", "/tmp/./dot.png"]
+    assert parse_preview_cli(dot_abs.view_of()) is .UsageError { .. }
+
+    let dot_rel: Vec<str> = ["--preview", "./dot.png"]
+    assert parse_preview_cli(dot_rel.view_of()) is .UsageError { .. }
+
+    provide { std.sys.SystemFs, std.os.Libc } {
+        let root = mk_temp_root("r2-06")?
+        defer { let _ = rm_temp_root(root) }
+
+        // Symlink leaf rejected
+        let victim = "$root/victim.png"
+        std.sys.Fs.write(victim, [1u8, 2u8, 3u8])?
+        std.sys.Fs.symlink(victim, "$root/link.png")?
+        let sym_res = try verify_preview_target_safe("$root/link.png")
+        assert sym_res is .Err(.InsecurePath)
+
+        // Hardlink leaf rejected
+        std.sys.Fs.link_os(std.path.OsPath.from_str(victim), std.path.OsPath.from_str("$root/hard.png"))?
+        let hl_res = try verify_preview_target_safe("$root/hard.png")
+        assert hl_res is .Err(.InsecurePath)
+
+        // Symlinked parent dir AND symlinked grandparent dir rejected
+        let real_sub = "$root/real-sub"
+        let real_child = "$real_sub/child"
+        std.sys.Fs.create_dir_mode(real_sub, 448u32)?
+        std.sys.Fs.create_dir_mode(real_child, 448u32)?
+        std.sys.Fs.symlink(real_sub, "$root/sym-sub")?
+        let par_res = try verify_preview_target_safe("$root/sym-sub/out.png")
+        assert par_res is .Err(.InsecurePath)
+        let grand_res = try verify_preview_target_safe("$root/sym-sub/child/out.png")
+        assert grand_res is .Err(.InsecurePath)
+
+        // Non-existing regular target in real parent accepted
+        let ok_res = try verify_preview_target_safe("$real_sub/out.png")
+        assert ok_res is .Ok(_)
+    }
+}
+
+test "v2_01_v2_02_marker_switch_and_hard_guard_alignment" {
+    provide { bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, ModelBackend.Stub, VoiceBackend.Stub, ConfigStore.Fs } {
+        let s = AppState {}
+        let cmds = ui.Cmds.new<Msg>()
+        on(mut s, .BackendReady { ready: true }, mut cmds)
+
+        // V2-01: Marker toggle works when unlocked and is blocked when locked
+        assert !s.marker
+        on(mut s, .Marker { on: true }, mut cmds)
+        assert s.marker
+        on(mut s, .AgentStarted, mut cmds)
+        on(mut s, .Marker { on: false }, mut cmds)
+        assert s.marker
+        on(mut s, .AgentFinished, mut cmds)
+        on(mut s, .Marker { on: false }, mut cmds)
+        assert !s.marker
+
+        // V2-02: "Hard Guard: always on" left edge matches "Asks before anything risky" pixel-for-pixel
+        let w = ui.Scene.open<Msg>(1024u64, 400.0, 700.0)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+
+        let mode_block = ui.key("root").child("tab-body").child("mode-block")
+        let blurb_id = mode_block.child("mode-meta").child("access-blurb")
+        let guard_id = mode_block.child("hard-guard-row").child("hard-guard-indicator")
+        let marker_id = mode_block.child("hard-guard-row").child("marker-sw")
+
+        let r_blurb = w.rect_of(blurb_id)
+        let r_guard = w.rect_of(guard_id)
+        let r_marker = w.rect_of(marker_id)
+        assert r_blurb is .Some(_)
+        assert r_guard is .Some(_)
+        assert r_marker is .Some(_)
+        if r_blurb is .Some(rb) && r_guard is .Some(rg) && r_marker is .Some(rm) {
+            assert rb.x == rg.x
+            assert rm.x + rm.w <= 400.0
+        }
+    }
+}

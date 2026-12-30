@@ -1,0 +1,432 @@
+namespace bloody_stoop_gui
+
+// Six pinned Piper voices and strictly READ-ONLY local model/runtime discovery.
+// Never writes, creates, or mutates anything under ~/.local/share/stoop/.
+
+@derive(Copy, Eq, Show)
+pub enum Engine {
+    Piper,
+    System,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Language {
+    Auto,
+    De,
+    En,
+}
+
+pub fn Language.short_name(l: Language) -> str {
+    match l {
+        .Auto => "Auto",
+        .De => "DE",
+        .En => "EN",
+    }
+}
+
+pub fn Language.full_name(l: Language) -> str {
+    match l {
+        .Auto => "Auto",
+        .De => "German",
+        .En => "English",
+    }
+}
+
+pub fn Language.to_index(l: Language) -> u64 {
+    match l {
+        .Auto => 0u64,
+        .De => 1u64,
+        .En => 2u64,
+    }
+}
+
+pub fn Language.from_index(ix: u64) -> Language {
+    match ix {
+        0u64 => .Auto,
+        1u64 => .De,
+        _ => .En,
+    }
+}
+
+pub struct VoiceInfo {
+    ix: u64,
+    id: str,
+    name: str,
+    lang: Language,
+    folder: str,
+    model_bytes: u64,
+    config_bytes: u64,
+}
+
+pub fn VoiceInfo.total_bytes(v: VoiceInfo) -> u64 {
+    v.model_bytes + v.config_bytes
+}
+
+pub fn voice_catalog() -> Vec<VoiceInfo> {
+    [
+        VoiceInfo {
+            ix: 0u64,
+            id: "de_DE-kerstin-low",
+            name: "Kerstin",
+            lang: .De,
+            folder: "de/de_DE/kerstin/low",
+            model_bytes: 63_104_526u64,
+            config_bytes: 4_158u64,
+        },
+        VoiceInfo {
+            ix: 1u64,
+            id: "de_DE-ramona-low",
+            name: "Ramona",
+            lang: .De,
+            folder: "de/de_DE/ramona/low",
+            model_bytes: 63_104_526u64,
+            config_bytes: 4_157u64,
+        },
+        VoiceInfo {
+            ix: 2u64,
+            id: "de_DE-eva_k-x_low",
+            name: "Eva",
+            lang: .De,
+            folder: "de/de_DE/eva_k/x_low",
+            model_bytes: 20_628_813u64,
+            config_bytes: 4_158u64,
+        },
+        VoiceInfo {
+            ix: 3u64,
+            id: "en_US-amy-medium",
+            name: "Amy",
+            lang: .En,
+            folder: "en/en_US/amy/medium",
+            model_bytes: 63_201_294u64,
+            config_bytes: 4_882u64,
+        },
+        VoiceInfo {
+            ix: 4u64,
+            id: "en_US-kristin-medium",
+            name: "Kristin",
+            lang: .En,
+            folder: "en/en_US/kristin/medium",
+            model_bytes: 63_531_379u64,
+            config_bytes: 4_968u64,
+        },
+        VoiceInfo {
+            ix: 5u64,
+            id: "en_GB-alba-medium",
+            name: "Alba",
+            lang: .En,
+            folder: "en/en_GB/alba/medium",
+            model_bytes: 63_201_294u64,
+            config_bytes: 4_888u64,
+        },
+    ]
+}
+
+priv fn voice_mb(bytes: u64) -> u64 {
+    let mb = bytes / 1_000_000u64
+    if mb < 1u64 { 1u64 } else { mb }
+}
+
+pub fn voice_count() -> u64 { 6u64 }
+
+pub fn voice_name(ix: u64) -> str {
+    match ix {
+        0u64 => "Kerstin",
+        1u64 => "Ramona",
+        2u64 => "Eva",
+        3u64 => "Amy",
+        4u64 => "Kristin",
+        _ => "Alba",
+    }
+}
+
+pub fn voice_lang(ix: u64) -> Language {
+    if ix < 3u64 { .De } else { .En }
+}
+
+pub fn voice_status_label(ix: u64, installed: bool) -> str {
+    match ix {
+        0u64 | 1u64 | 3u64 | 4u64 | 5u64 => if installed { "Installed, 63 MB" } else { "Not installed, 63 MB" },
+        _ => if installed { "Installed, 20 MB" } else { "Not installed, 20 MB" },
+    }
+}
+
+priv fn default_voice_for(lang: Language) -> u64 {
+    match lang {
+        .En => 3u64,
+        .De | .Auto => 0u64,
+    }
+}
+
+priv fn resolve_voice_id(lang: Language, id: str) -> u64 {
+    let voices = voice_catalog()
+    for v in voices {
+        if v.lang == lang && v.id == id {
+            return v.ix
+        }
+    }
+    default_voice_for(lang)
+}
+
+@derive(Copy, Eq, Show)
+pub enum Sample {
+    Voice { ix: u64 },
+    System { lang: Language },
+}
+
+priv fn sample_text(sample: Sample) -> str {
+    match sample {
+        .Voice { ix } => {
+            let voices = voice_catalog()
+            let idx = if ix < voices.len() { ix } else { 0u64 }
+            let v = voices[idx].clone()
+            match v.lang {
+                .De => "Hallo, ich bin ${v.name}. So klingt es, wenn ich dir ein Ergebnis vorlese.",
+                .En | .Auto => "Hello, I am ${v.name}. This is how I read a result to you.",
+            }
+        },
+        .System { lang } => {
+            match lang {
+                .De => "Hallo, so hört es sich an, wenn dein System dir ein Ergebnis vorliest.",
+                .En | .Auto => "Hello, this is how your system reads a result to you.",
+            }
+        },
+    }
+}
+
+pub fn voice_language_note(speech: Language, spoken: Language) -> str {
+    match spoken {
+        .De => "Always reads results in German.",
+        .En => "Always reads results in English.",
+        .Auto => match speech {
+            .De => "Follows your speech language (German).",
+            .En => "Follows your speech language (English).",
+            .Auto => "Matches the language of each reply automatically.",
+        },
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ManageAction {
+    Verify,
+    Repair,
+    Download,
+    Remove,
+}
+
+pub struct ModelEntry {
+    id: str,
+    name: str,
+    section: str,
+    installed: bool,
+    linked: bool,
+    bytes: u64,
+    missing_bytes: u64,
+}
+
+pub fn ModelEntry.allows(e: ModelEntry, action: ManageAction) -> bool {
+    if e.linked {
+        return action == .Verify
+    }
+    if e.installed {
+        action == .Verify || action == .Repair || action == .Remove
+    } else {
+        action == .Download
+    }
+}
+
+pub struct DiscoverySnapshot {
+    has_piper: bool = false,
+    has_system_speaker: bool = false,
+    speech_models: Vec<ModelEntry> = [],
+    piper_entry: ModelEntry = ModelEntry {
+        id: "piper",
+        name: "Piper runtime",
+        section: "Shared Piper runtime",
+        installed: false,
+        linked: false,
+        bytes: 0u64,
+        missing_bytes: 0u64,
+    },
+    voices: Vec<ModelEntry> = [],
+}
+
+pub fn DiscoverySnapshot.empty() -> DiscoverySnapshot {
+    let voices: Vec<ModelEntry> = []
+    for v in voice_catalog() {
+        let sec = if v.lang == .De { "German voices" } else { "English voices" }
+        voices.push(ModelEntry {
+            id: v.id.clone(),
+            name: v.name.clone(),
+            section: sec,
+            installed: false,
+            linked: false,
+            bytes: v.total_bytes(),
+            missing_bytes: v.total_bytes(),
+        })
+    }
+    DiscoverySnapshot {
+        has_piper: false,
+        has_system_speaker: false,
+        speech_models: [],
+        voices: move voices,
+    }
+}
+
+@derive(Copy)
+priv struct FileProbe {
+    exists: bool,
+    linked: bool,
+    len: u64,
+}
+
+// Component-wise lstat check for any symlinked parent directory ancestor.
+// Fails closed (returns true = linked/read-only) on non-absolute, traversal/dot, or control-char paths.
+priv fn has_symlink_ancestor(path: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() || path.byte(0u64) != 47u8 {
+        return true
+    }
+    for i in 0u64..path.len() {
+        let b = path.byte(i)
+        if b <= 31u8 || b == 127u8 {
+            return true
+        }
+    }
+    let parts = path.split("/")
+    let segs: Vec<str> = []
+    for p in parts {
+        if p.is_empty() {
+            continue
+        }
+        if p == "." || p == ".." {
+            return true
+        }
+        segs.push(p.clone())
+    }
+    if segs.len() <= 1u64 {
+        return false
+    }
+    let cur = ""
+    let parent_count = segs.len() - 1u64
+    for i in 0u64..parent_count {
+        cur.push("/")
+        cur.push(segs[i])
+        let missing = false
+        let st = std.sys.Fs.lstat(cur) catch {
+            std.sys.IoError { kind, .. } => {
+                if kind == .NotFound {
+                    missing = true
+                    std.sys.Stat { kind: .Other, len: 0u64, modified: std.time.Timestamp { ns: 0 }, inode: 0u64 }
+                } else {
+                    return true
+                }
+            },
+        }
+        if missing {
+            return false
+        }
+        if st.kind == .Symlink {
+            return true
+        }
+    }
+    false
+}
+
+// Strictly read-only stat probe (component-wise lstat + leaf lstat/nlink + stat only).
+priv fn probe_file_ro(path: str) -> FileProbe needs { std.sys.Fs } {
+    let parent_linked = has_symlink_ancestor(path)
+    let lst = std.sys.Fs.lstat(path) catch {
+        std.sys.IoError { .. } => return FileProbe { exists: false, linked: parent_linked, len: 0u64 },
+    }
+    if lst.kind == .Symlink {
+        let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch {
+            std.sys.IoError { .. } => return FileProbe { exists: false, linked: true, len: 0u64 },
+        }
+        return FileProbe { exists: st.kind == .File, linked: true, len: st.len }
+    }
+    let hard_linked = lst.nlink > 1u64
+    FileProbe { exists: lst.kind == .File, linked: parent_linked || hard_linked, len: lst.len }
+}
+
+pub fn discover_local_models_in(models_dir: str, piper_bin: str) -> DiscoverySnapshot needs { std.sys.Fs } {
+    let piper_probe = probe_file_ro(piper_bin)
+    let speech: Vec<ModelEntry> = []
+
+    let parakeet = probe_file_ro("$models_dir/parakeet-ultra-Q8_0.gguf")
+    speech.push(ModelEntry {
+        id: "parakeet-ultra-Q8_0.gguf",
+        name: "Parakeet speech model",
+        section: "Speech recognition",
+        installed: parakeet.exists,
+        linked: parakeet.linked,
+        bytes: parakeet.len,
+        missing_bytes: if parakeet.exists { 0u64 } else { 1u64 },
+    })
+
+    let vad = probe_file_ro("$models_dir/silero-vad-v6.2-F32.gguf")
+    speech.push(ModelEntry {
+        id: "silero-vad-v6.2-F32.gguf",
+        name: "Silero voice detector",
+        section: "Speech recognition",
+        installed: vad.exists,
+        linked: vad.linked,
+        bytes: vad.len,
+        missing_bytes: if vad.exists { 0u64 } else { 1u64 },
+    })
+
+    let voices: Vec<ModelEntry> = []
+    for v in voice_catalog() {
+        let onnx = probe_file_ro("$models_dir/${v.id}.onnx")
+        let cfg = probe_file_ro("$models_dir/${v.id}.onnx.json")
+        let miss: u64 = (if onnx.exists { 0u64 } else { v.model_bytes }) +
+            (if cfg.exists { 0u64 } else { v.config_bytes })
+        let sec = if v.lang == .De { "German voices" } else { "English voices" }
+        voices.push(ModelEntry {
+            id: v.id.clone(),
+            name: v.name.clone(),
+            section: sec,
+            installed: miss == 0u64,
+            linked: onnx.linked || cfg.linked,
+            bytes: v.total_bytes(),
+            missing_bytes: miss,
+        })
+    }
+
+    let spd = probe_file_ro("/usr/bin/spd-say")
+    DiscoverySnapshot {
+        has_piper: piper_probe.exists,
+        has_system_speaker: spd.exists,
+        speech_models: move speech,
+        piper_entry: ModelEntry {
+            id: "piper",
+            name: "Piper runtime",
+            section: "Shared Piper runtime",
+            installed: piper_probe.exists,
+            linked: piper_probe.linked,
+            bytes: piper_probe.len,
+            missing_bytes: if piper_probe.exists { 0u64 } else { 1u64 },
+        },
+        voices: move voices,
+    }
+}
+
+priv fn fail_closed_discovery() -> DiscoverySnapshot {
+    let snap = DiscoverySnapshot.empty()
+    snap.piper_entry.linked = true
+    for i in 0u64..snap.voices.len() {
+        snap.voices[i].linked = true
+    }
+    snap
+}
+
+pub fn discover_default_models() -> DiscoverySnapshot needs { std.sys.Fs, std.sys.Env } {
+    let home_opt = std.sys.Env.var_strict("HOME") catch {
+        std.Malformed { .. } => return fail_closed_discovery(),
+    }
+    match home_opt {
+        .Some(home) => match validate_abs_dir_path(home) {
+            .Some(clean) => discover_local_models_in("$clean/.local/share/stoop/models", "$clean/.local/share/stoop/piper/piper"),
+            .None => fail_closed_discovery(),
+        },
+        .None => fail_closed_discovery(),
+    }
+}

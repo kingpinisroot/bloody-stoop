@@ -1,0 +1,176 @@
+namespace bloody_stoop_gui
+
+// Tests #17 and #22 from ETAPPE2_GUI_BLUEPRINT.md §5.3.
+
+test "voice_catalog_defaults_and_unknown_id_fallback" {
+    let voices = voice_catalog()
+    assert voices.len() == 6u64
+    assert voices[0u64].id == "de_DE-kerstin-low" && voices[0u64].name == "Kerstin" && voices[0u64].lang == .De
+    assert voices[1u64].id == "de_DE-ramona-low" && voices[1u64].name == "Ramona" && voices[1u64].lang == .De
+    assert voices[2u64].id == "de_DE-eva_k-x_low" && voices[2u64].name == "Eva" && voices[2u64].lang == .De
+    assert voices[3u64].id == "en_US-amy-medium" && voices[3u64].name == "Amy" && voices[3u64].lang == .En
+    assert voices[4u64].id == "en_US-kristin-medium" && voices[4u64].name == "Kristin" && voices[4u64].lang == .En
+    assert voices[5u64].id == "en_GB-alba-medium" && voices[5u64].name == "Alba" && voices[5u64].lang == .En
+
+    assert default_voice_for(.De) == 0u64
+    assert default_voice_for(.En) == 3u64
+    assert resolve_voice_id(.De, "unknown-voice-id") == 0u64
+    assert resolve_voice_id(.En, "unknown-voice-id") == 3u64
+    assert resolve_voice_id(.De, "de_DE-eva_k-x_low") == 2u64
+    assert resolve_voice_id(.En, "en_GB-alba-medium") == 5u64
+    // Cross-language ID falls back to default of requested language
+    assert resolve_voice_id(.De, "en_US-amy-medium") == 0u64
+    assert resolve_voice_id(.En, "de_DE-kerstin-low") == 3u64
+
+    // Per-language choose isolation
+    provide { bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, ModelBackend.Stub, VoiceBackend.Stub, ConfigStore.Fs } {
+        let s = AppState {}
+        let cmds = ui.Cmds.new<Msg>()
+        on(mut s, .ChooseVoice { ix: 2u64 }, mut cmds)
+        assert s.chosen_de == 2u64
+        assert s.chosen_en == 3u64
+        on(mut s, .ChooseVoice { ix: 5u64 }, mut cmds)
+        assert s.chosen_de == 2u64
+        assert s.chosen_en == 5u64
+    }
+
+    // Preview samples never contain wake words and match language
+    assert sample_text(.Voice { ix: 0u64 }).contains("Hallo, ich bin Kerstin.")
+    assert sample_text(.Voice { ix: 3u64 }).contains("Hello, I am Amy.")
+    assert sample_text(.System { lang: .De }).contains("dein System")
+    assert sample_text(.System { lang: .En }).contains("your system")
+}
+
+test "local_model_discovery_readonly_status" {
+    provide { std.sys.SystemFs } {
+        let root = "/tmp/bloody-stoop-gui-disc-${std.perf.now_ns()}"
+        let models = "$root/models"
+        let piper_dir = "$root/piper"
+        let piper_bin = "$piper_dir/piper"
+        let shared_target = "$root/shared-kerstin.onnx"
+
+        std.sys.Fs.make_dir_all(models)?
+        std.sys.Fs.make_dir_all(piper_dir)?
+        defer {
+            let _ = rm_temp_root(root)
+        }
+
+        // Populate Kerstin (linked .onnx + regular .onnx.json), Amy (regular), and piper runtime
+        let dummy: Vec<u8> = [1u8, 2u8, 3u8]
+        std.sys.Fs.write(shared_target, dummy)?
+        std.sys.Fs.symlink(shared_target, "$models/de_DE-kerstin-low.onnx")?
+        std.sys.Fs.write("$models/de_DE-kerstin-low.onnx.json", dummy)?
+        std.sys.Fs.write("$models/en_US-amy-medium.onnx", dummy)?
+        std.sys.Fs.write("$models/en_US-amy-medium.onnx.json", dummy)?
+        std.sys.Fs.write("$models/parakeet-ultra-Q8_0.gguf", dummy)?
+        std.sys.Fs.write(piper_bin, dummy)?
+
+        let snap = discover_local_models_in(models, piper_bin)
+        assert snap.has_piper
+        assert snap.voices.len() == 6u64
+
+        // Kerstin (0): installed and linked -> Verify ONLY, refuses Repair/Download/Remove!
+        assert snap.voices[0u64].installed
+        assert snap.voices[0u64].linked
+        assert snap.voices[0u64].missing_bytes == 0u64
+        assert snap.voices[0u64].allows(.Verify)
+        assert !snap.voices[0u64].allows(.Repair)
+        assert !snap.voices[0u64].allows(.Download)
+        assert !snap.voices[0u64].allows(.Remove)
+
+        // Ramona (1): not installed, exact MB = 63
+        assert !snap.voices[1u64].installed
+        assert !snap.voices[1u64].linked
+        assert snap.voices[1u64].missing_bytes == 63_104_526u64 + 4_157u64
+        assert voice_mb(snap.voices[1u64].missing_bytes) == 63u64
+        assert snap.voices[1u64].allows(.Download)
+        assert !snap.voices[1u64].allows(.Remove)
+
+        // Amy (3): installed, not linked
+        assert snap.voices[3u64].installed
+        assert !snap.voices[3u64].linked
+        assert snap.voices[3u64].missing_bytes == 0u64
+        assert snap.voices[3u64].allows(.Verify)
+        assert snap.voices[3u64].allows(.Remove)
+    }
+}
+
+test "g5_11_hardlinked_and_parent_symlinked_assets_marked_linked" {
+    provide { std.sys.SystemFs } {
+        let root = "/tmp/bloody-stoop-gui-g511-${std.perf.now_ns()}"
+        let models = "$root/models"
+        let piper_dir = "$root/piper"
+        let piper_bin = "$piper_dir/piper"
+        std.sys.Fs.make_dir_all(models)?
+        std.sys.Fs.make_dir_all(piper_dir)?
+        defer { let _ = rm_temp_root(root) }
+
+        let dummy: Vec<u8> = [1u8, 2u8, 3u8]
+        // 1. Hard-linked Amy voice (nlink == 2)
+        let external_amy = "$root/external-amy.onnx"
+        std.sys.Fs.write(external_amy, dummy)?
+        std.sys.Fs.link_os(std.path.OsPath.from_str(external_amy), std.path.OsPath.from_str("$models/en_US-amy-medium.onnx"))?
+        std.sys.Fs.write("$models/en_US-amy-medium.onnx.json", dummy)?
+
+        let snap = discover_local_models_in(models, piper_bin)
+        assert snap.voices[3u64].installed
+        assert snap.voices[3u64].linked
+        assert snap.voices[3u64].allows(.Verify)
+        assert !snap.voices[3u64].allows(.Repair)
+        assert !snap.voices[3u64].allows(.Remove)
+
+        // 2. Parent-directory symlink containing regular Eva voice files
+        std.sys.Fs.write("$models/de_DE-eva_k-x_low.onnx", dummy)?
+        std.sys.Fs.write("$models/de_DE-eva_k-x_low.onnx.json", dummy)?
+        let sym_models = "$root/models-symlink"
+        std.sys.Fs.symlink(models, sym_models)?
+
+        let snap2 = discover_local_models_in(sym_models, piper_bin)
+        assert snap2.voices[2u64].installed
+        assert snap2.voices[2u64].linked
+        assert snap2.voices[2u64].allows(.Verify)
+        assert !snap2.voices[2u64].allows(.Repair)
+        assert !snap2.voices[2u64].allows(.Remove)
+    }
+}
+
+test "r2_04_relative_and_invalid_home_fail_closed" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        // Non-absolute and traversal/dot paths must fail closed as linked (true)
+        assert has_symlink_ancestor("relative/models/foo.onnx")
+        assert has_symlink_ancestor("/tmp/../etc/passwd")
+        assert has_symlink_ancestor("/tmp/./models/foo.onnx")
+
+        let b_ctrl = std.bytes.Bytes.new()
+        b_ctrl.push_str("/tmp/bad")
+        b_ctrl.push_byte(10u8)
+        b_ctrl.push_str("/foo.onnx")
+        assert has_symlink_ancestor(b_ctrl.to_str()?)
+
+        // Relative HOME in discover_default_models must fail closed with zero mutable entries
+        std.sys.Env.Test.set("HOME", "rel/home")
+        let snap = discover_default_models()
+        assert snap.piper_entry.linked
+        assert !snap.piper_entry.allows(.Remove)
+        assert !snap.piper_entry.allows(.Repair)
+        assert !snap.piper_entry.allows(.Download)
+        for v in snap.voices {
+            assert v.linked
+            assert v.allows(.Verify)
+            assert !v.allows(.Remove)
+            assert !v.allows(.Repair)
+            assert !v.allows(.Download)
+        }
+
+        // Empty HOME must also fail closed with zero mutable entries
+        std.sys.Env.Test.set("HOME", "")
+        let snap_empty = discover_default_models()
+        assert snap_empty.piper_entry.linked
+        for v in snap_empty.voices {
+            assert v.linked
+            assert !v.allows(.Remove)
+            assert !v.allows(.Repair)
+            assert !v.allows(.Download)
+        }
+    }
+}

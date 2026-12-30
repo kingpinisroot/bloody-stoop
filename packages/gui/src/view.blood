@@ -1,0 +1,628 @@
+namespace bloody_stoop_gui
+
+// 400x700 native Blood-Red Control Center layout (1:1 stoop-ui chrome + tabs + pinned kill switch).
+// Rules: intern styles per frame (never cache StyleId); never wrap v.canvas or text fields in *_rev;
+// draw() is strictly pure (reads state snapshots only, never probes Fs/Env/services).
+
+priv fn draw_crimson_switch(mut v: ui.View<Msg>, key: str, label: str, checked: bool, enabled: bool, move msg: Msg) {
+    let track_base = if checked { color_accent() } else { color_hover() }
+    let knob_base = if checked { color_base() } else { color_muted() }
+    let track_col = if enabled { track_base } else { track_base.with_alpha(0.45) }
+    let knob_col = if enabled { knob_base } else { knob_base.with_alpha(0.45) }
+    let lbl_col = if enabled { color_text() } else { color_muted().with_alpha(0.45) }
+
+    let track_st = v.style(ui.Style {
+        corners: .Capsule,
+        bg: .Some(track_col),
+        pad: ui.Insets {
+            left: if checked { 14.0 } else { 2.0 },
+            top: 2.0,
+            right: if checked { 2.0 } else { 14.0 },
+            bottom: 2.0,
+        },
+    })
+    let knob_st = v.style(ui.Style {
+        corners: .Capsule,
+        bg: .Some(knob_col),
+    })
+    let lbl_st = v.style(text_style(11.5, false, lbl_col))
+
+    v.row(key, ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+        v.col("track", ui.Box { w: .Fixed { pt: 28.0 }, h: .Fixed { pt: 16.0 }, style: track_st }) { mut v =>
+            v.col("knob", ui.Box { w: .Fixed { pt: 12.0 }, h: .Fixed { pt: 12.0 }, style: knob_st }) { mut _v => }
+        }
+        v.text("lbl", label, lbl_st)
+    }
+    if enabled {
+        v.on_click(move msg)
+    }
+    v.describe_switch(checked)
+}
+
+priv fn draw_header(s: AppState, mut v: ui.View<Msg>) {
+    let title_st = v.style(text_style(14.0, true, color_text()))
+    let ctrl_st = v.style(tab_pill_style(s.tab == .Control))
+    let voice_st = v.style(tab_pill_style(s.tab == .Voice))
+    let prov_st = v.style(tab_pill_style(s.tab == .Providers))
+
+    v.row("header", ui.Box {
+        w: .Fill,
+        h: .Hug,
+        gap: 4.0,
+        align: .Center,
+        pad: ui.Insets { left: 20.0, top: 10.0, right: 16.0, bottom: 4.0 },
+    }) { mut v =>
+        v.text("app-title", "bloody-stoop", title_st)
+        v.spacer("hdr-gap", .Fill, .Fixed { pt: 1.0 })
+        v.button_box("tab-control", "Control", .Hug, .Hug, ctrl_st, .SwitchTab { tab: .Control })
+        v.button_box("tab-voice", "Voice", .Hug, .Hug, voice_st, .SwitchTab { tab: .Voice })
+        v.button_box("tab-providers", "Providers", .Hug, .Hug, prov_st, .SwitchTab { tab: .Providers })
+    }
+}
+
+priv fn draw_control_tab(s: AppState, mut v: ui.View<Msg>) {
+    let locked = s.is_locked()
+    let m = s.mood()
+    let orb_snap = s.orb
+
+    // 1. Crimson Canvas Orb (two stacked canvases so glow + body + icon never exceed CTX_TRIS 128; NEVER wrapped in *_rev).
+    v.col("orb-wrap", ui.Box { w: .Fill, h: .Fixed { pt: 136.0 }, align: .Center, justify: .Center }) { mut v =>
+        v.stack("orb-stack", ui.Box { w: .Fixed { pt: 360.0 }, h: .Fixed { pt: 136.0 } }) { mut v =>
+            v.canvas("orb-glow", ui.Size { w: 360.0, h: 136.0 }) { mut ctx, t =>
+                paint_orb_back(orb_snap, mut ctx, t)
+            }
+            v.canvas("orb-body", ui.Size { w: 360.0, h: 136.0 }) { mut ctx, t =>
+                paint_orb_front(orb_snap, mut ctx, t)
+            }
+        }
+        if s.is_talkable() {
+            v.on_click(.Talk { active: !s.listening })
+        }
+    }
+
+    // 2. State block (mood title 20pt semibold + compact hint box).
+    let mood_st = v.style(text_style(20.0, true, m.tone(), .Center))
+    let hint_st = v.style(text_style(12.5, false, color_muted(), .Center))
+    v.col("state-block", ui.Box { w: .Fill, h: .Hug, gap: 2.0, align: .Center }) { mut v =>
+        v.text("mood-title", m.title(), mood_st)
+        v.col("hint-box", ui.Box { w: .Fill, h: .Fixed { pt: 22.0 }, align: .Center, justify: .Center }) { mut v =>
+            v.text("mood-hint", s.hint(), hint_st)
+        }
+    }
+
+    v.spacer("gap-mode", .Fixed { pt: 1.0 }, .Fixed { pt: 8.0 })
+
+    // 3. Mode card (Safe / Full Access + blurb + Marker/Turbo + permanent Hard Guard indicator).
+    let seg_card_st = v.style(card_style(ui.Insets.all(4.0)))
+    let safe_st = v.style(segment_choice_style(s.access == .Safe, false, !locked, false))
+    let full_st = v.style(segment_choice_style(s.access == .Full, true, !locked, false))
+    let blurb_col = if s.access == .Full { color_amber() } else { color_muted() }
+    let blurb_st = v.style(text_style(11.5, false, blurb_col))
+    let guard_st = v.style(text_style(11.5, true, color_green()))
+
+    v.col("mode-block", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+        v.row("mode-seg", ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: seg_card_st }) { mut v =>
+            v.button_box("mode-safe", "Safe", .Fill, .Hug, safe_st, .Access { mode: .Safe })
+            v.button_box("mode-full", "Full Access", .Fill, .Hug, full_st, .Access { mode: .Full })
+        }
+        v.row("mode-meta", ui.Box {
+            w: .Fill,
+            h: .Hug,
+            gap: 8.0,
+            align: .Center,
+            pad: ui.Insets.xy(4.0, 0.0),
+        }) { mut v =>
+            v.text("access-blurb", s.access_blurb(), blurb_st)
+            v.spacer("mode-sp", .Fill, .Fixed { pt: 1.0 })
+            draw_crimson_switch(mut v, "turbo-sw", "Turbo", s.turbo, !locked, .Turbo { on: !s.turbo })
+        }
+        // Permanent Hard Guard indicator — present in every mood incl. Safe, Full Access, Locked, Offline.
+        v.row("hard-guard-row", ui.Box {
+            w: .Fill,
+            h: .Hug,
+            gap: 8.0,
+            align: .Center,
+            pad: ui.Insets.xy(4.0, 0.0),
+        }) { mut v =>
+            v.text("hard-guard-indicator", HARD_GUARD_LABEL, guard_st)
+            v.spacer("guard-sp", .Fill, .Fixed { pt: 1.0 })
+            draw_crimson_switch(mut v, "marker-sw", "Marker", s.marker, !locked, .Marker { on: !s.marker })
+        }
+    }
+
+    v.spacer("gap-voice", .Fixed { pt: 1.0 }, .Fixed { pt: 8.0 })
+
+    // 4. Voice card (backend picker + Local/Cloud badge + Auto/DE/EN + 3 custom crimson switches).
+    let voice_card_st = v.style(card_style(ui.Insets.all(10.0)))
+    let pick_st = v.style(picker_style(!locked))
+    let local_badge_st = v.style(badge_style(color_green()))
+    let auto_st = v.style(segment_choice_style(s.speech_lang == .Auto, false, !locked, true))
+    let de_st = v.style(segment_choice_style(s.speech_lang == .De, false, !locked, true))
+    let en_st = v.style(segment_choice_style(s.speech_lang == .En, false, !locked, true))
+    let backend_label: view str = match s.selected_backend {
+        .Some(ix) => s.voice_backends.get_view(ix) ?? "No speech model",
+        .None => "No speech model",
+    }
+
+    v.col("voice-card", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: voice_card_st }) { mut v =>
+        v.row("voice-top", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+            v.button_box("backend-pick", backend_label, .Fixed { pt: 128.0 }, .Hug, pick_st, .BackendToggle)
+            v.text("backend-place", "Local", local_badge_st)
+            v.spacer("vc-sp", .Fill, .Fixed { pt: 1.0 })
+            v.row("lang-mini", ui.Box { w: .Hug, h: .Hug, gap: 2.0 }) { mut v =>
+                v.button_box("lang-auto", "Auto", .Hug, .Hug, auto_st, .LanguagePick { lang: .Auto })
+                v.button_box("lang-de", "DE", .Hug, .Hug, de_st, .LanguagePick { lang: .De })
+                v.button_box("lang-en", "EN", .Hug, .Hug, en_st, .LanguagePick { lang: .En })
+            }
+        }
+        v.row("voice-switches", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+            draw_crimson_switch(mut v, "sw-handsfree", "Hands-free", s.hands_free, !locked || s.hands_free, .HandsFree { on: !s.hands_free })
+            v.spacer("vs-1", .Fill, .Fixed { pt: 1.0 })
+            let orb_lbl = if s.orb_floating { "Orb On" } else { "Orb Off" }
+            draw_crimson_switch(mut v, "sw-orb", orb_lbl, s.orb_floating, true, .OrbToggle { on: !s.orb_floating })
+            v.spacer("vs-2", .Fill, .Fixed { pt: 1.0 })
+            let read_checked = s.speak_results && s.can_speak()
+            draw_crimson_switch(mut v, "sw-speak", "Read results", read_checked, !locked, .Speak { on: !s.speak_results })
+        }
+    }
+
+    v.spacer("gap-ticker", .Fixed { pt: 1.0 }, .Fixed { pt: 8.0 })
+
+    // 5. Ticker card (fills remaining vertical space cleanly, 12-line cap, wide non-wrapping role column).
+    let ticker_card_st = v.style(ui.Style {
+        bg: .Some(color_surface()),
+        radius: 14.0,
+        pad: ui.Insets { left: 12.0, top: 8.0, right: 8.0, bottom: 8.0 },
+        clip_children: true,
+    })
+    let empty_st = v.style(text_style(12.5, false, color_muted(), .Center))
+    let body_norm_st = v.style(ui.Style { color: .Some(color_text()), font: font_line(12.5, 19.0, false) })
+    let body_muted_st = v.style(ui.Style { color: .Some(color_muted()), font: font_line(12.5, 19.0, false) })
+
+    v.scroll("ticker-scroll", ui.Box { w: .Fill, h: .Fill, style: ticker_card_st }) { mut v =>
+        if s.ticker.is_empty() {
+            v.col("ticker-empty-box", ui.Box { w: .Fill, h: .Fixed { pt: 80.0 }, align: .Center, justify: .Center }) { mut v =>
+                v.text("ticker-empty", "What the agent does shows up here", empty_st)
+            }
+        } else {
+            v.col("ticker-lines", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                for i in 0u64..s.ticker.len() {
+                    if s.ticker.get_view(i) is .Some(line) {
+                        let role_st = v.style(ui.Style {
+                            color: .Some(line.role.color()),
+                            font: font_line(11.5, 19.0, true),
+                        })
+                        let txt_st = if line.role == .Step { body_muted_st } else { body_norm_st }
+                        v.row_ix(i, ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Start }) { mut v =>
+                            v.text_box("role", line.role.label(), .Fixed { pt: 88.0 }, .Hug, role_st)
+                            v.text_box("body", line.text, .Fill, .Hug, txt_st)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    v.spacer("gap-cmd", .Fixed { pt: 1.0 }, .Fixed { pt: 8.0 })
+
+    // 6. Command row (Type a task field + optional Pause/Resume + crimson Send arrow / Cancel).
+    let running = s.run_active || s.run_pending
+    let can_submit = !locked && !s.draft.trim().is_empty()
+    let field_st = v.style(input_style(false, !locked))
+    let pause_st = v.style(fill_button_style(color_raised(), color_hover(), color_text(), 12.0, ui.Insets.xy(10.0, 8.0), 13.0, !s.is_down()))
+    let send_bg = if running || can_submit { color_accent() } else { ui.Color.over_srgb(color_raised(), color_accent(), 0.25) }
+    let send_fg = if running || can_submit { color_base() } else { color_text() }
+    let send_st = v.style(fill_button_style(
+        send_bg,
+        color_accent(),
+        send_fg,
+        12.0,
+        ui.Insets.xy(0.0, 8.0),
+        16.0,
+        if running { !s.is_down() } else { !locked },
+    ))
+    let placeholder = if running { "Working on it" } else { "Type a task" }
+
+    v.row("cmd-row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+        v.field(
+            "task-draft",
+            placeholder,
+            s.draft,
+            ui.FieldSpec { w: .Fill, h: .Fixed { pt: 38.0 }, style: field_st },
+            { move text => .DraftChanged { text: move text } },
+        )
+        v.on_key(.Enter, ui.Mods {}, .Submit)
+        if running || s.paused {
+            let p_lbl = if s.paused { "Resume" } else { "Pause" }
+            v.button_box("btn-pause", p_lbl, .Hug, .Fixed { pt: 38.0 }, pause_st, .Pause { paused: !s.paused })
+        }
+        if running {
+            v.button_box("btn-cancel", "Stop", .Fixed { pt: 52.0 }, .Fixed { pt: 38.0 }, send_st, .Cancel)
+        } else {
+            v.button_box("btn-send", "↑", .Fixed { pt: 40.0 }, .Fixed { pt: 38.0 }, send_st, .Submit)
+        }
+    }
+}
+
+priv fn provider_footer_text(s: AppState) -> (view str, ui.Color) from { s } {
+    if s.is_down() {
+        return ("Locked by the kill switch", color_muted())
+    }
+    if s.is_locked() {
+        return ("Locked while an agent is running", color_muted())
+    }
+    match s.providers.feedback {
+        .Some(.Ok { text }) => (text, color_green()),
+        .Some(.Err { text }) => (text, color_danger_text()),
+        .None => ("Stored in ~/.config/bloody-stoop/.env, only for you", color_muted()),
+    }
+}
+
+priv fn draw_key_card(s: AppState, mut v: ui.View<Msg>, key: str, title: str, field: Field, status: KeyStatus, typed: Typed) {
+    let locked = s.is_locked()
+    let card_st = v.style(card_style(ui.Insets.all(12.0)))
+    let title_st = v.style(text_style(14.0, true, color_text()))
+    let badge_tint = if status == .Saved || status == .Inherited { color_green() } else { color_muted() }
+    let badge_st = v.style(badge_style(badge_tint))
+    let clear_st = v.style(text_action_style(color_danger_text(), !locked))
+    let fld_st = v.style(input_style(true, !locked))
+    let placeholder = if status == .Saved { "Saved. Type to replace it" } else { "API key" }
+
+    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: card_st }) { mut v =>
+        v.row("hdr", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            v.text("lbl", title, title_st)
+            v.text("st", status.label(), badge_st)
+            v.spacer("sp", .Fill, .Fixed { pt: 1.0 })
+            if status == .Saved && !locked {
+                v.button_box("clear", "Clear", .Hug, .Hug, clear_st, .ClearKey { field: field })
+            }
+        }
+        v.field(
+            "secret",
+            placeholder,
+            typed.masked_display(),
+            ui.FieldSpec { w: .Fill, h: .Fixed { pt: 34.0 }, style: fld_st },
+            { move text => .ProviderSecretChange { field: field, value: Typed.from_raw(move text) } },
+        )
+        v.on_key(.Enter, ui.Mods {}, .SaveProvider)
+    }
+}
+
+priv fn draw_providers_tab(s: AppState, mut v: ui.View<Msg>) {
+    let locked = s.is_locked()
+    let lbl_st = v.style(text_style(12.0, false, color_muted()))
+    let seg_card_st = v.style(card_style(ui.Insets.all(4.0)))
+    let ds_st = v.style(segment_choice_style(s.providers.provider == .DeepSeek, false, !locked, false))
+    let gm_st = v.style(segment_choice_style(s.providers.provider == .Gemini, false, !locked, false))
+    let cu_st = v.style(segment_choice_style(s.providers.provider == .Custom, false, !locked, false))
+    let card_st = v.style(card_style(ui.Insets.all(12.0)))
+    let title_st = v.style(text_style(14.0, true, color_text()))
+    let fld_st = v.style(input_style(true, !locked))
+    let badge_tint = if s.providers.key_custom.is_present() { color_green() } else { color_muted() }
+    let badge_st = v.style(badge_style(badge_tint))
+    let clear_st = v.style(text_action_style(color_danger_text(), !locked))
+    let save_st = v.style(fill_button_style(color_accent(), color_text(), color_base(), 10.0, ui.Insets.xy(22.0, 10.0), 14.0, !locked))
+
+    v.scroll("providers-scroll", ui.Box { w: .Fill, h: .Fill, gap: 8.0, pad: ui.Insets { top: 8.0 } }) { mut v =>
+        v.col("prov-body", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+            v.text("active-prov-lbl", "Active provider", lbl_st)
+            v.row("prov-seg", ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: seg_card_st }) { mut v =>
+                v.button_box("prov-deepseek", "DeepSeek", .Fill, .Hug, ds_st, .SelectProvider { provider: .DeepSeek })
+                v.button_box("prov-gemini", "Gemini", .Fill, .Hug, gm_st, .SelectProvider { provider: .Gemini })
+                v.button_box("prov-custom", "Custom", .Fill, .Hug, cu_st, .SelectProvider { provider: .Custom })
+            }
+
+            draw_key_card(s, mut v, "card-deepseek", "DeepSeek", .DeepSeek, s.providers.key_deepseek, s.providers.typed_deepseek)
+            draw_key_card(s, mut v, "card-gemini", "Gemini", .Gemini, s.providers.key_gemini, s.providers.typed_gemini)
+
+            v.col("card-custom", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: card_st }) { mut v =>
+                v.text("custom-title", "Custom (OpenAI-compatible)", title_st)
+                v.row("custom-url-row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                    v.text_box("url-lbl", "Base URL", .Fixed { pt: 64.0 }, .Hug, lbl_st)
+                    v.field(
+                        "custom-url",
+                        "http://localhost:11434/v1",
+                        s.providers.typed_url,
+                        ui.FieldSpec { w: .Fill, h: .Fixed { pt: 34.0 }, style: fld_st },
+                        { move text => .ProviderFieldChange { field: .Url, text: move text } },
+                    )
+                    v.on_key(.Enter, ui.Mods {}, .SaveProvider)
+                }
+                v.row("custom-model-row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                    v.text_box("model-lbl", "Model", .Fixed { pt: 64.0 }, .Hug, lbl_st)
+                    v.field(
+                        "custom-model",
+                        "Name of the model",
+                        s.providers.typed_model,
+                        ui.FieldSpec { w: .Fill, h: .Fixed { pt: 34.0 }, style: fld_st },
+                        { move text => .ProviderFieldChange { field: .Model, text: move text } },
+                    )
+                    v.on_key(.Enter, ui.Mods {}, .SaveProvider)
+                }
+                v.row("custom-key-hdr", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                    v.text("ck-lbl", "API Key (optional)", lbl_st)
+                    v.text("ck-st", s.providers.key_custom.label(), badge_st)
+                    v.spacer("ck-sp", .Fill, .Fixed { pt: 1.0 })
+                    if s.providers.key_custom == .Saved && !locked {
+                        v.button_box("ck-clear", "Clear", .Hug, .Hug, clear_st, .ClearKey { field: .Key })
+                    }
+                }
+                let ck_ph = if s.providers.key_custom == .Saved { "Saved. Type to replace it" } else { "API key" }
+                v.field(
+                    "custom-key",
+                    ck_ph,
+                    s.providers.typed_custom_key.masked_display(),
+                    ui.FieldSpec { w: .Fill, h: .Fixed { pt: 34.0 }, style: fld_st },
+                    { move text => .ProviderSecretChange { field: .Key, value: Typed.from_raw(move text) } },
+                )
+                v.on_key(.Enter, ui.Mods {}, .SaveProvider)
+                v.text(
+                    "custom-disclaimer",
+                    "Benchmarked with DeepSeek and Gemini 3.5 Flash-Lite only. Custom OpenAI-compatible providers are unverified for click accuracy and speed.",
+                    lbl_st,
+                )
+            }
+        }
+    }
+
+    let (foot_txt, foot_col) = provider_footer_text(s)
+    let foot_st = v.style(text_style(12.0, false, foot_col))
+    v.row("prov-footer", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center, pad: ui.Insets { top: 8.0 } }) { mut v =>
+        v.col("prov-status-box", ui.Box { w: .Fill, h: .Fixed { pt: 32.0 }, justify: .Center }) { mut v =>
+            v.text("prov-status", foot_txt, foot_st)
+        }
+        v.button_box("prov-save", "Save", .Hug, .Hug, save_st, .SaveProvider)
+    }
+}
+
+priv fn voice_footer_text(s: AppState) -> (view str, ui.Color) from { s } {
+    if s.is_down() {
+        return ("Locked by the kill switch", color_muted())
+    }
+    if s.is_locked() {
+        return ("Locked while an agent is running", color_muted())
+    }
+    match s.voice_feedback {
+        .Some(.Ok { text }) => (text, color_green()),
+        .Some(.Err { text }) => (text, color_danger_text()),
+        .None => {
+            if s.management_open {
+                return ("Local assets under ~/.local/share/stoop (read-only)", color_muted())
+            }
+            if s.voice_engine == .System {
+                return ("Spoken on this computer by Speech Dispatcher", color_muted())
+            }
+            if !s.discovery.has_piper {
+                return ("First voice download fetches Piper from github.com and voice models from huggingface.co.", color_muted())
+            }
+            ("Spoken on this computer. Voices come from huggingface.co when you click Download.", color_muted())
+        },
+    }
+}
+
+priv fn draw_voice_section(s: AppState, mut v: ui.View<Msg>, key: str, title: str, lang: Language) {
+    let locked = s.is_locked()
+    let card_st = v.style(card_style(ui.Insets.all(12.0)))
+    let title_st = v.style(text_style(14.0, true, color_text()))
+    let chosen_ix = s.chosen_voice(lang)
+    let name_st = v.style(text_style(14.0, true, color_text()))
+    let chosen_st = v.style(text_style(12.0, true, color_accent()))
+    let inst_st = v.style(text_style(12.0, false, color_green()))
+    let miss_st = v.style(text_style(12.0, false, color_muted()))
+
+    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: card_st }) { mut v =>
+        v.text("sec-title", title, title_st)
+        if s.voice_engine == .System {
+            let is_prev = match s.previewing {
+                .Some(.System { lang: pl }) => pl == lang,
+                _ => false,
+            }
+            let prev_st = v.style(fill_button_style(color_raised(), color_hover(), color_text(), 7.0, ui.Insets.xy(0.0, 6.0), 12.0, is_prev || !locked))
+            v.row("sys-row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                v.text("sys-note", "As set up in the system", miss_st)
+                v.spacer("sys-sp", .Fill, .Fixed { pt: 1.0 })
+                let p_lbl = if is_prev { "Stop" } else { "Preview" }
+                let p_msg = if is_prev { Msg.Preview { sample: .None } } else { Msg.Preview { sample: .Some(.System { lang: lang }) } }
+                v.button_box("sys-prev", p_lbl, .Fixed { pt: 72.0 }, .Hug, prev_st, move p_msg)
+            }
+        } else {
+            for i in 0u64..voice_count() {
+                if voice_lang(i) != lang { continue }
+                let installed = match s.discovery.voices.get_view(i) {
+                    .Some(e) => e.installed,
+                    .None => false,
+                }
+                let status_txt = voice_status_label(i, installed)
+                let is_chosen = chosen_ix == i
+                let row_st = v.style(voice_row_style(is_chosen, !locked))
+                let is_prev = match s.previewing {
+                    .Some(.Voice { ix }) => ix == i,
+                    _ => false,
+                }
+                let prev_st = v.style(fill_button_style(color_raised(), color_hover(), color_text(), 7.0, ui.Insets.xy(0.0, 6.0), 12.0, is_prev || !locked))
+                let act_col = if installed { color_danger_text() } else { color_text() }
+                let act_st = v.style(fill_button_style(color_raised(), color_hover(), act_col, 7.0, ui.Insets.xy(0.0, 6.0), 12.0, !locked))
+
+                v.row_ix(i, ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                    v.col("pick", ui.Box { w: .Fill, h: .Hug, gap: 2.0, style: row_st }) { mut v =>
+                        v.row("nm-row", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                            v.text("nm", voice_name(i), name_st)
+                            if is_chosen {
+                                v.text("ch", "Chosen", chosen_st)
+                            }
+                        }
+                        v.text("st", status_txt, if installed { inst_st } else { miss_st })
+                    }
+                    v.on_click(.ChooseVoice { ix: i })
+                    let p_lbl = if is_prev { "Stop" } else { "Preview" }
+                    let p_msg = if is_prev { Msg.Preview { sample: .None } } else { Msg.Preview { sample: .Some(.Voice { ix: i }) } }
+                    v.button_box("prev", p_lbl, .Fixed { pt: 72.0 }, .Hug, prev_st, move p_msg)
+                    let a_lbl = if installed { "Remove" } else { "Download" }
+                    let a_act = if installed { ManageAction.Remove } else { ManageAction.Download }
+                    v.button_box("act", a_lbl, .Fixed { pt: 72.0 }, .Hug, act_st, .Manage { ix: i, action: a_act })
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_management_page(s: AppState, mut v: ui.View<Msg>) {
+    let card_st = v.style(card_style(ui.Insets.all(12.0)))
+    let sec_st = v.style(text_style(13.0, true, color_text()))
+    let inst_st = v.style(text_style(12.0, false, color_green()))
+    let miss_st = v.style(text_style(12.0, false, color_muted()))
+    let link_st = v.style(badge_style(color_amber()))
+
+    v.col("mgmt-speech", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: card_st }) { mut v =>
+        v.text("ms-hdr", "Speech recognition", sec_st)
+        for i in 0u64..s.discovery.speech_models.len() {
+            if s.discovery.speech_models.get_view(i) is .Some(e) {
+                let st_txt = if e.installed { "Installed" } else { "Not installed" }
+                v.row_ix(i, ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                    v.text("n", e.name, sec_st)
+                    if e.linked { v.text("lnk", "Linked", link_st) }
+                    v.spacer("s", .Fill, .Fixed { pt: 1.0 })
+                    v.text("st", st_txt, if e.installed { inst_st } else { miss_st })
+                }
+            }
+        }
+    }
+
+    v.col("mgmt-piper", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: card_st }) { mut v =>
+        v.text("mp-hdr", "Shared Piper runtime", sec_st)
+        let p_txt = if s.discovery.piper_entry.installed { "Installed" } else { "Not installed" }
+        v.row("mp-row", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+            v.text("n", s.discovery.piper_entry.name, sec_st)
+            if s.discovery.piper_entry.linked { v.text("lnk", "Linked", link_st) }
+            v.spacer("s", .Fill, .Fixed { pt: 1.0 })
+            v.text("st", p_txt, if s.discovery.piper_entry.installed { inst_st } else { miss_st })
+        }
+    }
+
+    v.col("mgmt-voices", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: card_st }) { mut v =>
+        v.text("mv-hdr", "Voices (German & English)", sec_st)
+        for i in 0u64..s.discovery.voices.len() {
+            if s.discovery.voices.get_view(i) is .Some(e) {
+                let st_txt = voice_status_label(i, e.installed)
+                v.row_ix(i, ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                    v.text("n", e.name, sec_st)
+                    if e.linked { v.text("lnk", "Linked", link_st) }
+                    v.spacer("s", .Fill, .Fixed { pt: 1.0 })
+                    v.text("st", st_txt, if e.installed { inst_st } else { miss_st })
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_voice_tab(s: AppState, mut v: ui.View<Msg>) {
+    let locked = s.is_locked()
+    let lbl_st = v.style(text_style(12.0, false, color_muted()))
+    let mgmt_st = v.style(text_action_style(color_accent(), !locked || s.management_open))
+    let seg_card_st = v.style(card_style(ui.Insets.all(4.0)))
+    let piper_st = v.style(segment_choice_style(s.voice_engine == .Piper, false, !locked, false))
+    let sys_st = v.style(segment_choice_style(s.voice_engine == .System, false, !locked && s.discovery.has_system_speaker, false))
+    let la_st = v.style(segment_choice_style(s.spoken_lang == .Auto, false, !locked, false))
+    let ld_st = v.style(segment_choice_style(s.spoken_lang == .De, false, !locked, false))
+    let le_st = v.style(segment_choice_style(s.spoken_lang == .En, false, !locked, false))
+
+    v.scroll("voice-scroll", ui.Box { w: .Fill, h: .Fill, gap: 8.0, pad: ui.Insets { top: 8.0 } }) { mut v =>
+        v.col("voice-body", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+            v.row("voice-hdr", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                v.text("read-lbl", "Read results with", lbl_st)
+                v.spacer("vh-sp", .Fill, .Fixed { pt: 1.0 })
+                let m_lbl = if s.management_open { "Back to voices" } else { "Model management" }
+                v.button_box("btn-mgmt", m_lbl, .Hug, .Hug, mgmt_st, .Management { open: !s.management_open })
+            }
+
+            if s.management_open {
+                draw_management_page(s, mut v)
+            } else {
+                v.row("engine-seg", ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: seg_card_st }) { mut v =>
+                    v.button_box("eng-piper", "Piper (neural)", .Fill, .Hug, piper_st, .SelectEngine { engine: .Piper })
+                    v.button_box("eng-sys", "System (spd-say)", .Fill, .Hug, sys_st, .SelectEngine { engine: .System })
+                }
+
+                v.row("sp-lang-seg", ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: seg_card_st }) { mut v =>
+                    v.button_box("sl-auto", "Auto", .Fill, .Hug, la_st, .SpokenLanguagePick { lang: .Auto })
+                    v.button_box("sl-de", "German", .Fill, .Hug, ld_st, .SpokenLanguagePick { lang: .De })
+                    v.button_box("sl-en", "English", .Fill, .Hug, le_st, .SpokenLanguagePick { lang: .En })
+                }
+                v.text("sp-lang-note", voice_language_note(s.speech_lang, s.spoken_lang), lbl_st)
+
+                draw_voice_section(s, mut v, "de-voices", "German voice", .De)
+                draw_voice_section(s, mut v, "en-voices", "English voice", .En)
+            }
+        }
+    }
+
+    let (foot_txt, foot_col) = voice_footer_text(s)
+    let foot_st = v.style(text_style(12.0, false, foot_col))
+    v.col("voice-footer", ui.Box { w: .Fill, h: .Fixed { pt: 32.0 }, justify: .Center, pad: ui.Insets { top: 6.0 } }) { mut v =>
+        v.text("voice-status", foot_txt, foot_st)
+    }
+}
+
+priv fn draw_kill_footer(s: AppState, mut v: ui.View<Msg>) {
+    let down = s.is_down()
+    let unlockable = s.can_unlock()
+    let kill_st = v.style(kill_button_style(down, unlockable))
+    let label = if !down { "Stop everything" } else if unlockable { "Unlock" } else { "Locked" }
+    let msg = if down { Msg.Unlock } else { Msg.Kill }
+
+    v.col("kill-footer", ui.Box {
+        w: .Fill,
+        h: .Hug,
+        pad: ui.Insets { left: 20.0, top: 10.0, right: 20.0, bottom: 16.0 },
+    }) { mut v =>
+        v.button_box("kill-switch", label, .Fill, .Hug, kill_st, move msg)
+    }
+}
+
+pub fn draw(s: AppState, mut v: ui.View<Msg>) {
+    let win_st = v.style(window_style())
+    let body_st = v.style(ui.Style { clip_children: true })
+    let text_focused = s.text_focused
+    let snap_tab = s.tab
+
+    v.col("root", ui.Box { w: .Fill, h: .Fill, style: win_st }) { mut v =>
+        // Window-level shortcuts (Ctrl+K works from any tab/focus; Esc cancels; Space talks when not typing).
+        v.key(.Char { ch: 107u32 }, ui.Mods { ctrl: true }, .Kill)
+        v.key(.Escape, ui.Mods {}, .Cancel)
+        v.on_input_masked(ui.InputMask.keys()) { move ev =>
+            match ev.kind {
+                .Key { key, repeat } => {
+                    if repeat { return .Pass }
+                    match handle_window_key(snap_tab, key, ev.mods, false, text_focused) {
+                        .Some(m) => .Send(move m),
+                        .None => .Pass,
+                    }
+                },
+                .KeyUp { key } => {
+                    match handle_window_key(snap_tab, key, ev.mods, true, text_focused) {
+                        .Some(m) => .Send(move m),
+                        .None => .Pass,
+                    }
+                },
+                _ => .Pass,
+            }
+        }
+
+        draw_header(s, mut v)
+
+        v.col("tab-body", ui.Box {
+            w: .Fill,
+            h: .Fill,
+            style: body_st,
+            pad: ui.Insets.xy(20.0, 0.0),
+        }) { mut v =>
+            match s.tab {
+                .Control => draw_control_tab(s, mut v),
+                .Voice => draw_voice_tab(s, mut v),
+                .Providers => draw_providers_tab(s, mut v),
+            }
+        }
+
+        draw_kill_footer(s, mut v)
+    }
+}

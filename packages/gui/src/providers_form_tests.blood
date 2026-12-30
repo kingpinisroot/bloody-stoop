@@ -1,0 +1,609 @@
+namespace bloody_stoop_gui
+
+// Tests #14, #15, #16 from ETAPPE2_GUI_BLUEPRINT.md §5.3.
+
+priv fn mk_temp_root(tag: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = "/tmp/bloody-stoop-gui-test-$tag-${std.perf.now_ns()}"
+    std.sys.Fs.make_dir_all(dir)?
+    dir
+}
+
+priv fn rm_temp_root(dir: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.remove_tree(dir) catch {
+        std.sys.IoError { .. } => return false,
+    }
+    true
+}
+
+test "is_base_url_table" {
+    assert is_base_url("http://localhost:11434/v1")
+    assert is_base_url("https://example.com")
+    assert is_base_url("HTTPS://example.com/v1/")
+    assert is_base_url("http://[::1]:8000/v1")
+    assert is_base_url("http://[::1]/v1")
+
+    assert !is_base_url("")
+    assert !is_base_url("localhost:1/v1")
+    assert !is_base_url("ftp://x")
+    assert !is_base_url("http://")
+    assert !is_base_url("http:///v1")
+    assert !is_base_url("http://:80")
+    assert !is_base_url("http://a b")
+    assert !is_base_url("https://x/v1?key=1")
+    assert !is_base_url("http://x:port")
+    assert !is_base_url("http://x:99999")
+    assert !is_base_url("http://x:")
+    assert !is_base_url("https://x/v1#frag")
+    assert !is_base_url("https://x/v1\\bad")
+}
+
+test "provider_save_validation_order_and_messages" {
+    provide { bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, ModelBackend.Stub, VoiceBackend.Stub, ConfigStore.Fs } {
+        let root = mk_temp_root("prov-val")?
+        defer { let _ = rm_temp_root(root) }
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", root)
+        let s = AppState {}
+        let cmds = ui.Cmds.new<Msg>()
+
+        // 1. Custom with empty URL
+        on(mut s, .SelectProvider { provider: .Custom }, mut cmds)
+        on(mut s, .SaveProvider, mut cmds)
+        match s.providers.feedback {
+            .Some(.Err { text }) => assert text == "Custom needs a base URL.",
+            _ => assert false,
+        }
+
+        // 2. Custom with bad URL
+        on(mut s, .ProviderFieldChange { field: .Url, text: "ftp://bad" }, mut cmds)
+        on(mut s, .SaveProvider, mut cmds)
+        match s.providers.feedback {
+            .Some(.Err { text }) => assert text == "The base URL must look like http://localhost:11434/v1.",
+            _ => assert false,
+        }
+
+        // 3. Custom with good URL but empty model
+        on(mut s, .ProviderFieldChange { field: .Url, text: "http://localhost:11434/v1" }, mut cmds)
+        on(mut s, .SaveProvider, mut cmds)
+        match s.providers.feedback {
+            .Some(.Err { text }) => assert text == "Custom needs the name of a model.",
+            _ => assert false,
+        }
+
+        // 4. Valid custom saves cleanly and retains URL/Model
+        on(mut s, .ProviderFieldChange { field: .Model, text: "qwen2.5" }, mut cmds)
+        on(mut s, .SaveProvider, mut cmds)
+        match s.providers.feedback {
+            .Some(.Ok { text }) => assert text == "Saved. It applies from the next task on.",
+            _ => assert false,
+        }
+        assert s.providers.typed_url == "http://localhost:11434/v1"
+        assert s.providers.typed_model == "qwen2.5"
+
+        // 5. Switch to DeepSeek with no key -> saves with needs-key notice
+        on(mut s, .SelectProvider { provider: .DeepSeek }, mut cmds)
+        on(mut s, .SaveProvider, mut cmds)
+        match s.providers.feedback {
+            .Some(.Ok { text }) => assert text == "Saved. DeepSeek still needs an API key.",
+            _ => assert false,
+        }
+
+        // 6. Save DeepSeek key, then save with empty secret -> keeps saved key
+        on(mut s, .ProviderSecretChange { field: .DeepSeek, value: Typed.from_raw("sk-test-secret-01") }, mut cmds)
+        on(mut s, .SaveProvider, mut cmds)
+        assert s.providers.key_deepseek == .Saved
+        assert s.providers.typed_deepseek.is_empty()
+
+        on(mut s, .SaveProvider, mut cmds)
+        assert s.providers.key_deepseek == .Saved
+
+        // Verify 0600 file permissions on saved .env
+        let env_st = std.sys.Fs.stat("$root/bloody-stoop/.env")?
+        assert (env_st.mode & 511u16) == 384u16
+
+        // 7. Clear removes only that key; URL/Model remain intact
+        on(mut s, .ClearKey { field: .DeepSeek }, mut cmds)
+        assert s.providers.key_deepseek == .Missing
+        assert s.providers.typed_url == "http://localhost:11434/v1"
+        assert s.providers.typed_model == "qwen2.5"
+        match s.providers.feedback {
+            .Some(.Ok { text }) => assert text == "Key removed.",
+            _ => assert false,
+        }
+
+        // 8. Inherited env key reported on Clear
+        std.sys.Env.Test.set("GEMINI_API_KEY", "env-inherited-val")
+        on(mut s, .ProviderSecretChange { field: .Gemini, value: Typed.from_raw("file-override-val") }, mut cmds)
+        on(mut s, .SaveProvider, mut cmds)
+        assert s.providers.key_gemini == .Saved
+        on(mut s, .ClearKey { field: .Gemini }, mut cmds)
+        assert s.providers.key_gemini == .Inherited
+        match s.providers.feedback {
+            .Some(.Ok { text }) => assert text == "Key removed. Another one from the environment still applies.",
+            _ => assert false,
+        }
+    }
+}
+
+priv layer ConfigStore.AlwaysFail: ConfigStore {
+    fn load_config() -> StoredConfig fails { ConfigError } { fail .IoFailed }
+    fn save_provider(_req: SaveRequest) -> SaveResult fails { ConfigError } { fail .IoFailed }
+    fn clear_key(_field: Field) -> ClearResult fails { ConfigError } { fail .IoFailed }
+    fn model_status() -> DiscoverySnapshot { DiscoverySnapshot.empty() }
+}
+
+test "saved_key_never_in_state_debug_or_feedback" {
+    let secret = "sk-ultra-secret-do-not-leak-999"
+    let t = Typed.from_raw(secret.clone())
+    let shown = ""
+    std.Show.show(t, mut shown)
+    assert shown == "Typed(…)"
+    assert !shown.contains(secret)
+
+    // Failing store must NEVER echo secret in feedback or Show output
+    provide { bloody_stoop.HardGuard.Strict, ModelBackend.Stub, VoiceBackend.Stub, ConfigStore.AlwaysFail } {
+        let s = AppState {}
+        let cmds = ui.Cmds.new<Msg>()
+        on(mut s, .ProviderFieldChange { field: .Url, text: "http://localhost:11434/v1" }, mut cmds)
+        on(mut s, .ProviderFieldChange { field: .Model, text: "llama3" }, mut cmds)
+        on(mut s, .ProviderSecretChange { field: .DeepSeek, value: Typed.from_raw(secret.clone()) }, mut cmds)
+
+        let dbg_before = ""
+        std.Show.show(s.providers, mut dbg_before)
+        assert dbg_before.contains("Typed(…)")
+        assert !dbg_before.contains(secret)
+
+        on(mut s, .SaveProvider, mut cmds)
+        match s.providers.feedback {
+            .Some(.Err { text }) => {
+                assert !text.is_empty()
+                assert !text.contains(secret)
+            },
+            _ => assert false,
+        }
+    }
+
+    // Successful save clears typed secrets and preserves Url/Model
+    provide { bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, ModelBackend.Stub, VoiceBackend.Stub, ConfigStore.Fs } {
+        let root = mk_temp_root("prov-redact")?
+        defer { let _ = rm_temp_root(root) }
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", root)
+        let s = AppState {}
+        let cmds = ui.Cmds.new<Msg>()
+        on(mut s, .ProviderFieldChange { field: .Url, text: "http://localhost:11434/v1" }, mut cmds)
+        on(mut s, .ProviderFieldChange { field: .Model, text: "llama3" }, mut cmds)
+        on(mut s, .ProviderSecretChange { field: .DeepSeek, value: Typed.from_raw(secret.clone()) }, mut cmds)
+        on(mut s, .SaveProvider, mut cmds)
+        assert s.providers.typed_deepseek.is_empty()
+        assert s.providers.typed_url == "http://localhost:11434/v1"
+        assert s.providers.typed_model == "llama3"
+        match s.providers.feedback {
+            .Some(.Ok { text }) => assert !text.contains(secret),
+            _ => assert false,
+        }
+    }
+}
+
+priv fn write_file_mode_600(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNew, 384u32)?
+    let w_err: Option<std.sys.IoError> = .None
+    std.sys.Fs.write_all(fd, bytes) catch {
+        std.sys.IoError { kind, path: ep } => { w_err = .Some(std.sys.IoError { kind: kind, path: move ep }) },
+    }
+    std.sys.Fs.close(move fd)?
+    if w_err is .Some(e) {
+        fail e
+    }
+}
+
+priv fn make_sample_save_req(model: str, deepseek_key: str) -> SaveRequest {
+    SaveRequest {
+        provider: .Custom,
+        url: "http://localhost:11434/v1",
+        model: model.clone(),
+        deepseek_key: Typed.from_raw(deepseek_key.clone()),
+        gemini_key: Typed.empty(),
+        custom_key: Typed.empty(),
+    }
+}
+
+test "g5_02_config_write_rejects_symlinks" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, ConfigStore.Fs } {
+        let root = mk_temp_root("g5-02")?
+        defer { let _ = rm_temp_root(root) }
+
+        // 1. Symlinked config directory rejected
+        let xdg1 = "$root/xdg1"
+        let real_dir = "$root/real_dir"
+        std.sys.Fs.create_dir_mode(xdg1, 448u32)?
+        std.sys.Fs.create_dir_mode(real_dir, 448u32)?
+        std.sys.Fs.symlink(real_dir, "$xdg1/bloody-stoop")?
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", xdg1)
+
+        let dir_link_failed = false
+        let _ = ConfigStore.save_provider(make_sample_save_req("m1", "sk-1")) catch {
+            ConfigError.MissingHome | ConfigError.InvalidPath | ConfigError.InsecurePath | ConfigError.MalformedConfig | ConfigError.IoFailed => {
+                dir_link_failed = true
+                SaveResult { config: StoredConfig {}, feedback: "" }
+            },
+        }
+        assert dir_link_failed
+        let real_env_exists = std.sys.Fs.exists("$real_dir/.env") catch {
+            std.sys.IoError { .. } => false,
+        }
+        assert !real_env_exists
+
+        // 2. Symlinked .env rejected without overwriting target
+        let xdg2 = "$root/xdg2"
+        let cfg2 = "$xdg2/bloody-stoop"
+        let victim = "$root/victim.txt"
+        std.sys.Fs.create_dir_mode(xdg2, 448u32)?
+        std.sys.Fs.create_dir_mode(cfg2, 448u32)?
+        let orig: Vec<u8> = [79u8, 75u8]
+        std.sys.Fs.write(victim, orig)?
+        std.sys.Fs.symlink(victim, "$cfg2/.env")?
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", xdg2)
+
+        let file_link_failed = false
+        let _ = ConfigStore.save_provider(make_sample_save_req("m2", "sk-2")) catch {
+            ConfigError.MissingHome | ConfigError.InvalidPath | ConfigError.InsecurePath | ConfigError.MalformedConfig | ConfigError.IoFailed => {
+                file_link_failed = true
+                SaveResult { config: StoredConfig {}, feedback: "" }
+            },
+        }
+        assert file_link_failed
+        assert std.sys.Fs.read_text(victim)? == "OK"
+
+        // 3. Pre-planted predictable .env.tmp symlink is NEVER followed (uses unique AtomicFile)
+        let xdg3 = "$root/xdg3"
+        let cfg3 = "$xdg3/bloody-stoop"
+        let victim3 = "$root/victim3.txt"
+        std.sys.Fs.create_dir_mode(xdg3, 448u32)?
+        std.sys.Fs.create_dir_mode(cfg3, 448u32)?
+        std.sys.Fs.write(victim3, [79u8, 75u8])?
+        std.sys.Fs.symlink(victim3, "$cfg3/.env.tmp")?
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", xdg3)
+
+        let _ = ConfigStore.save_provider(make_sample_save_req("m3", "sk-3"))?
+        assert std.sys.Fs.read_text(victim3)? == "OK"
+    }
+}
+
+test "g5_03_config_dir_rejects_wider_mode_and_hardlinked_env" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, ConfigStore.Fs } {
+        let root = mk_temp_root("g5-03")?
+        defer { let _ = rm_temp_root(root) }
+
+        // 1. Existing config dir with 0755 must fail closed
+        let xdg1 = "$root/xdg1"
+        let cfg1 = "$xdg1/bloody-stoop"
+        std.sys.Fs.create_dir_mode(xdg1, 448u32)?
+        std.sys.Fs.create_dir_mode(cfg1, 493u32)?
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", xdg1)
+
+        let mode_failed = false
+        let _ = ConfigStore.save_provider(make_sample_save_req("m1", "sk-1")) catch {
+            ConfigError.MissingHome | ConfigError.InvalidPath | ConfigError.InsecurePath | ConfigError.MalformedConfig | ConfigError.IoFailed => {
+                mode_failed = true
+                SaveResult { config: StoredConfig {}, feedback: "" }
+            },
+        }
+        assert mode_failed
+
+        // 2. Existing hard-linked .env (nlink == 2) must fail closed
+        let xdg2 = "$root/xdg2"
+        let cfg2 = "$xdg2/bloody-stoop"
+        std.sys.Fs.create_dir_mode(xdg2, 448u32)?
+        std.sys.Fs.create_dir_mode(cfg2, 448u32)?
+        let env2 = "$cfg2/.env"
+        write_file_mode_600(env2, [65u8, 61u8, 49u8, 10u8])?
+        std.sys.Fs.link_os(std.path.OsPath.from_str(env2), std.path.OsPath.from_str("$root/hardlink.env"))?
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", xdg2)
+
+        let nlink_failed = false
+        let _ = ConfigStore.save_provider(make_sample_save_req("m2", "sk-2")) catch {
+            ConfigError.MissingHome | ConfigError.InvalidPath | ConfigError.InsecurePath | ConfigError.MalformedConfig | ConfigError.IoFailed => {
+                nlink_failed = true
+                SaveResult { config: StoredConfig {}, feedback: "" }
+            },
+        }
+        assert nlink_failed
+    }
+}
+
+test "g5_04_read_failure_not_overwritten_as_empty" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, ConfigStore.Fs } {
+        let root = mk_temp_root("g5-04")?
+        defer { let _ = rm_temp_root(root) }
+
+        // 1. Malformed UTF-8 .env must fail load AND fail save without overwriting
+        let xdg1 = "$root/xdg1"
+        let cfg1 = "$xdg1/bloody-stoop"
+        std.sys.Fs.create_dir_mode(xdg1, 448u32)?
+        std.sys.Fs.create_dir_mode(cfg1, 448u32)?
+        let env1 = "$cfg1/.env"
+        let bad_utf8: Vec<u8> = [255u8, 254u8, 128u8]
+        write_file_mode_600(env1, bad_utf8.view_of())?
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", xdg1)
+
+        let save_failed = false
+        let _ = ConfigStore.save_provider(make_sample_save_req("m1", "sk-1")) catch {
+            ConfigError.MissingHome | ConfigError.InvalidPath | ConfigError.InsecurePath | ConfigError.MalformedConfig | ConfigError.IoFailed => {
+                save_failed = true
+                SaveResult { config: StoredConfig {}, feedback: "" }
+            },
+        }
+        assert save_failed
+        let after_bytes = std.sys.Fs.read(env1)?
+        assert after_bytes.len() == 3u64 && after_bytes[0u64] == 255u8
+
+        // 2. Unreadable .env (mode 0000 -> EACCES) must fail save without overwriting
+        let xdg2 = "$root/xdg2"
+        let cfg2 = "$xdg2/bloody-stoop"
+        std.sys.Fs.create_dir_mode(xdg2, 448u32)?
+        std.sys.Fs.create_dir_mode(cfg2, 448u32)?
+        let env2 = "$cfg2/.env"
+        let orig_bytes = std.bytes.Bytes.new()
+        orig_bytes.push_str("DEEPSEEK_API_KEY=keep-me\n")
+        write_file_mode_600(env2, orig_bytes.view_of())?
+        let fd2 = std.sys.Fs.open(env2, .Read)?
+        let eacces_failed = false
+        let chmod_ok = true
+        std.sys.set_file_mode(fd2, 0u32) catch {
+            std.sys.IoError { .. } => { chmod_ok = false },
+        }
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", xdg2)
+        let restore_ok = true
+        if chmod_ok {
+            let _ = ConfigStore.save_provider(make_sample_save_req("m2", "")) catch {
+                ConfigError.MissingHome | ConfigError.InvalidPath | ConfigError.InsecurePath | ConfigError.MalformedConfig | ConfigError.IoFailed => {
+                    eacces_failed = true
+                    SaveResult { config: StoredConfig {}, feedback: "" }
+                },
+            }
+            std.sys.set_file_mode(fd2, 384u32) catch {
+                std.sys.IoError { .. } => { restore_ok = false },
+            }
+        }
+        std.sys.Fs.close(move fd2)?
+        assert chmod_ok
+        assert restore_ok
+        assert eacces_failed
+        assert std.sys.Fs.read_text(env2)? == "DEEPSEEK_API_KEY=keep-me\n"
+    }
+}
+
+test "g5_05_url_validation_and_show_redaction" {
+    assert !is_base_url("http://user:pass@localhost:11434/v1")
+    assert !is_base_url("http://user@localhost/v1")
+    assert !is_base_url("http://localhost:0/v1")
+    assert !is_base_url("http://localhost:65536/v1")
+    assert !is_base_url("http://999.999.999.999/v1")
+    assert !is_base_url("http://-bad.example/v1")
+    assert !is_base_url("http://bad..example/v1")
+    assert !is_base_url("http://[::1]extra/v1")
+    assert !is_base_url("http://a:b:c/v1")
+
+    let b_ctrl = std.bytes.Bytes.new()
+    b_ctrl.push_str("http://localhost:11434/v1")
+    b_ctrl.push_byte(1u8)
+    assert !is_base_url(b_ctrl.to_str()?)
+
+    let b_del = std.bytes.Bytes.new()
+    b_del.push_str("http://localhost:11434/v1")
+    b_del.push_byte(127u8)
+    assert !is_base_url(b_del.to_str()?)
+
+    // Show defense-in-depth redacts userinfo if ever present in typed_url
+    let f = ProvidersForm { typed_url: "http://alice:hunter2@localhost:11434/v1" }
+    let shown = ""
+    std.Show.show(f, mut shown)
+    assert !shown.contains("hunter2")
+    assert !shown.contains("alice")
+    assert shown.contains("localhost:11434")
+}
+
+test "g5_07_rejects_relative_and_traversal_env_paths" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, ConfigStore.Fs } {
+        let root = mk_temp_root("g5-07")?
+        defer { let _ = rm_temp_root(root) }
+
+        // Relative XDG_CONFIG_HOME must fail closed (never fall back to HOME)
+        std.sys.Env.Test.set("HOME", root)
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "relative/path")
+        let rel_failed = false
+        let _ = ConfigStore.load_config() catch {
+            ConfigError.MissingHome | ConfigError.InvalidPath | ConfigError.InsecurePath | ConfigError.MalformedConfig | ConfigError.IoFailed => {
+                rel_failed = true
+                StoredConfig {}
+            },
+        }
+        assert rel_failed
+
+        // Traversal XDG_CONFIG_HOME must fail closed
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/tmp/foo/../bar")
+        let trav_failed = false
+        let _ = ConfigStore.load_config() catch {
+            ConfigError.MissingHome | ConfigError.InvalidPath | ConfigError.InsecurePath | ConfigError.MalformedConfig | ConfigError.IoFailed => {
+                trav_failed = true
+                StoredConfig {}
+            },
+        }
+        assert trav_failed
+
+        // Empty XDG_CONFIG_HOME falls back to validated $HOME/.config
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "")
+        let fallback_cfg = ConfigStore.load_config()?
+        assert fallback_cfg.provider == .DeepSeek
+
+        // Empty XDG_CONFIG_HOME with relative HOME fails closed
+        std.sys.Env.Test.set("HOME", "rel/home")
+        let rel_home_failed = false
+        let _ = ConfigStore.load_config() catch {
+            ConfigError.MissingHome | ConfigError.InvalidPath | ConfigError.InsecurePath | ConfigError.MalformedConfig | ConfigError.IoFailed => {
+                rel_home_failed = true
+                StoredConfig {}
+            },
+        }
+        assert rel_home_failed
+    }
+}
+
+test "g5_08_duplicate_env_keys_consistent_on_update" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, ConfigStore.Fs } {
+        let root = mk_temp_root("g5-08")?
+        defer { let _ = rm_temp_root(root) }
+        let cfg_dir = "$root/bloody-stoop"
+        std.sys.Fs.create_dir_mode(cfg_dir, 448u32)?
+        let env_path = "$cfg_dir/.env"
+        let dup = std.bytes.Bytes.new()
+        dup.push_str("BLOODY_STOOP_CUSTOM_MODEL=old1\nBLOODY_STOOP_CUSTOM_MODEL=old2\nDEEPSEEK_API_KEY=k1\nDEEPSEEK_API_KEY=k2\n")
+        write_file_mode_600(env_path, dup.view_of())?
+
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", root)
+        let res = ConfigStore.save_provider(make_sample_save_req("new-model", "k3"))?
+        assert res.config.custom_model == "new-model"
+
+        let reloaded = ConfigStore.load_config()?
+        assert reloaded.custom_model == "new-model"
+        let raw = std.sys.Fs.read_text(env_path)?
+        assert !raw.contains("old1")
+        assert !raw.contains("old2")
+        assert !raw.contains("k1")
+        assert !raw.contains("k2")
+    }
+}
+
+priv fn write_file_mode_custom(path: str, mode: u32, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNew, mode)?
+    let w_err: Option<std.sys.IoError> = .None
+    std.sys.set_file_mode(fd, mode) catch {
+        std.sys.IoError { kind, path: ep } => { w_err = .Some(std.sys.IoError { kind: kind, path: move ep }) },
+    }
+    if w_err is .None {
+        std.sys.Fs.write_all(fd, bytes) catch {
+            std.sys.IoError { kind, path: ep } => { w_err = .Some(std.sys.IoError { kind: kind, path: move ep }) },
+        }
+    }
+    std.sys.Fs.close(move fd)?
+    if w_err is .Some(e) {
+        fail e
+    }
+}
+
+test "r2_01_read_side_rejects_wider_dir_and_env_modes" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, ConfigStore.Fs } {
+        let root = mk_temp_root("r2-01")?
+        defer { let _ = rm_temp_root(root) }
+
+        // 1. Config dir with mode 0755 must fail load_config with InsecurePath
+        let xdg1 = "$root/xdg1"
+        let cfg1 = "$xdg1/bloody-stoop"
+        std.sys.Fs.create_dir_mode(xdg1, 448u32)?
+        std.sys.Fs.create_dir_mode(cfg1, 493u32)?
+        let body = std.bytes.Bytes.new()
+        body.push_str("BLOODY_STOOP_PROVIDER=deepseek\n")
+        write_file_mode_600("$cfg1/.env", body.view_of())?
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", xdg1)
+        let res1 = try ConfigStore.load_config()
+        assert res1 is .Err(.InsecurePath)
+
+        // 2. Config dir 0700 but .env with mode 0644 must fail load_config with InsecurePath
+        let xdg2 = "$root/xdg2"
+        let cfg2 = "$xdg2/bloody-stoop"
+        std.sys.Fs.create_dir_mode(xdg2, 448u32)?
+        std.sys.Fs.create_dir_mode(cfg2, 448u32)?
+        write_file_mode_custom("$cfg2/.env", 420u32, body.view_of())?
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", xdg2)
+        let res2 = try ConfigStore.load_config()
+        assert res2 is .Err(.InsecurePath)
+    }
+}
+
+test "r2_02_strict_rfc4291_ipv6_and_unconditional_show_redaction" {
+    // Reject malformed IPv6 literals
+    assert !is_base_url("http://[1:2]/v1")
+    assert !is_base_url("http://[1:2:3:4:5:6:7:8:9]/v1")
+    assert !is_base_url("http://[1.2.3.999::]/v1")
+    assert !is_base_url("http://[.:]/v1")
+    assert !is_base_url("http://[1:2:3:4:5:6:7::8]/v1")
+    assert !is_base_url("http://[::1.2.3.4:5]/v1")
+    assert !is_base_url("http://[12345::1]/v1")
+    assert !is_base_url("http://[::ffff:01.2.3.4]/v1")
+    assert !is_base_url("http://[:1:2:3:4:5:6:7]/v1")
+    assert !is_base_url("http://[1:2:3:4:5:6:7:]/v1")
+
+    // Accept valid RFC 4291 IPv6 literals
+    assert is_base_url("http://[::1]:11434/v1")
+    assert is_base_url("http://[2001:db8::1]/v1")
+    assert is_base_url("http://[::ffff:127.0.0.1]:8080/v1")
+    assert is_base_url("http://[2001:db8:0:0:0:0:0:1]/v1")
+
+    // Schemeless userinfo must still be redacted in ProvidersForm.Show
+    let f1 = ProvidersForm { typed_url: "alice:hunter2@localhost" }
+    let shown1 = ""
+    std.Show.show(f1, mut shown1)
+    assert !shown1.contains("hunter2")
+    assert !shown1.contains("alice")
+    assert shown1.contains("localhost")
+
+    // Control characters (\r, \n, <=0x1F, 0x7F) must NEVER stay raw in Show output
+    let b_url = std.bytes.Bytes.new()
+    b_url.push_str("http://localhost:11434/v1")
+    b_url.push_byte(10u8)
+    b_url.push_str("FORGED")
+    b_url.push_byte(13u8)
+    b_url.push_byte(127u8)
+    let b_mod = std.bytes.Bytes.new()
+    b_mod.push_str("qwen")
+    b_mod.push_byte(10u8)
+    b_mod.push_str("FAKE")
+    b_mod.push_byte(1u8)
+
+    let f2 = ProvidersForm {
+        typed_url: b_url.to_str()?,
+        typed_model: b_mod.to_str()?,
+    }
+    let shown2 = ""
+    std.Show.show(f2, mut shown2)
+    for i in 0u64..shown2.len() {
+        let ch = shown2.byte(i)
+        assert ch > 31u8 && ch != 127u8
+    }
+}
+
+test "r2_03_dirfd_anchored_read_and_write_invariants" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, ConfigStore.Fs } {
+        let root = mk_temp_root("r2-03")?
+        defer { let _ = rm_temp_root(root) }
+
+        // 1. Existing 0644 .env must fail save_provider with InsecurePath
+        let xdg1 = "$root/xdg1"
+        let cfg1 = "$xdg1/bloody-stoop"
+        std.sys.Fs.create_dir_mode(xdg1, 448u32)?
+        std.sys.Fs.create_dir_mode(cfg1, 448u32)?
+        let body = std.bytes.Bytes.new()
+        body.push_str("BLOODY_STOOP_PROVIDER=deepseek\n")
+        write_file_mode_custom("$cfg1/.env", 420u32, body.view_of())?
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", xdg1)
+        let save_res = try ConfigStore.save_provider(make_sample_save_req("m1", "sk-1"))
+        assert save_res is .Err(.InsecurePath)
+
+        // 2. Hardlinked .env must fail load_config with InsecurePath
+        let xdg2 = "$root/xdg2"
+        let cfg2 = "$xdg2/bloody-stoop"
+        std.sys.Fs.create_dir_mode(xdg2, 448u32)?
+        std.sys.Fs.create_dir_mode(cfg2, 448u32)?
+        write_file_mode_600("$cfg2/.env", body.view_of())?
+        std.sys.Fs.link_os(std.path.OsPath.from_str("$cfg2/.env"), std.path.OsPath.from_str("$root/hl.env"))?
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", xdg2)
+        let load_hl = try ConfigStore.load_config()
+        assert load_hl is .Err(.InsecurePath)
+
+        // 3. Symlink ancestor even when target dir does not exist must fail load_config with InsecurePath
+        let xdg3 = "$root/xdg3-link"
+        std.sys.Fs.symlink("$root/nonexistent-dir", xdg3)?
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", xdg3)
+        let load_sym = try ConfigStore.load_config()
+        assert load_sym is .Err(.InsecurePath)
+    }
+}

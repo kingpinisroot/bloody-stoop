@@ -1,0 +1,201 @@
+namespace bloody_stoop_gui
+
+// Tests #19, #20, #21 from ETAPPE2_GUI_BLUEPRINT.md §5.3 + blood-red WCAG contrast verification.
+
+priv fn color_eq_tol(a: ui.Color, b: ui.Color) -> bool {
+    std.f32.abs(a.r - b.r) < 0.002 &&
+        std.f32.abs(a.g - b.g) < 0.002 &&
+        std.f32.abs(a.b - b.b) < 0.002
+}
+
+test "orb_mood_gradients_and_icons_table" {
+    let idle = mood_spec(.Idle)
+    assert color_eq_tol(idle.light, ui.Color.srgb(255u8, 102u8, 122u8, 1.0))
+    assert color_eq_tol(idle.dark, ui.Color.srgb(158u8, 21u8, 41u8, 1.0))
+    assert std.f32.abs(idle.glow - 0.45) < 0.001
+    assert idle.icon == .Mic
+
+    let listen = mood_spec(.Listening)
+    assert color_eq_tol(listen.light, ui.Color.srgb(255u8, 158u8, 172u8, 1.0))
+    assert color_eq_tol(listen.dark, ui.Color.srgb(201u8, 31u8, 42u8, 1.0))
+    assert std.f32.abs(listen.glow - 1.0) < 0.001
+    assert listen.icon == .Mic
+
+    let speak = mood_spec(.Speaking)
+    assert color_eq_tol(speak.light, ui.Color.srgb(255u8, 158u8, 172u8, 1.0))
+    assert color_eq_tol(speak.dark, ui.Color.srgb(201u8, 31u8, 42u8, 1.0))
+    assert std.f32.abs(speak.glow - 1.0) < 0.001
+    assert speak.icon == .Wave
+
+    let think = mood_spec(.Thinking)
+    assert color_eq_tol(think.light, ui.Color.srgb(230u8, 86u8, 118u8, 1.0))
+    assert color_eq_tol(think.dark, ui.Color.srgb(122u8, 16u8, 38u8, 1.0))
+    assert std.f32.abs(think.glow - 1.0) < 0.001
+    assert think.icon == .Dots
+
+    let act = mood_spec(.Acting)
+    assert color_eq_tol(act.light, ui.Color.srgb(255u8, 128u8, 148u8, 1.0))
+    assert color_eq_tol(act.dark, ui.Color.srgb(176u8, 24u8, 52u8, 1.0))
+    assert std.f32.abs(act.glow - 1.0) < 0.001
+    assert act.icon == .Pointer
+
+    let ask = mood_spec(.Asking)
+    assert color_eq_tol(ask.light, ui.Color.srgb(245u8, 180u8, 84u8, 1.0))
+    assert color_eq_tol(ask.dark, ui.Color.srgb(168u8, 102u8, 30u8, 1.0))
+    assert std.f32.abs(ask.glow - 1.0) < 0.001
+    assert ask.icon == .Question
+
+    let paused = mood_spec(.Paused)
+    assert color_eq_tol(paused.light, ui.Color.srgb(188u8, 160u8, 168u8, 1.0))
+    assert color_eq_tol(paused.dark, ui.Color.srgb(120u8, 32u8, 48u8, 1.0))
+    assert std.f32.abs(paused.glow - 0.45) < 0.001
+    assert paused.icon == .Pause
+
+    let locked = mood_spec(.Locked)
+    assert color_eq_tol(locked.light, ui.Color.srgb(255u8, 110u8, 115u8, 1.0))
+    assert color_eq_tol(locked.dark, ui.Color.srgb(201u8, 31u8, 42u8, 1.0))
+    assert std.f32.abs(locked.glow - 0.6) < 0.001
+    assert locked.icon == .Lock
+
+    let off = mood_spec(.Offline)
+    assert color_eq_tol(off.light, color_muted())
+    assert color_eq_tol(off.dark, color_hover())
+    assert std.f32.abs(off.glow) < 0.001
+    assert off.icon == .Mic
+}
+
+test "orb_still_while_acting_is_invariant" {
+    provide { bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, ModelBackend.Stub, VoiceBackend.Stub, ConfigStore.Fs } {
+        let s = AppState {}
+        let cmds = ui.Cmds.new<Msg>()
+        on(mut s, .BackendReady { ready: true }, mut cmds)
+        on(mut s, .AgentStarted, mut cmds)
+
+        assert s.mood() == .Acting
+        assert s.orb.still
+        assert !s.orb.is_moving()
+
+        // Ticking while still must not advance time or schedule frames
+        let t_before = s.orb.time
+        let cmds2 = ui.Cmds.new<Msg>()
+        on(mut s, .Tick { now_ns: 100_000_000u64 }, mut cmds2)
+        assert s.orb.time == t_before
+        assert cmds2.is_empty()
+
+        // Two headless draws at different timestamps produce identical FakeShell counters
+        let scene = ui.Scene.open<Msg>(1024u64, 400.0, 700.0)
+        let sh1 = ui.FakeShell {}
+        let sh2 = ui.FakeShell {}
+        let _ = scene.step_with(s, mut sh1, ui.OutlineText {}, draw)
+        scene.invalidate()
+        let _ = scene.step_with(s, mut sh2, ui.OutlineText {}, draw)
+        assert sh1.quads > 0u64
+        assert sh1.quads == sh2.quads
+        assert sh1.strokes == sh2.strokes
+        assert sh1.runs == sh2.runs
+    }
+}
+
+test "orb_idle_zero_frames_and_moving_schedules_ticks" {
+    provide { bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, ModelBackend.Stub, VoiceBackend.Stub, ConfigStore.Fs } {
+        let s = AppState {}
+        let cmds = ui.Cmds.new<Msg>()
+        on(mut s, .BackendReady { ready: true }, mut cmds)
+        assert s.mood() == .Idle
+        assert s.orb.is_settled()
+        assert !s.orb.is_moving()
+        assert cmds.is_empty()
+
+        // Paused and Locked settled also schedule zero ticks
+        on(mut s, .AgentPending, mut cmds)
+        on(mut s, .Pause { paused: true }, mut cmds)
+        s.orb.snap_settled()
+        s.orb_tick_scheduled = false
+        let cmds_p = ui.Cmds.new<Msg>()
+        on(mut s, .Tick { now_ns: 16_000_000u64 }, mut cmds_p)
+        assert cmds_p.is_empty()
+
+        // Back to Idle, then Listening -> schedules OrbFrame tick!
+        on(mut s, .AgentFinished, mut cmds)
+        s.orb.snap_settled()
+        s.orb_tick_scheduled = false
+        let cmds_l = ui.Cmds.new<Msg>()
+        on(mut s, .ListeningChanged { listening: true }, mut cmds_l)
+        assert s.mood() == .Listening
+        assert s.orb.is_moving()
+        assert !cmds_l.is_empty()
+
+        // Loudness settles back to 0 when listening stops and ticks run
+        on(mut s, .Loudness { level: 0.8 }, mut cmds_l)
+        on(mut s, .ListeningChanged { listening: false }, mut cmds_l)
+        on(mut s, .Loudness { level: 0.0 }, mut cmds_l)
+        for step in 1u64..80u64 {
+            let c = ui.Cmds.new<Msg>()
+            on(mut s, .Tick { now_ns: step * 25_000_000u64 }, mut c)
+        }
+        assert s.orb.is_settled()
+        assert !s.orb.is_moving()
+    }
+}
+
+test "blood_red_palette_wcag_contrast_pairs" {
+    assert contrast_ratio(color_text(), color_base()) >= 4.5
+    assert contrast_ratio(color_text(), color_surface()) >= 4.5
+    assert contrast_ratio(color_text(), color_raised()) >= 4.5
+    assert contrast_ratio(color_text(), color_hover()) >= 4.5
+    assert contrast_ratio(color_muted(), color_base()) >= 4.5
+    assert contrast_ratio(color_muted(), color_surface()) >= 4.5
+    assert contrast_ratio(color_danger_text(), color_base()) >= 4.5
+    assert contrast_ratio(color_danger_text(), color_surface()) >= 4.5
+    assert contrast_ratio(color_danger_text(), color_raised()) >= 4.5
+    assert contrast_ratio(color_green(), color_surface()) >= 4.5
+    assert contrast_ratio(color_amber(), color_surface()) >= 4.5
+    assert contrast_ratio(color_white(), color_danger()) >= 4.5
+}
+
+test "g5_12_still_acting_orb_ignores_loudness" {
+    provide { bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, ModelBackend.Stub, VoiceBackend.Stub, ConfigStore.Fs } {
+        let s = AppState {}
+        let cmds = ui.Cmds.new<Msg>()
+        on(mut s, .BackendReady { ready: true }, mut cmds)
+        on(mut s, .AgentStarted, mut cmds)
+        assert s.mood() == .Acting
+        assert s.orb.still
+
+        let bounds = ui.Rect.new(0.0, 0.0, 360.0, 136.0)
+        let c1 = ui.canvas.Ctx.new(bounds, 0u64)
+        paint_orb_back(s.orb, mut c1, ui.Time { ns: 0u64 })
+        let f1 = ui.canvas.Ctx.new(bounds, 0u64)
+        paint_orb_front(s.orb, mut f1, ui.Time { ns: 0u64 })
+
+        let lv_before = s.orb.level
+        let loud_before = s.orb.loudness
+        on(mut s, .Loudness { level: 0.9 }, mut cmds)
+        assert s.orb.level == lv_before
+        assert s.orb.loudness == loud_before
+
+        let c2 = ui.canvas.Ctx.new(bounds, 0u64)
+        paint_orb_back(s.orb, mut c2, ui.Time { ns: 0u64 })
+        let f2 = ui.canvas.Ctx.new(bounds, 0u64)
+        paint_orb_front(s.orb, mut f2, ui.Time { ns: 0u64 })
+        assert c1.tri_len() == c2.tri_len() && c1.len() == c2.len()
+        assert f1.tri_len() == f2.tri_len() && f1.len() == f2.len()
+    }
+}
+
+test "g5_v1_orb_zero_dropped_primitives_all_moods" {
+    let moods: [Mood; 9] = [.Offline, .Idle, .Listening, .Thinking, .Acting, .Asking, .Paused, .Speaking, .Locked]
+    let bounds = ui.Rect.new(0.0, 0.0, 360.0, 136.0)
+    for i in 0u64..9u64 {
+        let o = OrbState.new(moods[i])
+        o.set_loudness(0.75)
+        let back = ui.canvas.Ctx.new(bounds, 0u64)
+        paint_orb_back(o, mut back, ui.Time { ns: 0u64 })
+        assert back.dropped() == 0u64
+
+        let front = ui.canvas.Ctx.new(bounds, 0u64)
+        paint_orb_front(o, mut front, ui.Time { ns: 0u64 })
+        assert front.dropped() == 0u64
+        assert front.tri_len() >= 56u64
+    }
+}

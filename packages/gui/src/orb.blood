@@ -1,0 +1,535 @@
+namespace bloody_stoop_gui
+
+// Crimson Canvas Orb — geometry, mood gradients, wave/ring/arc/breath physics, and 7 vector icons.
+// Respects ui.canvas.CTX_TRIS (128) strictly: zero dropped triangles in every mood.
+
+pub const ORB_RADIUS: f32 = 46.0
+pub const ORB_SETTLE: f32 = 0.07
+priv const TAU: f32 = 6.283_185_5
+
+@derive(Copy, Eq, Show)
+pub enum Mood {
+    Offline,
+    Idle,
+    Listening,
+    Thinking,
+    Acting,
+    Asking,
+    Paused,
+    Speaking,
+    Locked,
+}
+
+@derive(Copy, Eq, Show)
+pub enum OrbIcon {
+    Mic,
+    Dots,
+    Pointer,
+    Question,
+    Pause,
+    Wave,
+    Lock,
+}
+
+@derive(Copy)
+pub struct OrbSpec {
+    light: ui.Color,
+    dark: ui.Color,
+    glow: f32,
+    icon: OrbIcon,
+}
+
+pub fn mood_spec(m: Mood) -> OrbSpec {
+    match m {
+        .Idle => OrbSpec {
+            light: ui.Color.srgb(255u8, 102u8, 122u8, 1.0),
+            dark: ui.Color.srgb(158u8, 21u8, 41u8, 1.0),
+            glow: 0.45,
+            icon: .Mic,
+        },
+        .Listening => OrbSpec {
+            light: ui.Color.srgb(255u8, 158u8, 172u8, 1.0),
+            dark: ui.Color.srgb(201u8, 31u8, 42u8, 1.0),
+            glow: 1.0,
+            icon: .Mic,
+        },
+        .Speaking => OrbSpec {
+            light: ui.Color.srgb(255u8, 158u8, 172u8, 1.0),
+            dark: ui.Color.srgb(201u8, 31u8, 42u8, 1.0),
+            glow: 1.0,
+            icon: .Wave,
+        },
+        .Thinking => OrbSpec {
+            light: ui.Color.srgb(230u8, 86u8, 118u8, 1.0),
+            dark: ui.Color.srgb(122u8, 16u8, 38u8, 1.0),
+            glow: 1.0,
+            icon: .Dots,
+        },
+        .Acting => OrbSpec {
+            light: ui.Color.srgb(255u8, 128u8, 148u8, 1.0),
+            dark: ui.Color.srgb(176u8, 24u8, 52u8, 1.0),
+            glow: 1.0,
+            icon: .Pointer,
+        },
+        .Asking => OrbSpec {
+            light: ui.Color.srgb(245u8, 180u8, 84u8, 1.0),
+            dark: ui.Color.srgb(168u8, 102u8, 30u8, 1.0),
+            glow: 1.0,
+            icon: .Question,
+        },
+        .Paused => OrbSpec {
+            light: ui.Color.srgb(188u8, 160u8, 168u8, 1.0),
+            dark: ui.Color.srgb(120u8, 32u8, 48u8, 1.0),
+            glow: 0.45,
+            icon: .Pause,
+        },
+        .Locked => OrbSpec {
+            light: ui.Color.srgb(255u8, 110u8, 115u8, 1.0),
+            dark: ui.Color.srgb(201u8, 31u8, 42u8, 1.0),
+            glow: 0.6,
+            icon: .Lock,
+        },
+        .Offline => OrbSpec {
+            light: color_muted(),
+            dark: color_hover(),
+            glow: 0.0,
+            icon: .Mic,
+        },
+    }
+}
+
+pub fn Mood.moves(m: Mood) -> bool {
+    match m {
+        .Offline | .Idle | .Paused | .Locked => false,
+        .Listening | .Thinking | .Acting | .Asking | .Speaking => true,
+    }
+}
+
+pub fn Mood.activity(m: Mood) -> str {
+    match m {
+        .Listening => "Listening",
+        .Acting => "Working",
+        .Thinking => "Thinking",
+        .Speaking => "Speaking",
+        .Asking => "Confirm",
+        .Paused => "Paused",
+        .Offline | .Idle | .Locked => "",
+    }
+}
+
+pub fn Mood.title(m: Mood) -> str {
+    let act = m.activity()
+    if !act.is_empty() {
+        return act
+    }
+    match m {
+        .Offline => "Offline",
+        .Idle => "Ready",
+        .Locked => "Locked",
+        _ => act,
+    }
+}
+
+pub fn Mood.tone(m: Mood) -> ui.Color {
+    match m {
+        .Asking => color_amber(),
+        .Locked => color_danger_text(),
+        _ => color_text(),
+    }
+}
+
+pub fn Mood.icon(m: Mood) -> OrbIcon {
+    mood_spec(m).icon
+}
+
+@derive(Copy)
+pub struct OrbState {
+    mood: Mood = .Offline,
+    light: ui.Color = ui.Color.from_rgb(0xbca0a8u32, 1.0),
+    dark: ui.Color = ui.Color.from_rgb(0x462530u32, 1.0),
+    glow: f32 = 0.0,
+    level: f32 = 0.0,
+    loudness: f32 = 0.0,
+    time: f32 = 0.0,
+    calm: bool = false,
+    still: bool = false,
+}
+
+pub fn OrbState.new(m: Mood) -> OrbState {
+    let sp = mood_spec(m)
+    OrbState {
+        mood: m,
+        light: sp.light,
+        dark: sp.dark,
+        glow: sp.glow,
+        level: 0.0,
+        loudness: 0.0,
+        time: 0.0,
+        calm: false,
+        still: false,
+    }
+}
+
+priv fn f32_close(a: f32, b: f32) -> bool {
+    std.f32.abs(a - b) < 0.004
+}
+
+priv fn color_close(a: ui.Color, b: ui.Color) -> bool {
+    f32_close(a.r, b.r) && f32_close(a.g, b.g) && f32_close(a.b, b.b)
+}
+
+priv fn near_f32(from: f32, to: f32, rest: f32) -> f32 {
+    if std.f32.abs(from - to) < 0.004 { to } else { to + (from - to) * rest }
+}
+
+priv fn near_color(from: ui.Color, to: ui.Color, rest: f32) -> ui.Color {
+    if color_close(from, to) { to }
+    else { ui.Color.mix_srgb(to, from, rest) }
+}
+
+pub fn OrbState.snap_settled(mut o: OrbState) {
+    let sp = mood_spec(o.mood)
+    o.light = sp.light
+    o.dark = sp.dark
+    o.glow = sp.glow
+    o.level = if o.still { 0.0 } else { o.loudness }
+}
+
+pub fn OrbState.is_settled(o: OrbState) -> bool {
+    let sp = mood_spec(o.mood)
+    let target_level = if o.still { 0.0 } else { o.loudness }
+    color_close(o.light, sp.light) &&
+        color_close(o.dark, sp.dark) &&
+        f32_close(o.glow, sp.glow) &&
+        f32_close(o.level, target_level)
+}
+
+pub fn OrbState.is_moving(o: OrbState) -> bool {
+    !o.calm && !o.still && (o.mood.moves() || !o.is_settled())
+}
+
+pub fn OrbState.set_mood(mut o: OrbState, m: Mood) {
+    o.mood = m
+    if o.still || o.calm {
+        o.snap_settled()
+    }
+}
+
+pub fn OrbState.set_still(mut o: OrbState, still: bool) {
+    o.still = still
+    if still {
+        o.loudness = 0.0
+        o.level = 0.0
+        o.snap_settled()
+    }
+}
+
+pub fn OrbState.set_calm(mut o: OrbState, calm: bool) {
+    o.calm = calm
+    if calm {
+        o.snap_settled()
+    }
+}
+
+pub fn OrbState.set_loudness(mut o: OrbState, lv: f32) {
+    // Freeze ALL rendered fields while still (e.g. Acting) so screenshots never drift.
+    if o.still {
+        return
+    }
+    o.loudness = std.f32.clamp(lv, 0.0, 1.0)
+    if o.calm {
+        o.level = o.loudness
+    }
+}
+
+pub fn OrbState.tick(mut o: OrbState, dt: f32) {
+    if o.still || o.calm || dt <= 0.0 {
+        return
+    }
+    let clamped = std.f32.clamp(dt, 0.0, 0.25)
+    let rest = std.f32.pow(0.5, clamped / ORB_SETTLE)
+    let sp = mood_spec(o.mood)
+    o.light = near_color(o.light, sp.light, rest)
+    o.dark = near_color(o.dark, sp.dark, rest)
+    o.glow = near_f32(o.glow, sp.glow, rest)
+    o.level = near_f32(o.level, o.loudness, rest)
+    if o.mood.moves() {
+        o.time = o.time + clamped
+    }
+}
+
+pub fn orb_hit_test(x: f32, y: f32, cx: f32, cy: f32) -> bool {
+    let dx = x - cx
+    let dy = y - cy
+    let hit_r = ORB_RADIUS + 8.0
+    dx * dx + dy * dy <= hit_r * hit_r
+}
+
+priv fn pt(x: f32, y: f32) -> ui.canvas.Pt {
+    ui.canvas.Pt { x: x, y: y }
+}
+
+priv fn grid_pt(cx: f32, cy: f32, scale: f32, gx: f32, gy: f32) -> ui.canvas.Pt {
+    pt(cx + (gx - 12.0) * scale, cy + (gy - 12.0) * scale)
+}
+
+priv fn fill_disc(mut c: ui.canvas.Ctx, cx: f32, cy: f32, r: f32, segs: u64, ink: ui.Color) {
+    if r <= 0.0 || ink.a <= 0.0005 { return }
+    let center = pt(cx, cy)
+    let n_f = segs.to_f32()
+    let prev = pt(cx + r, cy)
+    for i in 1u64..=segs {
+        let a = (i.to_f32() / n_f) * TAU
+        let cur = pt(cx + r * std.f32.cos(a), cy + r * std.f32.sin(a))
+        c.tri_solid(center, prev, cur, ink, 0u32)
+        prev = cur
+    }
+}
+
+priv fn fill_radial_glow(mut c: ui.canvas.Ctx, cx: f32, cy: f32, r: f32, segs: u64, inner: ui.Color, outer: ui.Color) {
+    if r <= 0.0 || (inner.a <= 0.0005 && outer.a <= 0.0005) { return }
+    let center = pt(cx, cy)
+    let n_f = segs.to_f32()
+    let prev = pt(cx + r, cy)
+    for i in 1u64..=segs {
+        let a = (i.to_f32() / n_f) * TAU
+        let cur = pt(cx + r * std.f32.cos(a), cy + r * std.f32.sin(a))
+        c.tri(center, prev, cur, inner, outer, outer, 0u32)
+        prev = cur
+    }
+}
+
+priv fn fill_rect_box(mut c: ui.canvas.Ctx, x0: f32, y0: f32, x1: f32, y1: f32, ink: ui.Color) {
+    let a = pt(x0, y0)
+    let b = pt(x1, y0)
+    let p = pt(x1, y1)
+    let d = pt(x0, y1)
+    c.tri_solid(a, b, p, ink, 0u32)
+    c.tri_solid(a, p, d, ink, 0u32)
+}
+
+priv fn fill_round_rect(mut c: ui.canvas.Ctx, cx: f32, cy: f32, scale: f32, gx: f32, gy: f32, gw: f32, gh: f32, gr: f32, ink: ui.Color) {
+    let x0 = cx + (gx - 12.0) * scale
+    let y0 = cy + (gy - 12.0) * scale
+    let w = gw * scale
+    let h = gh * scale
+    let r = std.f32.min(gr * scale, std.f32.min(w * 0.5, h * 0.5))
+    fill_rect_box(mut c, x0 + r, y0, x0 + w - r, y0 + h, ink)
+    fill_rect_box(mut c, x0, y0 + r, x0 + w, y0 + h - r, ink)
+    if r > 0.25 {
+        fill_disc(mut c, x0 + r, y0 + r, r, 6u64, ink)
+        fill_disc(mut c, x0 + w - r, y0 + r, r, 6u64, ink)
+        fill_disc(mut c, x0 + r, y0 + h - r, r, 6u64, ink)
+        fill_disc(mut c, x0 + w - r, y0 + h - r, r, 6u64, ink)
+    }
+}
+
+priv fn fill_gradient_disc(mut c: ui.canvas.Ctx, cx: f32, cy: f32, r: f32, segs: u64, light: ui.Color, dark: ui.Color) {
+    let center = pt(cx, cy)
+    let mid = ui.Color.mix_srgb(light, dark, 0.5)
+    // Diagonal lighting axis from top-left (-0.7R, -0.8R) to bottom-right (+0.7R, +0.8R).
+    let ax = 0.7
+    let ay = 0.8
+    let denom = 2.0 * (ax * ax + ay * ay)
+    let n_f = segs.to_f32()
+    let prev_x = 1.0f32
+    let prev_y = 0.0f32
+    let prev_t = std.f32.clamp((prev_x * ax + prev_y * ay) / denom + 0.5, 0.0, 1.0)
+    let prev_p = pt(cx + r, cy)
+    let prev_c = ui.Color.mix_srgb(light, dark, prev_t)
+    for i in 1u64..=segs {
+        let a = (i.to_f32() / n_f) * TAU
+        let ux = std.f32.cos(a)
+        let uy = std.f32.sin(a)
+        let cur_p = pt(cx + r * ux, cy + r * uy)
+        let cur_t = std.f32.clamp((ux * ax + uy * ay) / denom + 0.5, 0.0, 1.0)
+        let cur_c = ui.Color.mix_srgb(light, dark, cur_t)
+        c.tri(center, prev_p, cur_p, mid, prev_c, cur_c, 0u32)
+        prev_p = cur_p
+        prev_c = cur_c
+    }
+}
+
+priv fn fill_wave_lobe(mut c: ui.canvas.Ctx, cx: f32, cy: f32, time: f32, swing: f32, turn: f32, segs: u64, ink: ui.Color) {
+    let center = pt(cx, cy)
+    let n_f = segs.to_f32()
+    let r0 = ORB_RADIUS + 3.0 + swing * 0.6 +
+        swing * 0.5 * (0.55 * std.f32.sin(2.6 * time + turn) + 0.45 * std.f32.sin(-3.7 * time + turn))
+    let prev = pt(cx + r0, cy)
+    for i in 1u64..=segs {
+        let theta = (i.to_f32() / n_f) * TAU
+        let wave = 0.55 * std.f32.sin(3.0 * theta + 2.6 * time + turn) +
+            0.45 * std.f32.sin(5.0 * theta - 3.7 * time + turn)
+        let rad = ORB_RADIUS + 3.0 + swing * 0.6 + swing * 0.5 * wave
+        let cur = pt(cx + rad * std.f32.cos(theta), cy + rad * std.f32.sin(theta))
+        c.tri_solid(center, prev, cur, ink, 0u32)
+        prev = cur
+    }
+}
+
+priv fn paint_icon(mut c: ui.canvas.Ctx, icon: OrbIcon, cx: f32, cy: f32, time: f32, still: bool, alpha: f32) {
+    let size: f32 = 34.0
+    let scale = size / 24.0
+    let ink = color_white().with_alpha(alpha)
+    let st = ui.canvas.StrokeStyle { width: 2.0 * scale, ink: ink, caps: ui.CAP_ROUND }
+    match icon {
+        .Mic => {
+            // Mathematically exact 6x13 rounded capsule (radius 3) in a single round-capped stroke.
+            let cap_st = ui.canvas.StrokeStyle { width: 6.0 * scale, ink: ink, caps: ui.CAP_ROUND }
+            c.line(grid_pt(cx, cy, scale, 12.0, 5.0), grid_pt(cx, cy, scale, 12.0, 11.5), cap_st)
+            c.arc(grid_pt(cx, cy, scale, 12.0, 11.0), 7.0 * scale, 0.0, std.f32.PI, st)
+            c.line(grid_pt(cx, cy, scale, 12.0, 18.0), grid_pt(cx, cy, scale, 12.0, 22.0), st)
+        },
+        .Dots => {
+            let xs: [f32; 3] = [5.0, 12.0, 19.0]
+            for i in 0u64..3u64 {
+                let bounce = if still { 0.0f32 } else { std.f32.max(std.f32.sin(5.0 * time - 0.9 * i.to_f32()), 0.0) * 2.5 }
+                let p = grid_pt(cx, cy, scale, xs[i], 12.0 - bounce)
+                fill_disc(mut c, p.x, p.y, 2.0 * scale, 12u64, ink)
+            }
+        },
+        .Pointer => {
+            let p0 = grid_pt(cx, cy, scale, 5.0, 3.0)
+            let p1 = grid_pt(cx, cy, scale, 19.5, 11.0)
+            let p2 = grid_pt(cx, cy, scale, 12.6, 12.9)
+            let p3 = grid_pt(cx, cy, scale, 9.2, 19.5)
+            c.tri_solid(p0, p1, p2, ink, 0u32)
+            c.tri_solid(p0, p2, p3, ink, 0u32)
+            c.line(p0, p1, st)
+            c.line(p1, p2, st)
+            c.line(p2, p3, st)
+            c.line(p3, p0, st)
+        },
+        .Question => {
+            let a0 = -170.0 * std.f32.PI / 180.0
+            let a1 = 60.0 * std.f32.PI / 180.0
+            c.arc(grid_pt(cx, cy, scale, 12.0, 8.0), 4.0 * scale, a0, a1, st)
+            let q0 = grid_pt(cx, cy, scale, 14.0, 11.46)
+            let q1 = grid_pt(cx, cy, scale, 12.0, 13.2)
+            let q2 = grid_pt(cx, cy, scale, 12.0, 15.0)
+            c.line(q0, q1, st)
+            c.line(q1, q2, st)
+            let dot = grid_pt(cx, cy, scale, 12.0, 19.5)
+            fill_disc(mut c, dot.x, dot.y, 1.5 * scale, 12u64, ink)
+        },
+        .Pause => {
+            let bar_st = ui.canvas.StrokeStyle { width: 4.0 * scale, ink: ink, caps: ui.CAP_ROUND }
+            c.line(grid_pt(cx, cy, scale, 8.0, 7.0), grid_pt(cx, cy, scale, 8.0, 17.0), bar_st)
+            c.line(grid_pt(cx, cy, scale, 16.0, 7.0), grid_pt(cx, cy, scale, 16.0, 17.0), bar_st)
+        },
+        .Wave => {
+            let xs: [f32; 5] = [4.0, 8.0, 12.0, 16.0, 20.0]
+            let hs: [f32; 5] = [2.0, 6.0, 9.0, 6.0, 2.0]
+            for i in 0u64..5u64 {
+                c.line(
+                    grid_pt(cx, cy, scale, xs[i], 12.0 - hs[i]),
+                    grid_pt(cx, cy, scale, xs[i], 12.0 + hs[i]),
+                    st,
+                )
+            }
+        },
+        .Lock => {
+            fill_round_rect(mut c, cx, cy, scale, 4.0, 11.0, 16.0, 10.0, 2.5, ink)
+            c.arc(grid_pt(cx, cy, scale, 12.0, 7.5), 4.5 * scale, std.f32.PI, TAU, st)
+            c.line(grid_pt(cx, cy, scale, 7.5, 7.5), grid_pt(cx, cy, scale, 7.5, 11.0), st)
+            c.line(grid_pt(cx, cy, scale, 16.5, 7.5), grid_pt(cx, cy, scale, 16.5, 11.0), st)
+        },
+    }
+}
+
+priv fn fract_f32(x: f32) -> f32 {
+    x - std.f32.floor(x)
+}
+
+// Back canvas layer: radial crimson glow, Acting rings, and voice wave lobes (<= 116 tris <= CTX_TRIS 128).
+pub fn paint_orb_back(o: OrbState, mut c: ui.canvas.Ctx, _t: ui.Time) {
+    let cx = c.bounds.x + c.bounds.w * 0.5
+    let cy = c.bounds.y + c.bounds.h * 0.5
+    let eff_level = if o.still { 0.0f32 } else { o.level }
+    let breath = if o.mood.moves() && !o.still && !o.calm {
+        1.0 + 0.05 * std.f32.sin(o.time * 2.2)
+    } else {
+        1.0
+    }
+
+    // 1. Smooth two-stage radial glow (52 tris total vs 768 previously)
+    if o.glow > 0.001 {
+        let reach = ORB_RADIUS * (0.68 + 0.24 * eff_level) * breath
+        fill_radial_glow(
+            mut c,
+            cx,
+            cy,
+            ORB_RADIUS + reach,
+            32u64,
+            o.dark.with_alpha(0.55 * o.glow),
+            o.dark.with_alpha(0.0),
+        )
+        fill_radial_glow(
+            mut c,
+            cx,
+            cy,
+            ORB_RADIUS * 1.26,
+            20u64,
+            o.light.with_alpha(0.24 * o.glow),
+            o.light.with_alpha(0.0),
+        )
+    }
+
+    // 2. Acting rings (2 expanding stroked rings, 0 tris)
+    if o.mood == .Acting {
+        for ring in 0u64..2u64 {
+            let age = fract_f32(o.time / 1.6 + ring.to_f32() * 0.5)
+            let rad = ORB_RADIUS + 30.0 * age
+            let alpha = 0.45 * (1.0 - age)
+            let st = ui.canvas.StrokeStyle { width: 2.0, ink: o.light.with_alpha(alpha), caps: ui.CAP_ROUND }
+            c.arc(pt(cx, cy), rad, 0.0, TAU, st)
+        }
+    }
+
+    // 3. Wave lobes (Listening, Speaking, Asking — 2 * 32 = 64 tris -> total max 116 <= 128)
+    if o.mood == .Listening || o.mood == .Speaking || o.mood == .Asking {
+        let voice = if o.mood == .Speaking {
+            0.3 + 0.2 * std.f32.sin(7.0 * o.time) * std.f32.cos(2.3 * o.time)
+        } else {
+            eff_level
+        }
+        let swing = 2.5 + 14.0 * voice
+        fill_wave_lobe(mut c, cx, cy, o.time, swing, 0.0, 32u64, o.light.with_alpha(0.30))
+        fill_wave_lobe(mut c, cx, cy, o.time, swing, 2.1, 32u64, o.light.with_alpha(0.18))
+    }
+}
+
+// Front canvas layer: diagonal-gradient crimson body disc, specular sheen, Thinking arcs, vector icon (<= 116 tris <= CTX_TRIS 128).
+pub fn paint_orb_front(o: OrbState, mut c: ui.canvas.Ctx, _t: ui.Time) {
+    let cx = c.bounds.x + c.bounds.w * 0.5
+    let cy = c.bounds.y + c.bounds.h * 0.5
+
+    // 4. Body disc with vivid diagonal gradient (56 tris)
+    fill_gradient_disc(mut c, cx, cy, ORB_RADIUS, 56u64, o.light, o.dark)
+
+    // 5. Smooth radial specular highlight on top-left (20 tris)
+    let hx = cx - 0.28 * ORB_RADIUS
+    let hy = cy - 0.34 * ORB_RADIUS
+    fill_radial_glow(
+        mut c,
+        hx,
+        hy,
+        ORB_RADIUS * 0.56,
+        20u64,
+        color_white().with_alpha(0.28),
+        color_white().with_alpha(0.0),
+    )
+
+    // 6. Thinking arcs: 3 rotating stroked arcs (0 tris)
+    if o.mood == .Thinking {
+        let st = ui.canvas.StrokeStyle { width: 3.0, ink: o.light.with_alpha(0.8), caps: ui.CAP_ROUND }
+        for arm in 0u64..3u64 {
+            let start = 3.0 * o.time + arm.to_f32() * (TAU / 3.0)
+            c.arc(pt(cx, cy), ORB_RADIUS + 9.0, start, start + 1.0, st)
+        }
+    }
+
+    // 7. Center vector icon (<= 36 tris -> total max 112 <= 128)
+    let icon_alpha = if o.mood == .Offline { 0.6 } else { 0.96 }
+    paint_icon(mut c, o.mood.icon(), cx, cy, o.time, o.still || o.calm, icon_alpha)
+}

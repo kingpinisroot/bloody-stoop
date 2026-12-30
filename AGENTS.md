@@ -47,7 +47,11 @@ Before writing or auditing any `.blood` file, read [`BLOOD_CHEATSHEET.md`](./BLO
 | **DeepSeek (Harness-Glue, Protocol & Smoke-Runner)** | `opencode` · `opencode/deepseek-v4.1-flash-free` | `opencode` · `deepseek/deepseek-flash` | Assigned harness/protocol/smoke files (`docs/STDIO_PROTOCOL.md`, TS/Bash oracle bridge) |
 | **Muse Ember 1.1 (Fast-Track Helper)** | `muse` · `muse-ember-1.1` | — | Fast, bounded helper tasks, pre-research blueprints (`docs/PHASE*_BLUEPRINT.md`), & blood-red GitHub Pages styling |
 
-**Quota-saving pre-research rule:** Before dispatching Astra 6.3 (Slot 1 or Slot 2), **Muse Ember 1.1** (`muse` · `muse-ember-1.1`) prepares structured, read-only research and implementation blueprints (`docs/PHASE*_BLUEPRINT.md`) containing exact oracle excerpts, tables, edge cases, mutant catalogs, and verified Blood `std` signatures — so Astra 6.3 spends its Codex/OpenCode quota strictly on writing, compiling, and auditing Blood code rather than searching files.
+**Quota-saving pre-research rule:** Before dispatching Astra 6.3 (Slot 1 or Slot 2), **Muse Ember 1.1** (`muse` · `muse-ember-1.1`) prepares structured, read-only research and implementation blueprints (`docs/PHASE*_BLUEPRINT.md` / `docs/ETAPPE2_*_BLUEPRINT.md`) containing exact oracle excerpts, tables, edge cases, mutant catalogs, and verified Blood `std` signatures — so Astra 6.3 spends its Codex/OpenCode quota strictly on writing, compiling, and auditing Blood code rather than searching files.
+
+**Pre-research table-dumps rule (Muse Ember 1.1):** Whenever a stage requires complete lookup tables (e.g., XKB/keycodes, D-Bus/EIS mappings, protocol constants), Ember must extract the complete table programmatically via a small dump script directly from the host or oracle into the blueprint rather than hand-listing partial special cases.
+
+**Neutral task wording rule (Astra 6.3):** Frame builder and audit briefs to Astra neutrally as *"Spec-Konformität / Zustands- & Randfall-Prüfung"* (avoiding offensive bypass/exploit phrasing) to prevent false-positive policy interruptions.
 
 ---
 

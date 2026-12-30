@@ -1,0 +1,12 @@
+Package {
+    name: "bloody_stoop_gui"
+    entry: "bloody_stoop_gui.main"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "bloody_stoop", source: .Path { path: "../.." }, caps: [.Stdio] }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+        Dep { name: "ui.tokens", source: .Blood }
+    ]
+    test_caps: [.Stdio, .Fs, .Env]
+}

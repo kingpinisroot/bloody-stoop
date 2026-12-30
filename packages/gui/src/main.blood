@@ -1,0 +1,303 @@
+namespace bloody_stoop_gui
+
+// Native Blood-Red Control Center entry point (400x700).
+// Never provides a weaker HardGuard layer — bloody_stoop.HardGuard resolves to HardGuard.Strict.
+
+pub enum CliAction {
+    RunGui,
+    Preview { path: str },
+    UsageError { message: str },
+}
+
+priv fn validate_preview_path(path: str) -> bool {
+    if path.is_empty() {
+        return false
+    }
+    for i in 0u64..path.len() {
+        let b = path.byte(i)
+        if b <= 31u8 || b == 127u8 {
+            return false
+        }
+    }
+    if !path.ends_with(".png") {
+        return false
+    }
+    let parts = path.split("/")
+    for seg in parts {
+        if seg == ".." || seg == "." {
+            return false
+        }
+    }
+    let slash = path.rfind("/") ?? path.len()
+    let base: view str = if slash < path.len() {
+        path[slash + 1u64..path.len()]
+    } else {
+        path[0..path.len()]
+    }
+    if base.len() <= 4u64 {
+        return false
+    }
+    true
+}
+
+priv fn split_preview_path(path: str) -> (str, str) {
+    let slash = path.rfind("/") ?? path.len()
+    if slash == path.len() {
+        return (".", path.clone())
+    }
+    if slash == 0u64 {
+        return ("/", path[1u64..path.len()].clone())
+    }
+    (path[0..slash].clone(), path[slash + 1u64..path.len()].clone())
+}
+
+priv fn open_preview_parent_dir(parent: str) -> std.os.DirFd needs { std.os.Libc } fails { ConfigError } {
+    if parent == "." {
+        return std.os.DirFd.open_dir(".") catch {
+            std.os.Errno { .. } => fail .IoFailed,
+        }
+    }
+    let cur = if parent.starts_with("/") {
+        let root_b = str_to_bytes("/")
+        std.os.DirFd.open_dir_nofollow_bytes(root_b.view_of()) catch {
+            std.os.Errno { .. } => fail .IoFailed,
+        }
+    } else {
+        std.os.DirFd.open_dir(".") catch {
+            std.os.Errno { .. } => fail .IoFailed,
+        }
+    }
+    for seg in parent.split("/") {
+        if seg.is_empty() {
+            continue
+        }
+        let seg_b = str_to_bytes(seg)
+        let next_res = try cur.open_dir_at_nofollow_bytes(seg_b.view_of())
+        cur.close_quiet()
+        cur = match move next_res {
+            .Ok(d) => move d,
+            .Err(std.os.Errno { code }) => {
+                if code == std.os.ELOOP || code == std.os.ENOTDIR {
+                    fail .InsecurePath
+                }
+                fail .IoFailed
+            },
+        }
+    }
+    cur
+}
+
+priv fn check_preview_target_at(parent: std.os.DirFd, leaf: [u8]) needs { std.os.Libc } fails { ConfigError } {
+    let st_res = try parent.fstatat_bytes(leaf, std.os.AT_SYMLINK_NOFOLLOW)
+    match st_res {
+        .Err(std.os.Errno { code }) => {
+            if code == std.os.ENOENT {
+                return
+            } else if code == std.os.ELOOP || code == std.os.ENOTDIR {
+                fail .InsecurePath
+            } else {
+                fail .IoFailed
+            }
+        },
+        .Ok(cst) => {
+            let st = std.sys.stat_meta(cst)
+            if st.kind != .File || st.nlink > 1u64 {
+                fail .InsecurePath
+            }
+        },
+    }
+}
+
+priv fn reserve_preview_tmp_at(parent: std.os.DirFd) -> str needs { std.os.Libc } fails { ConfigError } {
+    let pid = std.os.current_pid()
+    let flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.o_nofollow() | std.os.O_CLOEXEC
+    for attempt in 0u64..64u64 {
+        let name = ".bloody-stoop-preview-$pid-${std.perf.now_ns()}-$attempt.png"
+        let name_b = str_to_bytes(name)
+        let open_res = try parent.open_at_bytes(name_b.view_of(), flags, 384u32)
+        match move open_res {
+            .Ok(fd) => {
+                std.os.close_quiet(move fd)
+                return name
+            },
+            .Err(std.os.Errno { code }) => {
+                if code == std.os.EEXIST {
+                    continue
+                } else if code == std.os.ELOOP || code == std.os.ENOTDIR {
+                    fail .InsecurePath
+                } else {
+                    fail .IoFailed
+                }
+            },
+        }
+    }
+    fail .IoFailed
+}
+
+priv fn commit_preview_tmp_at(parent: std.os.DirFd, tmp_leaf: [u8], target_leaf: [u8]) needs { std.os.Libc } fails { ConfigError } {
+    let tmp_cst = parent.fstatat_bytes(tmp_leaf, std.os.AT_SYMLINK_NOFOLLOW) catch {
+        std.os.Errno { .. } => fail .IoFailed,
+    }
+    let tmp_st = std.sys.stat_meta(tmp_cst)
+    if tmp_st.kind != .File || tmp_st.nlink != 1u64 || tmp_st.len == 0u64 {
+        fail .InsecurePath
+    }
+    check_preview_target_at(parent, target_leaf)?
+    parent.rename_at_bytes(tmp_leaf, parent, target_leaf) catch {
+        std.os.Errno { .. } => fail .IoFailed,
+    }
+    parent.sync() catch {
+        std.os.Errno { .. } => fail .IoFailed,
+    }
+}
+
+priv fn verify_preview_target_safe(out_path: str) needs { std.os.Libc } fails { ConfigError } {
+    if !validate_preview_path(out_path) {
+        fail .InvalidPath
+    }
+    let (parent_dir, target_leaf) = split_preview_path(out_path)
+    let parent_dfd = open_preview_parent_dir(parent_dir)?
+    let leaf_b = str_to_bytes(target_leaf)
+    let chk = try check_preview_target_at(parent_dfd, leaf_b.view_of())
+    parent_dfd.close_quiet()
+    match chk {
+        .Ok(_) => {},
+        .Err(e) => fail e,
+    }
+}
+
+pub fn parse_preview_cli(args: [str]) -> CliAction {
+    if args.is_empty() {
+        return .RunGui
+    }
+    if args[0u64] == "--preview" {
+        if args.len() != 2u64 {
+            return .UsageError { message: "usage: bloody-stoop-gui --preview <output.png>" }
+        }
+        let path = args[1u64]
+        if !validate_preview_path(path) {
+            return .UsageError { message: "invalid --preview path: expected a .png path without traversal or control characters" }
+        }
+        return .Preview { path: path.clone() }
+    }
+    .UsageError { message: "unsupported command-line arguments" }
+}
+
+priv fn collect_cli_args() -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    for i in 0u64..4u64 {
+        match std.sys.Env.arg(i) {
+            .Some(a) => out.push(move a),
+            .None => break,
+        }
+    }
+    out
+}
+
+priv fn render_headless_preview_in(parent_dfd: std.os.DirFd, parent_dir: str, target_leaf: str) -> u8
+    needs { ui.WindowHost, ModelBackend, VoiceBackend, ConfigStore, std.sys.Env, std.sys.Stdio, std.os.Libc }
+{
+    let leaf_b = str_to_bytes(target_leaf)
+    check_preview_target_at(parent_dfd, leaf_b.view_of()) catch {
+        ConfigError.MissingHome | ConfigError.InvalidPath | ConfigError.InsecurePath | ConfigError.MalformedConfig | ConfigError.IoFailed => {
+            std.sys.Stdio.eprintln("bloody-stoop-gui: unsafe --preview target (symlink, hardlink, or non-regular file)")
+            return 2u8
+        },
+    }
+    let tmp_leaf = reserve_preview_tmp_at(parent_dfd) catch {
+        ConfigError.MissingHome | ConfigError.InvalidPath | ConfigError.InsecurePath | ConfigError.MalformedConfig | ConfigError.IoFailed => {
+            std.sys.Stdio.eprintln("bloody-stoop-gui: failed to reserve staging file for --preview")
+            return 2u8
+        },
+    }
+    let tmp_b = str_to_bytes(tmp_leaf)
+    let tmp_full = if parent_dir == "." {
+        tmp_leaf.clone()
+    } else if parent_dir == "/" {
+        "/$tmp_leaf"
+    } else {
+        "$parent_dir/$tmp_leaf"
+    }
+
+    let sh = ui.Window.open(
+        400.0,
+        700.0,
+        "bloody-stoop",
+        ui.tokens.Theme.Dark,
+        ui.SurfaceMode.Headless { scale: ui.BackingScale.Retina2x },
+    )
+    if !sh.is_open() {
+        let _ = unlink_quiet_at(parent_dfd, tmp_b.view_of())
+        std.sys.Stdio.eprintln("bloody-stoop-gui: failed to open headless GPU surface")
+        return 2u8
+    }
+    let state = AppState.boot()
+    state.backend_ready = true
+    state.orb = OrbState.new(.Idle)
+    state.push_line(.Task, "Check local voice models and keep Hard Guard active")
+    state.push_line(.Answer, "Ready in crimson Control Center (400x700)")
+    let scene = ui.Scene.open<Msg>(1024u64, 400.0, 700.0)
+    let k = scene.step_host_text_with(state, mut sh, sh.host_text(), draw)
+    let us = sh.flush_offscreen(scene.slab.v.decl.bytes.view_of(), k, false)
+    if us == 0u64 {
+        sh.close()
+        let _ = unlink_quiet_at(parent_dfd, tmp_b.view_of())
+        std.sys.Stdio.eprintln("bloody-stoop-gui: offscreen render failed")
+        return 2u8
+    }
+    let ok = sh.screenshot(tmp_full)
+    sh.close()
+    if !ok {
+        let _ = unlink_quiet_at(parent_dfd, tmp_b.view_of())
+        std.sys.Stdio.eprintln("bloody-stoop-gui: failed to write preview PNG")
+        return 2u8
+    }
+    commit_preview_tmp_at(parent_dfd, tmp_b.view_of(), leaf_b.view_of()) catch {
+        ConfigError.MissingHome | ConfigError.InvalidPath | ConfigError.InsecurePath | ConfigError.MalformedConfig | ConfigError.IoFailed => {
+            let _ = unlink_quiet_at(parent_dfd, tmp_b.view_of())
+            std.sys.Stdio.eprintln("bloody-stoop-gui: failed to atomically commit preview PNG")
+            return 2u8
+        },
+    }
+    0u8
+}
+
+priv fn render_headless_preview(out_path: str) -> u8
+    needs { ui.WindowHost, ModelBackend, VoiceBackend, ConfigStore, std.sys.Env, std.sys.Stdio, std.os.Libc }
+{
+    let (parent_dir, target_leaf) = split_preview_path(out_path)
+    let parent_res = try open_preview_parent_dir(parent_dir)
+    let parent_dfd = match move parent_res {
+        .Ok(d) => move d,
+        .Err(_) => {
+            std.sys.Stdio.eprintln("bloody-stoop-gui: unsafe or missing parent directory for --preview")
+            return 2u8
+        },
+    }
+    let code = render_headless_preview_in(parent_dfd, parent_dir, target_leaf)
+    parent_dfd.close_quiet()
+    code
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, bloody_stoop.HardGuard } {
+    provide { std.os.Libc, ui.WindowHost, ModelBackend.Stub, DesktopBackend.Stub, VoiceBackend.Stub, ConfigStore.Fs } {
+        let args = collect_cli_args()
+        match parse_preview_cli(args.view_of()) {
+            .Preview { path } => return render_headless_preview(path),
+            .UsageError { message } => {
+                std.sys.Stdio.eprintln("bloody-stoop-gui: $message")
+                return 2u8
+            },
+            .RunGui => {},
+        }
+        let initial = AppState.boot()
+        ui.app.run(
+            "bloody-stoop",
+            400.0,
+            700.0,
+            move initial,
+            draw,
+            { mut s, move msg, mut cmds => on(mut s, move msg, mut cmds) },
+        )
+    }
+}

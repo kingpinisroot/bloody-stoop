@@ -1,0 +1,189 @@
+namespace bloody_stoop_gui
+
+// Blood-red palette matching site/style.css:21-34 (authoritative for bloody-stoop GUI).
+// ui.Color stores linear RGBA; construct via Color.from_rgb/srgb and blend via mix_srgb/over_srgb.
+
+pub fn color_base() -> ui.Color { ui.Color.from_rgb(0x170c10u32, 1.0) }
+pub fn color_surface() -> ui.Color { ui.Color.from_rgb(0x231318u32, 1.0) }
+pub fn color_raised() -> ui.Color { ui.Color.from_rgb(0x341c24u32, 1.0) }
+pub fn color_hover() -> ui.Color { ui.Color.from_rgb(0x462530u32, 1.0) }
+pub fn color_text() -> ui.Color { ui.Color.from_rgb(0xf6eaedu32, 1.0) }
+pub fn color_muted() -> ui.Color { ui.Color.from_rgb(0xbca0a8u32, 1.0) }
+pub fn color_accent() -> ui.Color { ui.Color.from_rgb(0xff667au32, 1.0) }
+pub fn color_amber() -> ui.Color { ui.Color.from_rgb(0xf5b454u32, 1.0) }
+pub fn color_danger() -> ui.Color { ui.Color.from_rgb(0xc91f2au32, 1.0) }
+pub fn color_danger_hover() -> ui.Color { ui.Color.from_rgb(0xb52b31u32, 1.0) }
+pub fn color_danger_text() -> ui.Color { ui.Color.from_rgb(0xff9a9cu32, 1.0) }
+pub fn color_green() -> ui.Color { ui.Color.from_rgb(0x7fd8a8u32, 1.0) }
+pub fn color_white() -> ui.Color { ui.Color.from_rgb(0xffffffu32, 1.0) }
+
+priv fn relative_luminance(c: ui.Color) -> f32 {
+    0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b
+}
+
+priv fn contrast_ratio(a: ui.Color, b: ui.Color) -> f32 {
+    let la = relative_luminance(a)
+    let lb = relative_luminance(b)
+    let hi = if la >= lb { la } else { lb }
+    let lo = if la >= lb { lb } else { la }
+    (hi + 0.05) / (lo + 0.05)
+}
+
+pub fn font_regular(size_pt: f32, align: ui.TextAlign = .Left) -> ui.Font {
+    ui.Font { size_pt: size_pt, face: 0u8, align: align }
+}
+
+pub fn font_semibold(size_pt: f32, align: ui.TextAlign = .Left) -> ui.Font {
+    ui.Font { size_pt: size_pt, face: 1u8, align: align }
+}
+
+pub fn font_line(size_pt: f32, line_height: f32, bold: bool) -> ui.Font {
+    ui.Font {
+        size_pt: size_pt,
+        face: if bold { 1u8 } else { 0u8 },
+        line_height: line_height,
+        trim_line_height: false,
+    }
+}
+
+pub fn window_style() -> ui.Style {
+    ui.Style {
+        bg: .Some(color_base()),
+        color: .Some(color_text()),
+        radius: 16.0,
+        font: font_regular(13.0),
+    }
+}
+
+pub fn card_style(pad: ui.Insets = ui.Insets.all(12.0)) -> ui.Style {
+    ui.Style {
+        bg: .Some(color_surface()),
+        color: .Some(color_text()),
+        radius: 14.0,
+        pad: pad,
+    }
+}
+
+pub fn tab_pill_style(active: bool) -> ui.Style {
+    ui.Style {
+        bg: if active { .Some(color_hover()) } else { .Some(ui.Color.clear()) },
+        hover_bg: .Some(color_hover()),
+        pressed_bg: .Some(color_raised()),
+        color: .Some(if active { color_text() } else { color_muted() }),
+        radius: 8.0,
+        pad: ui.Insets.xy(12.0, 6.0),
+        font: font_semibold(13.0, .Center),
+    }
+}
+
+pub fn badge_style(tint: ui.Color) -> ui.Style {
+    ui.Style {
+        bg: .Some(ui.Color.over_srgb(color_surface(), tint, 0.16)),
+        color: .Some(tint),
+        radius: 6.0,
+        pad: ui.Insets.xy(7.0, 3.0),
+        font: font_semibold(11.0, .Center),
+    }
+}
+
+priv fn segment_choice_style(active: bool, amber: bool, enabled: bool, compact: bool) -> ui.Style {
+    let normal_bg = if active {
+        if amber { ui.Color.over_srgb(color_surface(), color_amber(), 0.18) } else { color_hover() }
+    } else {
+        ui.Color.clear()
+    }
+    let fg_base = if active {
+        if amber { color_amber() } else { color_text() }
+    } else {
+        color_muted()
+    }
+    let fg = if enabled { fg_base } else { fg_base.with_alpha(0.45) }
+    ui.Style {
+        bg: .Some(normal_bg),
+        hover_bg: if enabled { .Some(if active { normal_bg } else { color_raised() }) } else { .None },
+        pressed_bg: if enabled { .Some(color_hover()) } else { .None },
+        color: .Some(fg),
+        radius: if compact { 7.0 } else { 9.0 },
+        pad: if compact { ui.Insets.xy(8.0, 6.0) } else { ui.Insets.all(9.0) },
+        font: font_semibold(if compact { 12.0 } else { 14.0 }, .Center),
+    }
+}
+
+pub fn fill_button_style(normal: ui.Color, hover: ui.Color, fg: ui.Color, radius: f32, pad: ui.Insets, size_pt: f32, enabled: bool) -> ui.Style {
+    ui.Style {
+        bg: .Some(if enabled { normal } else { color_surface() }),
+        hover_bg: if enabled { .Some(hover) } else { .None },
+        pressed_bg: if enabled { .Some(hover) } else { .None },
+        color: .Some(if enabled { fg } else { color_muted().with_alpha(0.45) }),
+        radius: radius,
+        pad: pad,
+        font: font_semibold(size_pt, .Center),
+    }
+}
+
+pub fn text_action_style(tint: ui.Color, enabled: bool) -> ui.Style {
+    ui.Style {
+        bg: .Some(ui.Color.clear()),
+        hover_bg: if enabled { .Some(color_raised()) } else { .None },
+        color: .Some(if enabled { tint } else { color_muted().with_alpha(0.45) }),
+        radius: 6.0,
+        pad: ui.Insets.xy(6.0, 4.0),
+        font: font_semibold(12.0, .Center),
+    }
+}
+
+priv fn input_style(raised: bool, enabled: bool) -> ui.Style {
+    ui.Style {
+        bg: .Some(if raised { color_raised() } else { color_surface() }),
+        border: .Some(color_hover()),
+        border_w: 1.0,
+        color: .Some(if enabled { color_text() } else { color_muted().with_alpha(0.45) }),
+        caret_ink: .Some(color_accent()),
+        radius: if raised { 9.0 } else { 12.0 },
+        pad: if raised { ui.Insets.xy(12.0, 8.0) } else { ui.Insets.xy(14.0, 10.0) },
+        font: font_regular(if raised { 13.0 } else { 14.0 }),
+    }
+}
+
+pub fn picker_style(enabled: bool) -> ui.Style {
+    ui.Style {
+        bg: .Some(if enabled { color_raised() } else { color_surface() }),
+        hover_bg: if enabled { .Some(color_hover()) } else { .None },
+        color: .Some(if enabled { color_text() } else { color_muted().with_alpha(0.45) }),
+        radius: 8.0,
+        pad: ui.Insets.xy(10.0, 6.0),
+        font: font_regular(13.0),
+    }
+}
+
+priv fn kill_button_style(down: bool, unlockable: bool) -> ui.Style {
+    let normal = if !down { color_danger() } else if unlockable { color_hover() } else { color_raised() }
+    let hover = if !down { color_danger_hover() } else if unlockable { color_hover() } else { color_raised() }
+    let fg = if !down { color_white() } else if unlockable { color_text() } else { color_muted() }
+    ui.Style {
+        bg: .Some(normal),
+        hover_bg: .Some(hover),
+        pressed_bg: .Some(hover),
+        color: .Some(fg),
+        radius: 14.0,
+        pad: ui.Insets.all(14.0),
+        font: font_semibold(15.0, .Center),
+    }
+}
+
+pub fn text_style(size_pt: f32, bold: bool, color: ui.Color, align: ui.TextAlign = .Left) -> ui.Style {
+    ui.Style {
+        color: .Some(color),
+        font: if bold { font_semibold(size_pt, align) } else { font_regular(size_pt, align) },
+    }
+}
+
+priv fn voice_row_style(chosen: bool, enabled: bool) -> ui.Style {
+    ui.Style {
+        bg: .Some(if chosen { color_raised() } else { ui.Color.clear() }),
+        hover_bg: if enabled { .Some(color_hover()) } else { .None },
+        color: .Some(if enabled { color_text() } else { color_muted().with_alpha(0.45) }),
+        radius: 9.0,
+        pad: ui.Insets.xy(10.0, 6.0),
+    }
+}

@@ -1,0 +1,789 @@
+namespace bloody_stoop_gui
+
+// Complete AppState, Msg, settings-lock, 1.5s re-arming kill-switch debounce,
+// 12-line ticker, and real core HardGuard Algebraic Effect integration.
+
+pub const TICKER_CAP: u64 = 12u64
+pub const KILL_HOLD_NS: u64 = 1_500_000_000u64
+pub const ORB_FRAME_MS: i64 = 16
+pub const HARD_GUARD_LABEL: str = "Hard Guard: always on"
+priv const FALLBACK_GUARD_HOME: str = "/home/unknown"
+
+@derive(Copy, Eq, Show)
+pub enum Tab {
+    Control,
+    Voice,
+    Providers,
+}
+
+@derive(Copy, Eq, Show)
+pub enum AccessMode {
+    Safe,
+    Full,
+}
+
+@derive(Copy, Eq, Show)
+pub enum TickerRole {
+    Task,
+    Step,
+    Failure,
+    Stopped,
+    Answer,
+}
+
+pub fn TickerRole.label(r: TickerRole) -> str {
+    match r {
+        .Task => "You",
+        .Step => "Done",
+        .Failure => "Failed",
+        .Stopped => "Stopped",
+        .Answer => "bloody-stoop",
+    }
+}
+
+pub fn TickerRole.color(r: TickerRole) -> ui.Color {
+    match r {
+        .Task => color_accent(),
+        .Step => color_muted(),
+        .Failure | .Stopped => color_danger_text(),
+        .Answer => color_text(),
+    }
+}
+
+pub struct TickerLine {
+    role: TickerRole,
+    text: str,
+}
+
+pub enum Msg {
+    BackendReady { ready: bool },
+    Calm { calm: bool },
+    AgentPending,
+    AgentStarted,
+    AgentAsking { prompt: str },
+    AgentStep { text: str },
+    AgentAnswered { text: str },
+    AgentFailed { text: str },
+    AgentStopped { text: str },
+    AgentFinished,
+    SpeakingChanged { speaking: bool },
+    ListeningChanged { listening: bool },
+    Loudness { level: f32 },
+    Kill,
+    KillDone,
+    Unlock,
+    Unlockable { gen: u64 },
+    Cancel,
+    Cancelled,
+    Pause { paused: bool },
+    Talk { active: bool },
+    Release,
+    Focus { focused: bool },
+    FieldFocus { focused: bool },
+    Access { mode: AccessMode },
+    HandsFree { on: bool },
+    Speak { on: bool },
+    Marker { on: bool },
+    Turbo { on: bool },
+    OrbToggle { on: bool },
+    LanguagePick { lang: Language },
+    BackendToggle,
+    BackendPick { ix: u64 },
+    DraftChanged { text: str },
+    Submit,
+    SwitchTab { tab: Tab },
+    SelectProvider { provider: Provider },
+    ProviderFieldChange { field: NonSecretField, text: str },
+    ProviderSecretChange { field: Field, value: Typed },
+    SaveProvider,
+    ClearKey { field: Field },
+    SelectEngine { engine: Engine },
+    SpokenLanguagePick { lang: Language },
+    ChooseVoice { ix: u64 },
+    Preview { sample: Option<Sample> },
+    Management { open: bool },
+    Manage { ix: u64, action: ManageAction },
+    RefreshDiscovery,
+    Consent { allow: bool },
+    Download { accept: bool },
+    Tick { now_ns: u64 },
+    OrbFrame { gen: u64 },
+    Quit,
+}
+
+pub struct AppState {
+    tab: Tab = .Control,
+    backend_ready: bool = false,
+    model_state: ModelState = ModelState {},
+    access: AccessMode = .Safe,
+    hands_free: bool = false,
+    speak_results: bool = true,
+    marker: bool = false,
+    turbo: bool = false,
+    orb_floating: bool = false,
+    speech_lang: Language = .Auto,
+    voice_backends: Vec<str> = [],
+    selected_backend: Option<u64> = .None,
+    backend_menu_open: bool = false,
+    run_active: bool = false,
+    run_pending: bool = false,
+    foreign_run: bool = false,
+    cancelling: bool = false,
+    paused: bool = false,
+    asking: bool = false,
+    asking_prompt: str = "",
+    speaking: bool = false,
+    listening: bool = false,
+    killing: bool = false,
+    killed: bool = false,
+    unlock_gen: u64 = 0u64,
+    unlock_ready: bool = false,
+    unlock_deadline_ns: u64 = 0u64,
+    unlock_elapsed_ns: u64 = 0u64,
+    now_ns: u64 = 0u64,
+    draft: str = "",
+    text_focused: bool = false,
+    window_focused: bool = true,
+    previous_task: str = "",
+    previous_at_ns: u64 = 0u64,
+    ticker: Vec<TickerLine> = [],
+    orb: OrbState = OrbState.new(.Offline),
+    orb_tick_gen: u64 = 0u64,
+    orb_tick_scheduled: bool = false,
+    providers: ProvidersForm = ProvidersForm {},
+    voice_engine: Engine = .Piper,
+    spoken_lang: Language = .Auto,
+    chosen_de: u64 = 0u64,
+    chosen_en: u64 = 3u64,
+    previewing: Option<Sample> = .None,
+    management_open: bool = false,
+    voice_feedback: Option<FormFeedback> = .None,
+    discovery: DiscoverySnapshot = DiscoverySnapshot.empty(),
+    guard_home: str = "/home/unknown",
+    guard_folder: str = "/home/unknown",
+}
+
+pub fn AppState.boot() -> AppState needs { ModelBackend, VoiceBackend, ConfigStore, std.sys.Env } {
+    let s = AppState {}
+    s.backend_ready = ModelBackend.ready()
+    s.voice_backends = VoiceBackend.backends()
+    if !s.voice_backends.is_empty() {
+        s.selected_backend = .Some(0u64)
+    }
+    let home_opt = std.sys.Env.var_strict("HOME") catch {
+        std.Malformed { .. } => .None,
+    }
+    let clean_home = match home_opt {
+        .Some(h) => validate_abs_dir_path(h) ?? FALLBACK_GUARD_HOME,
+        .None => FALLBACK_GUARD_HOME,
+    }
+    s.guard_home = clean_home.clone()
+    s.guard_folder = move clean_home
+    s.discovery = ConfigStore.model_status()
+    let cfg = ConfigStore.load_config() catch {
+        ConfigError.MissingHome | ConfigError.InvalidPath | ConfigError.InsecurePath | ConfigError.MalformedConfig | ConfigError.IoFailed => StoredConfig {},
+    }
+    apply_stored_config(mut s.providers, move cfg)
+    s.orb = OrbState.new(s.mood())
+    s
+}
+
+pub fn apply_stored_config(mut f: ProvidersForm, move cfg: StoredConfig) {
+    f.provider = cfg.provider
+    f.key_deepseek = cfg.key_deepseek
+    f.key_gemini = cfg.key_gemini
+    f.key_url = cfg.key_url
+    f.key_model = cfg.key_model
+    f.key_custom = cfg.key_custom
+    f.typed_url = move cfg.custom_url
+    f.typed_model = move cfg.custom_model
+}
+
+pub fn AppState.is_down(s: AppState) -> bool {
+    s.killing || s.killed
+}
+
+pub fn AppState.is_locked(s: AppState) -> bool {
+    s.run_active || s.foreign_run || s.run_pending || s.cancelling || s.is_down()
+}
+
+pub fn AppState.can_unlock(s: AppState) -> bool {
+    s.killed && !s.killing && s.unlock_ready &&
+        s.now_ns >= s.unlock_deadline_ns &&
+        s.unlock_elapsed_ns >= KILL_HOLD_NS
+}
+
+pub fn AppState.is_talkable(s: AppState) -> bool {
+    s.backend_ready && !s.is_down() && !s.asking
+}
+
+pub fn AppState.can_speak(s: AppState) -> bool {
+    match s.voice_engine {
+        .Piper => s.discovery.has_piper,
+        .System => s.discovery.has_system_speaker,
+    }
+}
+
+pub fn AppState.mood(s: AppState) -> Mood {
+    if s.is_down() { return .Locked }
+    if s.paused && (s.run_active || s.run_pending) { return .Paused }
+    if s.speaking { return .Speaking }
+    if s.listening { return .Listening }
+    if s.asking { return .Asking }
+    if s.run_active { return .Acting }
+    if s.run_pending || s.cancelling { return .Thinking }
+    if s.backend_ready { return .Idle }
+    .Offline
+}
+
+pub fn AppState.hint(s: AppState) -> str {
+    match s.mood() {
+        .Idle => "Hold the orb or Space and speak",
+        .Listening => "Speak now, release to send",
+        .Thinking | .Acting => if s.hands_free {
+            "Hands-free active — press Esc to cancel, or hold Space to speak"
+        } else {
+            "Working — press Esc to cancel, or hold Space to speak"
+        },
+        .Asking => "Choose Allow or Deny in the GNOME notification",
+        .Paused => "Paused — press Resume or Esc to cancel",
+        .Speaking => "Press Esc for silence",
+        .Locked => "Nothing can act on your desktop until you unlock it",
+        .Offline => "Model backend offline (Stage 2a)",
+    }
+}
+
+pub fn AppState.access_blurb(s: AppState) -> str {
+    match s.access {
+        .Safe => "Asks before anything risky",
+        .Full => "At your own risk: rarely asks",
+    }
+}
+
+pub fn AppState.push_line(mut s: AppState, role: TickerRole, text: str) {
+    let words = text.split_whitespace()
+    if words.is_empty() { return }
+    let norm = std.text.join(words, " ")
+    s.ticker.push(TickerLine { role: role, text: move norm })
+    if s.ticker.len() > TICKER_CAP {
+        let drop_n = s.ticker.len() - TICKER_CAP
+        let kept: Vec<TickerLine> = []
+        let i: u64 = 0
+        for line in move std.mem.take(mut s.ticker) {
+            if i >= drop_n {
+                kept.push(move line)
+            }
+            i += 1u64
+        }
+        s.ticker = move kept
+    }
+}
+
+pub fn AppState.chosen_voice(s: AppState, lang: Language) -> u64 {
+    match lang {
+        .En => s.chosen_en,
+        .De | .Auto => s.chosen_de,
+    }
+}
+
+pub fn AppState.set_voice_by_id(mut s: AppState, lang: Language, id: str) {
+    let ix = resolve_voice_id(lang, id)
+    match lang {
+        .En => s.chosen_en = ix,
+        .De | .Auto => s.chosen_de = ix,
+    }
+}
+
+priv fn handle_window_key(tab: Tab, key: ui.KeyIn, mods: ui.Mods, is_up: bool, text_focused: bool) -> Option<Msg> {
+    if !is_up && mods.ctrl && key is .Char { ch: 107u32 } {
+        return .Some(.Kill)
+    }
+    if !is_up && key == .Escape && !mods.ctrl && !mods.cmd && !mods.opt {
+        return .Some(.Cancel)
+    }
+    if key == .Space {
+        if text_focused {
+            return .None
+        }
+        if is_up {
+            return .Some(.Talk { active: false })
+        }
+        if !mods.ctrl && !mods.cmd && !mods.opt && !mods.shift {
+            return .Some(.Talk { active: true })
+        }
+    }
+    if !is_up && key == .Enter && text_focused && !mods.ctrl && !mods.cmd && !mods.opt && !mods.shift {
+        match tab {
+            .Control => return .Some(.Submit),
+            .Providers => return .Some(.SaveProvider),
+            .Voice => return .None,
+        }
+    }
+    .None
+}
+
+priv fn arm_kill_hold(mut s: AppState, mut cmds: ui.Cmds<Msg>) {
+    s.unlock_gen = std.u64.saturating_add(s.unlock_gen, 1u64)
+    s.unlock_ready = false
+    s.unlock_deadline_ns = std.u64.saturating_add(s.now_ns, KILL_HOLD_NS)
+    s.unlock_elapsed_ns = 0u64
+    cmds.after(std.time.millis(1500), .Unlockable { gen: s.unlock_gen })
+}
+
+priv fn sync_orb(mut s: AppState, mut cmds: ui.Cmds<Msg>) {
+    let m = s.mood()
+    let still_now = m == .Acting && s.run_active && !s.paused
+    s.orb.set_mood(m)
+    s.orb.set_still(still_now)
+    if s.orb.is_moving() {
+        if !s.orb_tick_scheduled {
+            s.orb_tick_gen += 1u64
+            s.orb_tick_scheduled = true
+            cmds.after(std.time.millis(ORB_FRAME_MS), .OrbFrame { gen: s.orb_tick_gen })
+        }
+    } else {
+        s.orb_tick_scheduled = false
+    }
+}
+
+pub fn on(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>)
+    needs { bloody_stoop.HardGuard, ModelBackend, VoiceBackend, ConfigStore }
+{
+    match move msg {
+        .BackendReady { ready } => {
+            s.backend_ready = ready
+            if ready && s.orb.mood == .Offline {
+                s.orb = OrbState.new(.Idle)
+            }
+        },
+        .Calm { calm } => {
+            s.orb.set_calm(calm)
+        },
+        .AgentPending => {
+            if !s.is_down() {
+                s.run_pending = true
+            }
+        },
+        .AgentStarted => {
+            if !s.is_down() {
+                s.run_pending = false
+                s.run_active = true
+                s.asking = false
+            }
+        },
+        .AgentAsking { prompt } => {
+            if !s.is_down() {
+                s.asking = true
+                s.asking_prompt = move prompt
+            }
+        },
+        .AgentStep { text } => {
+            s.push_line(.Step, text)
+        },
+        .AgentAnswered { text } => {
+            s.push_line(.Answer, text)
+            s.run_active = false
+            s.run_pending = false
+            s.paused = false
+            s.asking = false
+        },
+        .AgentFailed { text } => {
+            s.push_line(.Failure, text)
+            s.run_active = false
+            s.run_pending = false
+            s.paused = false
+            s.asking = false
+        },
+        .AgentStopped { text } => {
+            s.push_line(.Stopped, text)
+            s.run_active = false
+            s.run_pending = false
+            s.cancelling = false
+            s.paused = false
+            s.asking = false
+        },
+        .AgentFinished => {
+            s.run_active = false
+            s.run_pending = false
+            s.foreign_run = false
+            s.cancelling = false
+            s.paused = false
+            s.asking = false
+        },
+        .SpeakingChanged { speaking } => {
+            s.speaking = speaking && !s.is_down()
+        },
+        .ListeningChanged { listening } => {
+            s.listening = listening && s.is_talkable()
+        },
+        .Loudness { level } => {
+            s.orb.set_loudness(level)
+        },
+        .Kill => {
+            ModelBackend.kill(mut s.model_state)
+            VoiceBackend.stop_speaking()
+            VoiceBackend.stop_preview()
+            s.killing = true
+            s.killed = true
+            s.run_active = false
+            s.run_pending = false
+            s.cancelling = false
+            s.paused = false
+            s.asking = false
+            s.listening = false
+            s.speaking = false
+            s.previewing = .None
+            s.backend_menu_open = false
+            s.push_line(.Stopped, "Stopped everything")
+            cmds.send(.KillDone)
+            arm_kill_hold(mut s, mut cmds)
+        },
+        .KillDone => {
+            s.killing = false
+        },
+        .Unlock => {
+            if !s.killed {
+                return
+            }
+            if s.can_unlock() {
+                s.killed = false
+                s.killing = false
+                s.unlock_ready = false
+                s.unlock_deadline_ns = 0u64
+                s.unlock_elapsed_ns = 0u64
+                if s.backend_ready {
+                    s.orb = OrbState.new(.Idle)
+                }
+            } else {
+                // Panicked repeated clicks ALWAYS re-arm a fresh 1.5s hold.
+                arm_kill_hold(mut s, mut cmds)
+            }
+        },
+        .Unlockable { gen } => {
+            if s.killed && gen == s.unlock_gen {
+                s.unlock_ready = true
+            }
+        },
+        .Cancel => {
+            if s.speaking {
+                VoiceBackend.stop_speaking()
+                s.speaking = false
+            }
+            if s.previewing is .Some(_) {
+                VoiceBackend.stop_preview()
+                s.previewing = .None
+            }
+            if s.listening {
+                s.listening = false
+            }
+            if s.run_active || s.run_pending || s.asking {
+                s.cancelling = true
+                s.paused = false
+                s.asking = false
+                ModelBackend.cancel(mut s.model_state)
+                cmds.send(.Cancelled)
+            }
+        },
+        .Cancelled => {
+            if s.cancelling {
+                s.cancelling = false
+                s.run_active = false
+                s.run_pending = false
+                s.push_line(.Stopped, "Cancelled")
+            }
+        },
+        .Pause { paused } => {
+            if !s.is_down() && (s.run_active || s.run_pending) {
+                s.paused = paused
+            }
+        },
+        .Talk { active } => {
+            if active {
+                if s.is_talkable() {
+                    s.listening = true
+                }
+            } else {
+                s.listening = false
+            }
+        },
+        .Release => {
+            if s.listening {
+                s.listening = false
+            }
+        },
+        .Focus { focused } => {
+            s.window_focused = focused
+            if !focused {
+                s.listening = false
+            }
+        },
+        .FieldFocus { focused } => {
+            s.text_focused = focused
+        },
+        .Access { mode } => {
+            if !s.is_locked() {
+                s.access = mode
+            }
+        },
+        .HandsFree { on } => {
+            // Can always turn OFF while locked; turning ON is blocked while locked.
+            if !on || !s.is_locked() {
+                s.hands_free = on
+            }
+        },
+        .Speak { on } => {
+            if !s.is_locked() {
+                s.speak_results = on
+            }
+        },
+        .Marker { on } => {
+            if !s.is_locked() {
+                s.marker = on
+            }
+        },
+        .Turbo { on } => {
+            if !s.is_locked() {
+                s.turbo = on
+            }
+        },
+        .OrbToggle { on } => {
+            // Harmless by design — stays enabled even when locked.
+            s.orb_floating = on
+        },
+        .LanguagePick { lang } => {
+            if !s.is_locked() {
+                s.speech_lang = lang
+            }
+        },
+        .BackendToggle => {
+            if !s.is_locked() {
+                s.backend_menu_open = !s.backend_menu_open
+            }
+        },
+        .BackendPick { ix } => {
+            if !s.is_locked() && ix < s.voice_backends.len() {
+                s.selected_backend = .Some(ix)
+                s.backend_menu_open = false
+            }
+        },
+        .DraftChanged { text } => {
+            if !s.is_locked() {
+                s.draft = move text
+            }
+        },
+        .Submit => {
+            if s.is_locked() || s.is_down() {
+                return
+            }
+            let task = s.draft.trim().clone()
+            if task.is_empty() {
+                return
+            }
+            // Non-bypassable real core Hard Guard Algebraic Effect (HardGuard.Strict default).
+            // Runs even in Full Access mode and even in Stage 2a offline preview.
+            let safe_home = validate_abs_dir_path(s.guard_home) ?? FALLBACK_GUARD_HOME
+            let safe_folder = validate_abs_dir_path(s.guard_folder) ?? safe_home.clone()
+            let g = bloody_stoop.Guard { home: move safe_home, folder: move safe_folder }
+            let why = bloody_stoop.HardGuard.check_text(mut g, task)
+            if !why.is_empty() {
+                s.push_line(.Failure, "Blocked by Hard Guard: $why")
+                s.draft = ""
+            } else if !s.backend_ready {
+                s.push_line(.Failure, "Model backend is offline (Stage 2a preview)")
+            } else {
+                let started = ModelBackend.start_task(mut s.model_state, task)
+                if started {
+                    s.push_line(.Task, task)
+                    s.previous_task = task.clone()
+                    s.previous_at_ns = s.now_ns
+                    s.draft = ""
+                    s.run_pending = true
+                } else {
+                    s.run_pending = false
+                    s.push_line(.Failure, "Could not start task: model backend unavailable")
+                }
+            }
+        },
+        .SwitchTab { tab } => {
+            // Tab switching is allowed even when locked.
+            s.tab = tab
+            s.backend_menu_open = false
+        },
+        .SelectProvider { provider } => {
+            if !s.is_locked() {
+                s.providers.provider = provider
+                s.providers.feedback = .None
+            }
+        },
+        .ProviderFieldChange { field, text } => {
+            if !s.is_locked() {
+                match field {
+                    .Url => s.providers.typed_url = move text,
+                    .Model => s.providers.typed_model = move text,
+                }
+            }
+        },
+        .ProviderSecretChange { field, value } => {
+            if !s.is_locked() {
+                match field {
+                    .DeepSeek => s.providers.typed_deepseek = move value,
+                    .Gemini => s.providers.typed_gemini = move value,
+                    .Key => s.providers.typed_custom_key = move value,
+                    .Url | .Model => {},
+                }
+            }
+        },
+        .SaveProvider => {
+            if s.is_locked() {
+                return
+            }
+            if validate_provider_save(s.providers) is .Some(err) {
+                s.providers.feedback = .Some(.Err { text: move err })
+            } else {
+                let req = SaveRequest {
+                    provider: s.providers.provider,
+                    url: s.providers.typed_url.clone(),
+                    model: s.providers.typed_model.clone(),
+                    deepseek_key: s.providers.typed_deepseek.clone(),
+                    gemini_key: s.providers.typed_gemini.clone(),
+                    custom_key: s.providers.typed_custom_key.clone(),
+                }
+                let res = ConfigStore.save_provider(req) catch {
+                    ConfigError.MissingHome | ConfigError.InvalidPath | ConfigError.InsecurePath | ConfigError.MalformedConfig | ConfigError.IoFailed => {
+                        // Never echo secret values in error messages.
+                        s.providers.feedback = .Some(.Err { text: "Could not save configuration file." })
+                        sync_orb(mut s, mut cmds)
+                        return
+                    },
+                }
+                apply_stored_config(mut s.providers, move res.config)
+                // Clear typed secrets immediately after successful save; keep Url/Model.
+                s.providers.clear_typed_secrets()
+                s.providers.feedback = .Some(.Ok { text: move res.feedback })
+            }
+        },
+        .ClearKey { field } => {
+            if s.is_locked() {
+                return
+            }
+            let res = ConfigStore.clear_key(field) catch {
+                ConfigError.MissingHome | ConfigError.InvalidPath | ConfigError.InsecurePath | ConfigError.MalformedConfig | ConfigError.IoFailed => {
+                    s.providers.feedback = .Some(.Err { text: "Could not update configuration file." })
+                    sync_orb(mut s, mut cmds)
+                    return
+                },
+            }
+            apply_stored_config(mut s.providers, move res.config)
+            s.providers.feedback = .Some(.Ok { text: move res.feedback })
+        },
+        .SelectEngine { engine } => {
+            if !s.is_locked() {
+                if engine == .System && !s.discovery.has_system_speaker {
+                    return
+                }
+                s.voice_engine = engine
+            }
+        },
+        .SpokenLanguagePick { lang } => {
+            if !s.is_locked() {
+                s.spoken_lang = lang
+            }
+        },
+        .ChooseVoice { ix } => {
+            if !s.is_locked() {
+                let voices = voice_catalog()
+                if ix < voices.len() {
+                    match voices[ix].lang {
+                        .De | .Auto => s.chosen_de = ix,
+                        .En => s.chosen_en = ix,
+                    }
+                }
+            }
+        },
+        .Preview { sample } => {
+            match sample {
+                .None => {
+                    // Stopping preview is ALWAYS allowed even under lock.
+                    VoiceBackend.stop_preview()
+                    s.previewing = .None
+                },
+                .Some(sm) => {
+                    if !s.is_locked() && !sample_text(sm).is_empty() {
+                        if VoiceBackend.preview(sm) {
+                            s.previewing = .Some(sm)
+                        } else {
+                            s.previewing = .None
+                        }
+                    }
+                },
+            }
+        },
+        .Management { open } => {
+            if !s.is_locked() || !open {
+                s.management_open = open
+            }
+        },
+        .Manage { ix, action } => {
+            if s.is_locked() {
+                return
+            }
+            if ix < s.discovery.voices.len() {
+                let entry = s.discovery.voices[ix].clone()
+                if !entry.allows(action) {
+                    s.voice_feedback = .Some(.Err { text: "Linked asset is read-only." })
+                } else {
+                    s.voice_feedback = .Some(.Ok { text: "Stage 2a discovery is read-only." })
+                }
+            }
+        },
+        .RefreshDiscovery => {
+            if s.is_locked() {
+                return
+            }
+            s.discovery = ConfigStore.model_status()
+        },
+        .Consent { allow } => {
+            if !s.is_down() && s.asking {
+                s.asking = false
+                ModelBackend.send_approval(mut s.model_state, allow)
+            }
+        },
+        .Download { accept: _ } => {
+            if s.is_locked() {
+                return
+            }
+            // Stage 2d hook.
+        },
+        .Tick { now_ns } => {
+            // Ignore regressive timestamps to enforce monotonic kill-switch debounce.
+            if now_ns < s.now_ns {
+                return
+            }
+            let delta = now_ns - s.now_ns
+            let dt = if delta > 0u64 && s.now_ns > 0u64 {
+                delta.to_f32() / 1_000_000_000.0
+            } else if delta > 0u64 {
+                0.016f32
+            } else {
+                0.0f32
+            }
+            s.now_ns = now_ns
+            if s.killed {
+                s.unlock_elapsed_ns = std.u64.saturating_add(s.unlock_elapsed_ns, delta)
+            }
+            if dt > 0.0 {
+                s.orb.tick(dt)
+            }
+        },
+        .OrbFrame { gen } => {
+            if gen == s.orb_tick_gen && s.orb_tick_scheduled {
+                s.orb_tick_scheduled = false
+                s.orb.tick(0.016)
+            }
+        },
+        .Quit => {
+            cmds.quit()
+        },
+    }
+    sync_orb(mut s, mut cmds)
+}
