@@ -1,0 +1,125 @@
+namespace bloody_stoop_providers
+
+// Keep real loopback traffic, but advance the test clock over idle polls.
+priv layer FastPoll: std.sys.Poll needs { std.sys.Poll, std.sys.Clock.TestControl } {
+    fn wait(mut p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError } {
+        let n = std.sys.Poll.wait(mut p,mut out,.Some(0))?
+        if n == 0 { std.sys.Clock.Test.advance(std.time.Duration { ns: (timeout_ns ?? 1_000_000).to_i64() }) }
+        n
+    }
+    ..
+}
+
+test "silence_watchdog_aborts_silent_stream" {
+    provide { std.sys.SystemFs, std.os.Libc, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test,
+        std.sys.Random.Live, std.sys.TlsRoots.Empty, std.tasks.Tasks.Deterministic, EarlyAction.Defer } {
+        provide { FastPoll, http.tls.Live } {
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions {})?
+            defer std.sys.Net.close_quiet(move listener)
+            let port = std.sys.Net.local_port(listener)?
+            let chat = fixture()
+            let run = prepared(chat)?
+            defer close(move run)
+            let req = request(chat,"{}")?
+            req.url = "http://127.0.0.1:$port/chat/completions"
+            let src = std.tasks.CancelSource.new()
+            defer src.close()
+            let f = frame(std.sys.Clock.now())?
+            let options = http.StreamConfig { allow_http: true, allow_private_ips: true }
+            let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(port),.None)?
+            let peer = std.sys.Net.accept(listener) catch { _ => { std.sys.Net.close_quiet(move client)
+                fail invalid() } }
+            defer std.sys.Net.close_quiet(move peer)
+            std.sys.Net.send(peer,"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 100\r\n\r\n: ping\n\n") catch { _ => { std.sys.Net.close_quiet(move client)
+                fail invalid() } }
+            let stream = http.HttpStream.open_fd_with_cancel(move client,req,options,src.token()) catch { _ => fail invalid() }
+            defer stream.close()
+            let end = std.sync.Atomic.new(f.started+30_000_000_000)
+            let result = try receive(mut stream,mut run,src.token(),mut f,end,30_000_000_000)
+            assert result is .Err(.Network(msg)) && msg.contains("stopped sending data")
+            assert std.sys.Clock.now()-f.started == 30_000_000_000
+            let local_chat = custom("http://localhost:9000","model",std.Redacted.new(""))?
+            assert request(local_chat,"{}")?.timeout.idle_ms == 90_000
+        }
+    }
+}
+
+test "prod_composition_has_no_tls_none_and_verifies_certs" {
+    provide { std.sys.SystemFs, std.os.Libc, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.Env.Test,
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Dns.Memory, std.sys.Random.Live, std.sys.TlsRoots.Test,
+        std.tasks.Tasks.Deterministic, EarlyAction.Defer, ModelProvider.Live, ModelBackend.Live } {
+        let code = std.sys.Fs.read_text("packages/providers/src/transport.blood")?
+        assert code.contains("provide { http.tls.Live }") && code.contains("tls.TrustStore.system()")
+        assert !code.contains("TlsNone") && !code.contains("tls.Unaudited")
+        let root = test_dir()?
+        defer discard_dir(root)
+        assert !ModelProvider.describe(fixture())?.consent_given
+        assert !ModelBackend.ready(fixture())
+        assert (try ModelBackend.send_approval(fixture(),false)) is .Err(.ConsentRequired)
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let chat = custom("https://localhost:$port/v1","local",std.Redacted.new(""))?
+        let run = prepared(chat)?
+        defer close(move run)
+        let src = std.tasks.CancelSource.new()
+        defer src.close()
+        std.sys.TlsRoots.Test.set_error(.NotFound,"untrusted")
+        let answer = try ModelProvider.next(mut run,chat,sample(),src.token())
+        assert answer is .Err(.Refused(msg)) && msg.contains("UnknownCa")
+        let err = scrub(.Request { method: .Post, url: "https://example.invalid", kind: .Tls { kind: .UnknownCa, detail: "untrusted" } })
+        assert err is .Refused(reason) && reason.contains("UnknownCa")
+        assert scrub(.Request { method: .Post, url: "", kind: .Downgrade { target: "http://host" } }) is .Refused(_)
+        assert scrub(.Request { method: .Post, url: "", kind: .Insecure }) is .Refused(_)
+    }
+}
+
+// The CLI acts only as the test peer. The client always uses http.tls.Live.
+// Generate a fresh, self-signed identity under the private fixture directory.
+test "live_loopback_rejects_untrusted_peer_certificate" {
+    provide { std.sys.SystemFs, std.os.Libc, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Env.Test,
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Dns.Memory, std.sys.Random.Live, std.sys.TlsRoots.Test,
+        std.tasks.Tasks.Deterministic, EarlyAction.Defer, ModelProvider.Live } {
+        let root = test_dir()?
+        defer discard_dir(root)
+        let cert = "$root/peer.pem"
+        let identity = "$root/identity.pem"
+        let gen = std.sys.argv_command(["/usr/bin/openssl","req","-x509","-newkey","ec","-pkeyopt",
+            "ec_paramgen_curve:prime256v1","-noenc","-subj","/CN=localhost","-addext","subjectAltName=DNS:localhost",
+            "-addext","basicConstraints=critical,CA:FALSE","-addext","extendedKeyUsage=serverAuth",
+            "-keyout",identity.clone(),"-out",cert.clone()])
+        gen.env = .Some([])
+        gen.stderr = .Null
+        gen.timeout_ns = 5_000_000_000
+        let made = std.sys.Process.run_status(gen)?
+        assert made.status is .Code { code: 0 }
+        let cmd = std.sys.argv_command(["/usr/bin/openssl","s_server","-accept","127.0.0.1:0","-cert",cert.clone(),
+            "-key",identity.clone(),"-tls1_3","-www","-no_ticket","-no_cache","-naccept","1"])
+        cmd.env = .Some([])
+        cmd.stdout = .Capture
+        cmd.stderr = .Null
+        let server = std.sys.spawn_stdin(cmd)?
+        defer server.abort()
+        let bytes = std.bytes.Bytes.new()
+        let port: u64 = 0
+        while bytes.len() < 4096 && port == 0 {
+            if server.read_within(mut bytes,5_000_000_000)? == 0 { break }
+            let output = bytes.to_str()?
+            if output.ends_with("\n") {
+                for line in output.lines() {
+                    let prefix = "ACCEPT 127.0.0.1:"
+                    if line.starts_with(prefix) { port = std.num.parse_u64(line[prefix.len()..line.len()])? }
+                }
+            }
+        }
+        assert port > 0 && port <= 65535
+        let chat = custom("https://localhost:$port/v1","local",std.Redacted.new(""))?
+        let run = prepared(chat)?
+        defer close(move run)
+        let src = std.tasks.CancelSource.new()
+        defer src.close()
+        std.sys.TlsRoots.Test.set_der([])
+        let answer = try ModelProvider.next(mut run,chat,sample(),src.token())
+        assert answer is .Err(.Refused(msg)) && msg.contains("UnknownCa")
+    }
+}

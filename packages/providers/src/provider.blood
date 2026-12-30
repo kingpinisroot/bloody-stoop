@@ -1,0 +1,105 @@
+namespace bloody_stoop_providers
+
+@derive(Copy, Eq, Show)
+pub enum Provider { DeepSeek, Gemini, Custom }
+
+
+@derive(Show)
+pub enum ProviderError {
+    Busy(f64), Refused(str), Network(str), Protocol(str), ConsentRequired, Cancelled, Storage,
+}
+
+pub struct Chat {
+    priv profile: Provider,
+    priv base: str,
+    priv model: str,
+    priv key: std.Redacted<str>,
+    priv host: Option<str>,
+    priv rpm: u64 = 0,
+    priv silence_ms: u64 = 30_000,
+}
+
+@derive(Copy)
+pub struct Picture {
+    pub max_pixels: u64,
+    pub quality: u64 = 80,
+    pub grid: Option<u64> = .None,
+}
+
+pub struct Status {
+    pub provider: Provider,
+    pub host: Option<str>,
+    pub model: str,
+    pub key_set: bool,
+    pub consent_given: bool,
+    pub picture: Picture,
+}
+
+pub struct Image { pub mime: str, pub data: str }
+pub enum Turn {
+    User { text: str, image: Option<Image> },
+    Tool { id: str, text: str, image: Option<Image> },
+    Assistant { raw: std.json.Value },
+}
+pub struct Request {
+    pub system: str,
+    pub tools: Vec<std.json.Value>,
+    pub turns: Vec<Turn>,
+}
+
+pub struct Reply {
+    pub text: str,
+    pub calls: Vec<std.json.Value>,
+    pub raw: std.json.Value,
+    pub tokens: std.json.Value,
+    pub ttft_ms: u64,
+    pub total_ms: u64,
+}
+
+priv fn invalid() -> ProviderError { .Protocol("Invalid provider response") }
+
+priv fn parse(raw: str) -> std.json.Value fails { ProviderError } {
+    std.json.Value.parse(raw) catch { _ => fail invalid() }
+}
+
+priv fn get(obj: std.json.Value, key: str) -> std.json.Value {
+    obj.get(key) ?? std.json.Value.Null
+}
+
+priv fn string(obj: std.json.Value, key: str) -> str {
+    let .Some(v) = obj.get_view(key) else { return "" }
+    v.as_str() ?? ""
+}
+
+priv fn quote(s: str) -> str { std.json.encode(s) }
+
+priv fn except(obj: std.json.Value, a: str, b: str = "") -> std.json.ObjectBuilder {
+    let out = std.json.object()
+    if obj is .Object { keys, values } {
+        for i in 0u64..keys.len() {
+            if keys[i] != a && keys[i] != b { out.push(keys[i],values[i]) }
+        }
+    }
+    out
+}
+
+// Never interpolate URL, body, server-supplied detail, or an underlying error.
+priv fn scrub(err: http.ClientError) -> ProviderError {
+    if err is .Request { kind, .. } {
+        match kind {
+            .Cancelled => return .Cancelled,
+            .Timeout { .. } => return .Network("Provider stopped sending data"),
+            .Tls { kind: cause, .. } => {
+                if cause is .UnknownCa { return .Refused("TLS: UnknownCa") }
+                if cause is .BadCert { return .Refused("TLS: BadCert") }
+                if cause is .HostnameMismatch { return .Refused("TLS: HostnameMismatch") }
+                if cause is .Expired { return .Refused("TLS: Expired") }
+                return .Refused("TLS verification or handshake failed")
+            },
+            .Insecure | .Downgrade { .. } | .PrivateAddress { .. } | .InvalidUrl { .. } | .InvalidHeader { .. } =>
+                return .Refused("Unsafe provider endpoint or header"),
+            _ => {},
+        }
+    }
+    .Network("Provider connection failed")
+}

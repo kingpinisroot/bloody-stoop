@@ -1,0 +1,67 @@
+namespace bloody_stoop_providers
+
+// Keep the GUI dependency pointing at providers. The front end retains the
+// image bytes and drops the IDs returned in pruned_image_ids after prepare.
+pub fn from_prepared(turn: std.json.Value, move tools: Vec<std.json.Value>, images: Map<str,str>) -> Request fails { ProviderError } {
+    let system = string(turn,"system")
+    let .Some(history) = turn.get_view("turns") else { fail invalid() }
+    if system == "" || !history.is_array() || turn.get_view("stuck") is .Some(_) { fail invalid() }
+    let turns: Vec<Turn> = []
+    for i in 0u64..history.len() {
+        let .Some(item) = history.at_view(i) else { fail invalid() }
+        let role = string(item,"role")
+        if role == "assistant" {
+            turns.push(.Assistant { raw: get(item,"raw") })
+            continue
+        }
+        let image: Option<Image> = .None
+        if item.get_view("image") is .Some(pic) {
+            let id = string(pic,"image_id")
+            let .Some(data) = images.get_view(id) else { fail .Protocol("Missing screenshot") }
+            image = .Some(Image { mime: string(pic,"mime"), data: data.to_owned() })
+        }
+        let text = string(item,"text")
+        if role == "user" { turns.push(.User { text: move text, image: move image }) }
+        else if role == "tool" { turns.push(.Tool { id: string(item,"id"), text: move text, image: move image }) }
+        else { fail invalid() }
+    }
+    Request { system: move system, tools: move tools, turns: move turns }
+}
+
+// GUI-independent adapter. A task owns one linear Run and one cancellation
+// token. Approval and execution results go back to prepare via the core's
+// step_index/result records. Only the core's plan is eligible for execution.
+pub service ModelBackend default ModelBackend.Live {
+    fn ready(chat: Chat) -> bool;
+    fn start_task(chat: Chat, task: str, home: str, full: bool) -> Run fails { ProviderError };
+    fn send_approval(chat: Chat, yes: bool) fails { ProviderError };
+    fn submit(mut run: Run, chat: Chat, turn: std.json.Value, move tools: Vec<std.json.Value>,
+        images: Map<str,str>, token: std.tasks.CancelToken) -> Outcome fails { ProviderError };
+    fn cancel(token: std.tasks.CancelToken);
+    fn kill(move run: Run, token: std.tasks.CancelToken);
+}
+
+pub layer ModelBackend.Live: ModelBackend needs { ModelProvider, std.sys.Process, std.sys.Fs, std.os.Libc } {
+    fn ready(chat: Chat) -> bool {
+        let .Ok(status) = try ModelProvider.describe(chat) else { return false }
+        status.consent_given && (status.provider == .Custom || status.key_set)
+    }
+    fn start_task(chat: Chat, task: str, home: str, full: bool) -> Run fails { ProviderError } {
+        ModelProvider.check(chat,false)?
+        bloody_stoop_providers.start_task(chat,task,home,full)?
+    }
+    fn send_approval(chat: Chat, yes: bool) fails { ProviderError } {
+        if !yes { fail .ConsentRequired }
+        ModelProvider.check(chat,true)?
+    }
+    fn submit(mut run: Run, chat: Chat, turn: std.json.Value, move tools: Vec<std.json.Value>,
+        images: Map<str,str>, token: std.tasks.CancelToken) -> Outcome fails { ProviderError } {
+        let input = from_prepared(turn,move tools,images)?
+        ModelProvider.next(mut run,chat,input,token)?
+    }
+    fn cancel(token: std.tasks.CancelToken) { ModelProvider.cancel(token) }
+    fn kill(move run: Run, token: std.tasks.CancelToken) {
+        ModelProvider.cancel(token)
+        close(move run)
+    }
+}

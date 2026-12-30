@@ -1,0 +1,222 @@
+namespace bloody_stoop_providers
+
+pub fn picture(p: Provider) -> Picture {
+    if p == .Gemini { return Picture { max_pixels: 1920*1080, grid: .Some(1000) } }
+    Picture { max_pixels: 1600*900 }
+}
+
+priv fn trim_slashes(s: str) -> str {
+    let end = s.len()
+    while end > 0 && s.byte(end-1) == 47 { end -= 1 }
+    s[0..end].clone()
+}
+
+priv fn bad_url() -> ProviderError { .Refused("STOOP_CUSTOM_URL is not a base URL") }
+
+pub fn address(input: str) -> str fails { ProviderError } {
+    let base = trim_slashes(input.trim())
+    if base.ends_with("/chat/completions") {
+        base = trim_slashes(base[0..base.len()-17])
+    }
+    if base.is_empty() { fail .Refused("STOOP_CUSTOM_URL is missing") }
+    for c in base.chars() {
+        if std.text.is_whitespace(c) || c < 32 || c == 127 || c == 63 || c == 35 || c == 92 {
+            fail bad_url()
+        }
+    }
+    let u = http.parse_url(base) catch { _ => fail bad_url() }
+    let _ = tls.ServerName.parse(u.host) catch { _ => fail bad_url() }
+    // The URL parser may lowercase a name. Only grant the exception to
+    // canonical spellings in the original authority.
+    if local(u.host) {
+        let start = (base.find("://") ?? fail bad_url())+3
+        let end = base.find_from("/",start) ?? base.len()
+        let authority: view str = base[start..end]
+        let host = if u.host == "::1" { "[::1]" } else { u.host.clone() }
+        if authority != host && !authority.starts_with("$host:") { fail bad_url() }
+    }
+    base
+}
+
+priv fn local(host: str) -> bool {
+    if host == "localhost" || host == "[::1]" || host == "::1" { return true }
+    if !host.starts_with("127.") { return false }
+    let bytes = host.split(".")
+    if bytes.len() != 4 { return false }
+    for octet in bytes {
+        if octet.is_empty() || octet.len() > 3 || (octet.len() > 1 && octet.starts_with("0")) { return false }
+        for i in 0u64..octet.len() { if !std.text.is_ascii_digit(octet.byte(i)) { return false } }
+        if (std.num.parse_u64(octet) ?? 256) > 255 { return false }
+    }
+    true
+}
+
+pub fn custom(url: str, model: str, move key: std.Redacted<str>) -> Chat fails { ProviderError } {
+    if model.trim().is_empty() { fail .Refused("STOOP_CUSTOM_MODEL is missing") }
+    let base = address(url)?
+    let u = http.parse_url(base) catch { _ => fail bad_url() }
+    let host: Option<str> = if local(u.host) { .None } else {
+        let origin = http.origin(u)
+        let start = (origin.find("://") ?? fail bad_url()) + 3
+        .Some(origin[start..origin.len()].clone())
+    }
+    Chat { profile: .Custom, base: move base, model: model.trim(), key: std.Redacted.new(key.expose().trim()), host: move host, silence_ms: 90_000 }
+}
+
+priv fn setting(snapshot: config.Snapshot, name: str) -> str {
+    if snapshot.get_str(name) is .Some(s) { return s.to_owned() }
+    ""
+}
+
+priv fn profile(snapshot: config.Snapshot, explicit: str) -> Chat fails { ProviderError } {
+    let name = explicit.clone()
+    if name == "" {
+        let preset = setting(snapshot,"STOOP_PROFILE")
+        if preset == "turbo" { name = "gemini" }
+        else if preset != "" { fail .Refused("Unknown profile. Available: turbo") }
+        else {
+            name = setting(snapshot,"BLOODY_STOOP_PROVIDER")
+            if name == "" { name = setting(snapshot,"STOOP_PROVIDER") }
+            if name == "" { name = "deepseek" }
+        }
+    }
+    // Never combine an endpoint from one namespace with a key from the other.
+    let gui = snapshot.contains("BLOODY_STOOP_CUSTOM_URL") || snapshot.contains("BLOODY_STOOP_CUSTOM_MODEL")
+    let var = match name {
+        "deepseek" => "DEEPSEEK_API_KEY",
+        "gemini" => "GEMINI_API_KEY",
+        "custom" => if gui { "BLOODY_STOOP_CUSTOM_KEY" } else { "STOOP_CUSTOM_KEY" },
+        _ => fail .Refused("Unknown provider. Available: deepseek, gemini, custom"),
+    }
+    let saved = snapshot.get<std.Redacted<str>>(var) catch { _ => fail .Storage }
+    let key = saved ?? std.Redacted.new("")
+    if name == "custom" {
+        let prefix = if gui { "BLOODY_STOOP" } else { "STOOP" }
+        return custom(setting(snapshot,"${prefix}_CUSTOM_URL"),setting(snapshot,"${prefix}_CUSTOM_MODEL"),move key)?
+    }
+    if key.eq_str("") { fail .Refused("$var is missing. Add it to bloody-stoop/.env.") }
+    if name == "deepseek" {
+        return Chat { profile: .DeepSeek, base: "https://api.deepseek.com", model: "deepseek-flash",
+            host: .Some("api.deepseek.com"), key: move key }
+    }
+    let rpm: u64 = 15
+    if snapshot.get_str("STOOP_RPM") is .Some(raw) {
+        let value = raw.trim()
+        if value != "" {
+            rpm = std.num.parse_u64(value) catch { _ => fail .Refused("STOOP_RPM must be a nonnegative integer") }
+        }
+    }
+    Chat { profile: .Gemini, base: "https://generativelanguage.googleapis.com/v1beta/openai",
+        model: "gemini-3.5-flash-lite", host: .Some("generativelanguage.googleapis.com"), key: move key, rpm }
+}
+
+pub fn configure(explicit: str, managed: bool) -> Chat needs { std.sys.Env, std.sys.Fs, std.os.Libc } fails { ProviderError } {
+    let source = read_file(directory(false)?,".env")? ?? ""
+    let keys: Vec<str> = ["STOOP_PROVIDER","BLOODY_STOOP_PROVIDER","STOOP_CUSTOM_MODEL","STOOP_CUSTOM_KEY",
+        "STOOP_CUSTOM_URL","DEEPSEEK_API_KEY","GEMINI_API_KEY",
+        "BLOODY_STOOP_CUSTOM_URL","BLOODY_STOOP_CUSTOM_MODEL","BLOODY_STOOP_CUSTOM_KEY"]
+    let loader = config.Loader.new()
+    if managed { loader = loader.with_env_keys(keys.view_of()) }
+    loader = loader.with_dotenv_str(source,"bloody-stoop")
+    if !managed { loader = loader.with_env_keys(keys.view_of()) }
+    let more: Vec<str> = ["STOOP_RPM","STOOP_PROFILE"]
+    let snapshot = loader.with_env_keys(more.view_of()).finish() catch { _ => fail .Storage }
+    profile(snapshot,explicit)?
+}
+
+priv fn pace(path: str, limit: u64, take: bool) -> f64 needs { std.sys.Fs, std.os.Libc, std.sys.Clock } fails { ProviderError } {
+    if limit == 0 { return 0.0 }
+    let dir = locked(path)?
+    defer dir.close_quiet()
+    let now = std.sys.Clock.wall().ns.to_u64()/1_000_000
+    let file = "gemini-requests.json"
+    let text = read_at(dir,file)? ?? ""
+    let times: Vec<u64> = []
+    for line in text.lines() {
+        if line == "" { continue }
+        let at = std.num.parse_u64(line) catch { _ => fail .Storage }
+        if at <= now && now-at < 61_000 { times.push(at) }
+    }
+    if times.len() >= limit {
+        return (61_000-(now-times[times.len()-limit])).to_f64()/1000.0
+    }
+    if take {
+        let out = ""
+        for at in times { out.push("$at\n") }
+        out.push("$now\n")
+        replace_file(dir,file,out)?
+    }
+    0.0
+}
+
+priv const RULE: str = "You can only reply with tool calls. Put the sentence that starts a reply into note. Where these instructions say to reply without calling act, call done and put the reply into result."
+priv const NOTE: str = r#"{"type":"string","description":"In the language of the task, short: what you see and what you do next. Also every fact you need later, for example the matches found so far, because older screenshots are removed."}"#
+priv const DONE: str = r#"{"name":"done","description":"End the task. Only call this when it is finished or cannot be done, for example because the user declined, never together with another tool and never to announce a next step. If the task is about all of something, scroll through the whole list first. What you see is often only its beginning.","parameters":{"type":"object","required":["result"],"additionalProperties":false,"properties":{"result":{"type":"string","description":"The result for the user, in the language of the task and as short as it can be and still be true. For a question only the answer itself, for example \"6.4 GiB of 16 GiB free\", without how you found it. Say it if something did not work or is missing."}}}}"#
+
+priv fn noted(tool: std.json.Value) -> str fails { ProviderError } {
+    let params = get(tool,"parameters")
+    let props = except(get(params,"properties"),"note")
+    props.push("note",parse(NOTE)?)
+    let required: Vec<str> = ["note"]
+    let list = get(params,"required")
+    for i in 0u64..list.len() {
+        let .Some(v) = list.at_view(i) else { fail invalid() }
+        let .Some(key) = v.as_str() else { fail invalid() }
+        if key != "note" { required.push(move key) }
+    }
+    let schema = except(params,"required","properties")
+    schema.push("properties",props.finish())
+    schema.push("required",parse(std.json.encode(required))?)
+    let out = except(tool,"parameters")
+    out.push("parameters",schema.finish())
+    out.finish().encode()
+}
+
+// Gemini uses String(result ?? "") for a final done call.
+priv fn result_text(value: std.json.Value) -> str {
+    if value.is_null() { return "" }
+    if value.as_str() is .Some(text) { return move text }
+    if value.is_object() { return "[object Object]" }
+    if value.is_array() {
+        let items: Vec<str> = []
+        for i in 0u64..value.len() {
+            if value.at_view(i) is .Some(item) { items.push(result_text(item)) }
+        }
+        return std.text.join(items,",")
+    }
+    value.encode()
+}
+
+priv fn rewrite(mut reply: Reply) fails { ProviderError } {
+    let said: Vec<str> = []
+    if reply.text != "" { said.push(reply.text.clone()) }
+    let result: Option<str> = .None
+    let raw = get(reply.raw,"tool_calls")
+    let kept: Vec<std.json.Value> = []
+    let calls: Vec<std.json.Value> = []
+    for i in 0u64..reply.calls.len() {
+        let call: view std.json.Value = reply.calls[i]
+        let args = get(call,"args")
+        if string(call,"name") == "done" {
+            if result is .None { result = .Some(result_text(get(args,"result"))) }
+            continue
+        }
+        kept.push(raw.at(i) catch { _ => fail invalid() })
+        if args.is_object() {
+            if args.get_view("note") is .Some(v) && v.as_str() is .Some(note) && !said.contains(note) {
+                said.push(move note)
+            }
+            let out = except(call,"args")
+            out.push("args",except(args,"note").finish())
+            calls.push(out.finish())
+        } else { calls.push(call.to_owned()) }
+    }
+    reply.calls = move calls
+    if reply.calls.is_empty() && result is .Some(text) {
+        reply.text = text.clone()
+        reply.raw = assistant(text,[])?
+    } else {
+        reply.raw = assistant(reply.text,kept)?
+        reply.text = std.text.join(said," ")
+    }
+}

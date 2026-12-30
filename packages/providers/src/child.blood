@@ -1,0 +1,120 @@
+namespace bloody_stoop_providers
+
+priv const LINE_LIMIT: u64 = 1_048_576
+
+priv fn core_error() -> ProviderError { .Refused("Core session unavailable") }
+
+priv fn open_core(path: str) -> std.os.Fd needs { std.os.Libc } fails { ProviderError } {
+    let parts = (checked_path(path) catch { _ => fail core_error() }).split("/")
+    let dir = std.os.DirFd.open_dir_nofollow("/") catch { _ => fail core_error() }
+    let leaf = parts.len()-1
+    for i in 1u64..leaf {
+        let next = try dir.open_dir_at_nofollow(parts[i])
+        dir.close_quiet()
+        dir = match move next {
+            .Ok(d) => move d,
+            .Err(_) => fail core_error(),
+        }
+    }
+    defer dir.close_quiet()
+    let flags = std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.o_nofollow() | std.os.O_CLOEXEC
+    dir.open_at_bytes(parts[leaf],flags,0) catch { _ => fail core_error() }
+}
+
+priv fn spawn_core(path: str) -> std.sys.PipeChild needs { std.sys.Process, std.sys.Fs, std.os.Libc } fails { ProviderError } {
+    let fd = open_core(path)?
+    defer std.os.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd) catch { _ => fail core_error() }
+    let uid = std.sys.stat_uid(fd.fstat() catch { _ => fail core_error() })
+    // 0111 executable, 0022 group or other writable.
+    if st.kind != .File || (st.mode & 73) == 0 || (st.mode & 18) != 0
+        || (uid != 0 && std.os.current_euid() != .Some(uid)) { fail core_error() }
+    // Blood has no fexecve. Linux resolves this descriptor in the child
+    // before close-on-exec releases it. Never reopen the original pathname.
+    let cmd = std.sys.command("/proc/self/fd/${fd.borrow().raw_fd()}")
+    cmd.stdout = .Capture
+    cmd.stderr = .Null
+    cmd.env = .Some([])
+    std.sys.spawn_stdin(cmd) catch { _ => fail core_error() }
+}
+
+priv fn response(bytes: [u8], id: str) -> std.json.Value fails { ProviderError } {
+    let doc = std.json.Doc.parse_bytes(bytes) catch { _ => fail core_error() }
+    let root = doc.root()
+    if !root.is_object() { fail core_error() }
+    let fields = root.fields()
+    let version = false
+    let echoed = false
+    let ok: Option<bool> = .None
+    let error = false
+    while fields.next(root) is .Some(field) {
+        let v = field.value
+        if field.key_eq("v") {
+            if version || !v.is_number() || v.raw_bytes().len() != 1 || v.as_u64() != .Some(1) { fail core_error() }
+            version = true
+        } else if field.key_eq("id") {
+            if echoed || (v.as_str() ?? "") != id { fail core_error() }
+            echoed = true
+        } else if field.key_eq("ok") {
+            if ok is .Some(_) || !v.is_bool() { fail core_error() }
+            ok = v.as_bool()
+        } else if field.key_eq("error") {
+            if error || !v.is_object() || v.len() != 2 { fail core_error() }
+            let .Some(code) = v.get("code") else { fail core_error() }
+            let .Some(message) = v.get("message") else { fail core_error() }
+            if !code.is_str() || !message.is_str() { fail core_error() }
+            error = true
+        }
+    }
+    let .Some(success) = ok else { fail core_error() }
+    if !version || !echoed || success == error { fail core_error() }
+    root.to_value()
+}
+
+priv fn round_trip(mut child: std.sys.PipeChild, line: str, id: str) -> std.json.Value needs { std.sys.Process } fails { ProviderError } {
+    child.write_all(line) catch { _ => fail core_error() }
+    let bytes = std.bytes.Bytes.new()
+    loop {
+        let start = bytes.len()
+        let n = child.read_within(mut bytes,5_000_000_000) catch { _ => fail core_error() }
+        if n == 0 { fail core_error() }
+        let buf = bytes.view_of()
+        let end = std.bytes.find_byte(buf,start,buf.len(),10)
+        let size = if end > 0 && buf[end-1] == 13 { end-1 } else { end }
+        if size > LINE_LIMIT { fail core_error() }
+        if end < buf.len() {
+            if end+1 != buf.len() { fail core_error() }
+            return response(buf[0..size],id)?
+        }
+    }
+}
+
+priv fn request_line(seq: u64, op: str, fields: str) -> str {
+    "{\"v\":1,\"id\":\"p-$seq\",\"op\":${quote(op)}$fields}\n"
+}
+
+priv fn exchange(mut run: Run, op: str, fields: str = "") -> std.json.Value needs { std.sys.Process } fails { ProviderError } {
+    if run.child is .None || run.sequence == std.u64.MAX { fail core_error() }
+    let seq = run.sequence+1
+    let line = request_line(seq,op,fields)
+    if line.len() > LINE_LIMIT+1 { fail invalid() }
+    run.sequence = seq
+    let .Some(child) = move run.child.take() else { fail core_error() }
+    let result = round_trip(mut child,line,"p-$seq") catch { _ => {
+        child.abort()
+        run.prepared = false
+        fail core_error()
+    } }
+    let old = std.mem.replace(mut run.child,.Some(move child))
+    if move old is .Some(unexpected) { unexpected.abort() }
+    if !(get(result,"ok").as_bool() ?? false) {
+        if string(get(result,"error"),"code") == "stream_cut_off" { fail .Protocol("Provider cut off the answer") }
+        fail invalid()
+    }
+    move result
+}
+
+pub fn close(move run: Run) needs { std.sys.Process } {
+    let Run { child, .. } = move run
+    if move child is .Some(peer) { peer.abort() }
+}

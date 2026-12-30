@@ -1,0 +1,407 @@
+namespace bloody_stoop_providers
+
+priv const END: str = "data: {\"choices\":[{\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":8,\"prompt_tokens_details\":{\"cached_tokens\":3}}}\n\n"
+priv const CUT: str = "data: {\"choices\":[{\"finish_reason\":\"stop\"}]}\n"
+priv const HELLO: str = "data: {\"choices\":[{\"delta\":{\"content\":\"Hello\"}}]}\n\n"
+
+priv fn tool_line(piece: str, prefix: str = "") -> str {
+    "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{$prefix\"function\":{\"name\":\"act\",\"arguments\":${quote(piece)}}}]}}]}\n"
+}
+
+priv fn shot_at(id: str) -> std.json.Value fails { ProviderError } {
+    parse("{\"width\":1280,\"height\":720,\"image_width\":1280,\"image_height\":720,\"mime\":\"image/png\",\"image_id\":${quote(id)}}")?
+}
+
+priv fn prepared(chat: Chat) -> Run needs { std.sys.Process, std.sys.Fs, std.os.Libc } fails { ProviderError } {
+    let run = test_start(chat,"Open Files","/home/test",true)?
+    errdefer close(move run)
+    let _ = prepare(mut run,shot_at("first")?,[])?
+    move run
+}
+
+priv fn sample() -> Request {
+    Request { system: "GNOME", tools: [], turns: [.User { text: "Open Files", image: .None }] }
+}
+
+// HttpStream operates below http.Client. Feed stub chunks through the exact
+// same byte framing, listener, core session and finish path used by Live.
+priv layer Replay: Transport needs { http.Client, std.sys.Process, EarlyAction, std.sys.Clock } {
+    fn send(mut run: Run, req: http.ClientRequest, _cancel: std.tasks.CancelToken, mut f: Frame) fails { ProviderError } {
+        let response = http.Client.open(req) catch { e => fail scrub(e) }
+        let (status,_,handle) = response.into_parts()
+        defer http.Client.close_body_quiet(move handle)
+        let bytes = std.bytes.Bytes.new()
+        loop {
+            let chunk = http.Client.read_body(mut handle,16_384) catch { e => fail scrub(e) }
+            if status < 300 { feed(mut f,mut run,chunk.data.view_of(),std.sys.Clock.now())? }
+            else { bytes.push_bytes(chunk.data.view_of()) }
+            if chunk.done { break }
+        }
+        if status >= 300 { fail http_error(status,bytes.to_str() ?? "") }
+    }
+}
+
+priv fn replay(chat: Chat, text: str, size: u64) -> Reply needs { std.sys.Process, std.sys.Fs, std.os.Libc, Transport, http.ClientStubCtrl, std.sys.Random } fails { ProviderError } {
+    http.ClientStubCtrl.clear_routes()
+    http.ClientStubCtrl.set_chunk_size(size)
+    http.ClientStubCtrl.on(.Post,.Any,200,text)
+    let run = prepared(chat)?
+    defer close(move run)
+    let _ = exchange(mut run,"sse_reset",",\"usage_optional\":${chat.profile == .Custom}")?
+    let f = frame(0)?
+    let source = std.tasks.CancelSource.new()
+    defer source.close()
+    Transport.send(mut run,request(chat,"{}")?,source.token(),mut f)?
+    finish(mut f,mut run,chat,100_000_000)?
+}
+
+test "sse_fragmented_chunks_reassemble" {
+    provide { std.sys.Random.Live, std.sys.SystemFs, std.os.Libc, std.sys.SystemProcess, http.Client.Stub(http.ClientStubConfig.empty()), EarlyAction.Defer, std.sys.Clock.Test, Replay } {
+        let tool = tool_line(r#"{"actions":[{"action":"key","keys":"a"}]}"#,r#""index":0,"id":"x","#)
+        let full = replay(fixture(),"$HELLO$tool$END",0)?
+        let split = replay(fixture(),"$HELLO$tool$END",1)?
+        assert split.text == "Hello" && full.raw.encode() == split.raw.encode()
+        assert split.raw.encode().contains(r#""type":"function""#)
+        assert split.calls.len() == 1 && get(split.tokens,"cached").as_u64() == .Some(3)
+        assert get(split.tokens,"input").as_u64() == .Some(12) && get(split.tokens,"output").as_u64() == .Some(8)
+    }
+}
+
+test "sse_split_utf8_and_escape_survive" {
+    provide { std.sys.Random.Live, std.sys.SystemFs, std.os.Libc, std.sys.SystemProcess, http.Client.Stub(http.ClientStubConfig.empty()), EarlyAction.Defer, std.sys.Clock.Test, Replay } {
+        let line = r#"data: {"choices":[{"delta":{"content":"文\u00e9\"🙂"}}]}"#
+        let tool = tool_line(r#"{"note":"文\u00e9\"🙂"}"#)
+        let r = replay(fixture(),"$line\n$tool$END",1)?
+        assert r.text == "文é\"🙂" && string(get(r.calls[0],"args"),"note") == r.text
+    }
+}
+
+test "sse_done_and_keepalive_lines_ignored" {
+    provide { std.sys.Random.Live, std.sys.SystemFs, std.os.Libc, std.sys.SystemProcess, http.Client.Stub(http.ClientStubConfig.empty()), EarlyAction.Defer, std.sys.Clock.Test, Replay } {
+        let r = replay(fixture(),": ping\r\n\ndata: [DONE]\n$HELLO$END\ndata: [DONE]\r\n",3)?
+        assert r.text == "Hello" && r.calls.is_empty()
+    }
+}
+
+test "toolcall_deltas_concatenate_and_listen_per_piece" {
+    provide { std.sys.Random.Live, std.sys.SystemFs, std.os.Libc, std.sys.SystemProcess, EarlyAction.Defer } {
+        let run = prepared(fixture())?
+        defer close(move run)
+        let f = frame(0)?
+        let first = tool_line("{\"actions\":[",r#""index":0,"id":"stable","#)
+        let second = tool_line(r#"{"action":"key","keys":"a","critical":false}"#,r#""index":0,"#)
+        let third = tool_line("]}",r#""index":0,"#)
+        feed(mut f,mut run,"$first$second$third$END",5_000_000)?
+        assert f.pieces == 3 && run.heard && run.waiting
+        let r = finish(mut f,mut run,fixture(),9_000_000)?
+        assert r.ttft_ms == 5 && r.total_ms == 9
+        assert string(r.calls[0],"id") == "stable" && string(r.calls[0],"name") == "act"
+        assert get(get(r.calls[0],"args"),"actions").len() == 1
+    }
+}
+
+test "gemini_unnumbered_calls_and_extra_preserved" {
+    provide { std.sys.Random.Live, std.sys.SystemFs, std.os.Libc, std.sys.SystemProcess, http.Client.Stub(http.ClientStubConfig.empty()), EarlyAction.Defer, std.sys.Clock.Test, Replay } {
+        let chat = fixture()
+        chat.profile = .Gemini
+        let first = tool_line("{}",r#""extra":{"signature":"abc"},"#)
+        let second = tool_line("{}",r#""unknown":[1,2],"#)
+        let r = replay(chat,"$first$second$END",1)?
+        assert r.calls.len() == 2 && r.raw.encode().contains(r#""signature":"abc""#)
+        assert r.raw.encode().contains(r#""unknown":[1,2]"#)
+    }
+}
+
+test "broken_tool_json_args_undefined_raw_reset" {
+    provide { std.sys.Random.Live, std.sys.SystemFs, std.os.Libc, std.sys.SystemProcess, http.Client.Stub(http.ClientStubConfig.empty()), EarlyAction.Defer, std.sys.Clock.Test, Replay } {
+        let line = tool_line("{nope")
+        let r = replay(fixture(),"$line$END",2)?
+        assert r.calls[0].get_view("args") is .None && r.raw.encode().contains(r#""arguments":"{}""#)
+        let req = Request { system: "s", tools: [], turns: [.Assistant { raw: r.raw.clone() }] }
+        assert parse(body(fixture(),req)?)?.is_object()
+    }
+}
+
+test "missing_usage_or_bad_finish_is_cutoff_error" {
+    provide { std.sys.Random.Live, std.sys.SystemFs, std.os.Libc, std.sys.SystemProcess, http.Client.Stub(http.ClientStubConfig.empty()), EarlyAction.Defer, std.sys.Clock.Test, Replay } {
+        assert (try replay(fixture(),CUT,1)) is .Err(.Protocol(_))
+        let chat = custom("http://localhost:11434/v1","local",std.Redacted.new(""))?
+        assert replay(chat,"$HELLO$CUT",1)?.text == "Hello"
+        assert (try replay(chat,END.replace("stop","connection lost"),1)) is .Err(.Protocol(_))
+    }
+}
+
+priv fn test_dir() -> str needs { std.sys.Fs, std.sys.Env.TestControl } fails { std.sys.IoError } {
+    let path = "${std.sys.Fs.read_link("/proc/self/cwd")?}/target/provider-test-${std.perf.now_ns()}"
+    std.sys.Fs.create_dir_mode(path,448)?
+    std.sys.Env.Test.set("XDG_CONFIG_HOME",path)
+    std.sys.Env.Test.set("XDG_STATE_HOME",path)
+    path
+}
+
+priv fn discard_dir(dir: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.remove_tree(dir) catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+priv layer Executed: EarlyAction {
+    fn perform(step: std.json.Value) -> Option<Execution> {
+        if string(step,"label") == "Press a" { return .Some(Execution { result: "Done." }) }
+        .None
+    }
+}
+
+priv fn route(status: u16, text: str) needs { http.ClientStubCtrl } {
+    http.ClientStubCtrl.clear_routes()
+    http.ClientStubCtrl.on(.Post,.Any,status,text)
+}
+
+priv layer Recover: Transport needs { Transport, http.ClientStubCtrl } {
+    fn send(mut run: Run, req: http.ClientRequest, cancel: std.tasks.CancelToken, mut f: Frame) fails { ProviderError } {
+        if http.ClientStubCtrl.request_count() == 2 { route(200,"$HELLO$END") }
+        Transport.send(mut run,req,cancel,mut f)?
+    }
+}
+
+test "http429_retrydelay_busy_then_fresh_turn" {
+    provide { std.sys.Random.Live, std.sys.SystemProcess, std.sys.SystemFs, std.os.Libc, std.sys.Env.Test, std.sys.Clock.Test,
+        std.tasks.Tasks.Deterministic, http.Client.Stub(http.ClientStubConfig.empty()), Executed, Replay } {
+        let root = test_dir()?
+        defer discard_dir(root)
+        let chat = fixture()
+        consent(directory(false)?,chat,true)?
+        let run = prepared(chat)?
+        defer close(move run)
+        let source = std.tasks.CancelSource.new()
+        defer source.close()
+        route(429,r#"{"error":{"details":[{"retryDelay": "12s"}]}}"#)
+        for i in 1u64..=3u64 {
+            assert next_turn(mut run,chat,sample(),source.token())? is .Refresh
+            assert !run.prepared && run.waited == i && http.ClientStubCtrl.request_count() == i
+            let turn = prepare(mut run,shot_at("fresh-$i")?,[])?
+            assert turn.encode().contains("fresh-$i")
+        }
+        assert (try next_turn(mut run,chat,sample(),source.token())) is .Err(.Busy(t)) && t == 12.0
+        assert std.sys.Clock.now() == 36_000_000_000 && http.ClientStubCtrl.request_count() == 4
+    }
+}
+
+test "http429_huge_retrydelay_refused_quota" {
+    provide { std.sys.Random.Live, std.sys.SystemProcess, std.sys.SystemFs, std.os.Libc, std.sys.Env.Test, std.sys.Clock.Test,
+        std.tasks.Tasks.Deterministic, http.Client.Stub(http.ClientStubConfig.empty()), Executed, Replay } {
+        let chat = custom("http://localhost:9000","model",std.Redacted.new(""))?
+        let run = prepared(chat)?
+        defer close(move run)
+        let source = std.tasks.CancelSource.new()
+        defer source.close()
+        route(429,r#"{"retryDelay":"7200s"}"#)
+        let answer = try ask(mut run,chat,sample(),source.token())
+        assert answer is .Err(.Refused(msg)) && msg.contains("2 hours")
+        assert http.ClientStubCtrl.request_count() == 1
+        assert http_error(429,r#"{"retryDelay":"60s"}"#) is .Busy(t) && t == 60.0
+    }
+}
+
+test "http4xx_refused_http5xx_retried_max3" {
+    provide { std.sys.Random.Live, std.sys.SystemProcess, std.sys.SystemFs, std.os.Libc, std.sys.Env.Test, std.sys.Clock.Test,
+        std.tasks.Tasks.Deterministic, http.Client.Stub(http.ClientStubConfig.empty()), Executed, Replay } {
+        let chat = custom("http://localhost:9000","model",std.Redacted.new(""))?
+        let run = prepared(chat)?
+        defer close(move run)
+        let source = std.tasks.CancelSource.new()
+        defer source.close()
+        route(401,"denied")
+        assert (try ask(mut run,chat,sample(),source.token())) is .Err(.Refused(_))
+        assert http.ClientStubCtrl.request_count() == 1
+        http.ClientStubCtrl.clear_requests()
+        route(500,"unavailable")
+        assert (try ask(mut run,chat,sample(),source.token())) is .Err(.Network(_))
+        assert http.ClientStubCtrl.request_count() == 3 && std.sys.Clock.now() == 3_000_000_000
+        http.ClientStubCtrl.clear_requests()
+        provide { Recover } {
+            assert ask(mut run,chat,sample(),source.token())?.text == "Hello"
+        }
+        assert http.ClientStubCtrl.request_count() == 3 && std.sys.Clock.now() == 6_000_000_000
+    }
+}
+
+test "secrets_never_echoed_in_http_errors" {
+    provide { std.sys.Random.Live, std.sys.SystemProcess, std.sys.SystemFs, std.os.Libc, std.sys.Env.Test, std.sys.Clock.Test,
+        std.tasks.Tasks.Deterministic, http.Client.Stub(http.ClientStubConfig.empty()), Executed, Replay } {
+        let root = test_dir()?
+        defer discard_dir(root)
+        let chat = fixture()
+        consent(directory(false)?,chat,true)?
+        let run = prepared(chat)?
+        defer close(move run)
+        let source = std.tasks.CancelSource.new()
+        defer source.close()
+        route(500,"Authorization: Bearer synthetic-value")
+        let answer = try ask(mut run,chat,sample(),source.token())
+        assert answer is .Err(e) && !"$e".contains("synthetic-value")
+        let key = std.Redacted.new("synthetic-value")
+        assert !"$key".contains("synthetic-value") && !std.json.encode(key).contains("synthetic-value")
+        let err = scrub(.Request { method: .Post, url: "https://u:synthetic-value@invalid", kind: .Dns { host: "invalid", detail: "synthetic-value" } })
+        assert !"$err".contains("synthetic-value") && !"$err".contains("invalid")
+        let req = request(chat,body(chat,sample())?)?
+        assert req.headers.get("authorization") == .Some("Bearer synthetic-value")
+        assert req.url == "https://api.deepseek.com/chat/completions" && !body(chat,sample())?.contains("synthetic-value")
+    }
+}
+
+test "stream_abort_after_heard_sets_eager_false" {
+    provide { std.sys.Random.Live, std.sys.SystemProcess, std.sys.SystemFs, std.os.Libc, std.sys.Env.Test, std.sys.Clock.Test,
+        std.tasks.Tasks.Deterministic, http.Client.Stub(http.ClientStubConfig.empty()), Executed, Replay } {
+        let root = test_dir()?
+        defer discard_dir(root)
+        let chat = fixture()
+        consent(directory(false)?,chat,true)?
+        let source = std.tasks.CancelSource.new()
+        defer source.close()
+        let run = prepared(chat)?
+        defer close(move run)
+        let piece = tool_line(r#"{"actions":[{"action":"key","keys":"a","critical":false}]}"#)
+        route(200,piece)
+        assert next_turn(mut run,chat,sample(),source.token())? is .Interrupted { .. }
+        assert !run.eager && run.heard && run.early.len() == 1 && http.ClientStubCtrl.request_count() == 1
+        let follow = prepare(mut run,shot_at("next")?,[])?
+        assert follow.encode().contains("already carried out") && follow.encode().contains("Press a: Done.")
+        assert (try exchange(mut run,"planner_begin")) is .Err(_)
+        let blocked = prepared(chat)?
+        defer close(move blocked)
+        let bad = tool_line(r#"{"actions":[{"action":"type","target":"terminal","text":"rm -rf /","terminal":true,"critical":false}]}"#)
+        route(200,bad)
+        let outcome = next_turn(mut blocked,chat,sample(),source.token())?
+        assert outcome is .Interrupted { plan } && string(plan,"status") == "blocked"
+        assert blocked.early.is_empty() && http.ClientStubCtrl.request_count() == 2
+        route(200,"$bad$END")
+        let final = next_turn(mut run,chat,sample(),source.token())?
+        assert final is .Completed { plan, .. } && string(plan,"status") == "blocked"
+    }
+}
+
+test "gemini_pace_15rpm_busy_before_http" {
+    provide { std.sys.Random.Live, std.sys.SystemProcess, std.sys.SystemFs, std.os.Libc, std.sys.Env.Test, std.sys.Clock.Test,
+        std.tasks.Tasks.Deterministic, http.Client.Stub(http.ClientStubConfig.empty()), Executed, Replay } {
+        let root = test_dir()?
+        defer discard_dir(root)
+        std.sys.Env.Test.set("STOOP_PROFILE","turbo")
+        std.sys.Env.Test.set("GEMINI_API_KEY","fixture")
+        let chat = configure("",false)?
+        assert chat.profile == .Gemini && chat.rpm == 15
+        let dir = directory(true)?
+        consent(directory(false)?,chat,true)?
+        for _ in 0u64..15u64 { assert pace(dir,chat.rpm,true)? == 0.0 }
+        let again = configure("",false)?
+        let run = prepared(again)?
+        defer close(move run)
+        let source = std.tasks.CancelSource.new()
+        defer source.close()
+        assert (try ask(mut run,again,sample(),source.token())) is .Err(.Busy(t)) && t == 61.0
+        std.sys.Clock.Test.advance(std.time.millis(61_000))
+        assert http.ClientStubCtrl.request_count() == 0 && pace(dir,15,false)? == 0.0
+        std.sys.Env.Test.set("STOOP_RPM","0")
+        assert configure("",false)?.rpm == 0 && pace(dir,0,true)? == 0.0
+        std.sys.Env.Test.set("STOOP_RPM","-1")
+        assert (try configure("",false)) is .Err(.Refused(_))
+    }
+}
+
+test "gemini_note_done_rewrite" {
+    provide { std.sys.Random.Live, std.sys.SystemFs, std.os.Libc, std.sys.SystemProcess, http.Client.Stub(http.ClientStubConfig.empty()), EarlyAction.Defer, std.sys.Clock.Test, Replay } {
+        let chat = fixture()
+        chat.profile = .Gemini
+        let done = tool_line(r#"{"result":"It worked"}"#).replace("\"act\"","\"done\"")
+        let only = replay(chat,"$done$END",1)?
+        assert only.text == "It worked" && only.calls.is_empty() && only.raw.get_view("tool_calls") is .None
+        assert string(only.raw,"content") == "It worked"
+        let act = tool_line(r#"{"note":"I see it","actions":[]}"#)
+        let mixed = replay(chat,"$act$done$END",1)?
+        assert mixed.text == "I see it" && mixed.calls.len() == 1
+        assert get(mixed.calls[0],"args").get_view("note") is .None && !mixed.raw.encode().contains("done")
+        let tool = parse(r#"{"name":"act","parameters":{"properties":{"actions":{}},"required":["actions"]}}"#)?
+        let req = Request { system: "GNOME", tools: [move tool], turns: [
+            .Tool { id: "x", text: "Done.", image: .Some(Image { mime: "image/png", data: "AAAA" }) }] }
+        let encoded = body(chat,req)?
+        assert get(parse(encoded)?,"messages").len() == 3 && encoded.contains("data:image/png;base64,AAAA")
+        assert encoded.contains(RULE) && encoded.contains(r#""required":["note","actions"]"#) && encoded.contains("done")
+    }
+}
+
+test "consent_deny_sends_nothing_and_loopback_exempt" {
+    provide { std.sys.Random.Live, std.sys.SystemProcess, std.sys.SystemFs, std.os.Libc, std.sys.Env.Test, std.sys.Clock.Test,
+        std.tasks.Tasks.Deterministic, http.Client.Stub(http.ClientStubConfig.empty()), Executed, Replay } {
+        let root = test_dir()?
+        defer discard_dir(root)
+        let path = directory(false)?
+        let chat = fixture()
+        let run = prepared(chat)?
+        defer close(move run)
+        let source = std.tasks.CancelSource.new()
+        defer source.close()
+        assert (try ask(mut run,chat,sample(),source.token())) is .Err(.ConsentRequired)
+        assert http.ClientStubCtrl.request_count() == 0 && !std.sys.Fs.exists(path)?
+        consent(path,chat,true)?
+        consent(path,fixture(),false)?
+        assert (std.sys.Fs.stat(path)?.mode & 4095) == 448
+        let file = "$path/consent.json"
+        let st = std.sys.Fs.stat(file)?
+        assert (st.mode & 4095) == 384 && st.nlink == 1
+        assert !std.sys.Fs.read_text(file)?.contains("synthetic-value")
+        route(200,"$HELLO$END")
+        assert ask(mut run,chat,sample(),source.token())?.text == "Hello"
+        for url in ["http://localhost:11434/v1","http://127.0.0.1","http://[::1]:8000/v1"] {
+            let client = custom(url,"model",std.Redacted.new(""))?
+            assert client.host is .None && !request(client,"{}")?.headers.contains("authorization")
+            consent(path,client,false)?
+        }
+        let other = custom("https://localhost.example/v1","model",std.Redacted.new(""))?
+        assert (try consent(path,other,false)) is .Err(.ConsentRequired)
+        std.sys.Fs.link_os(std.path.OsPath.from_str(file),std.path.OsPath.from_str("$root/link"))?
+        assert (try consent(path,chat,true)) is .Err(.Storage)
+        std.sys.Fs.remove("$root/link")?
+        let dir = locked(path)?
+        defer dir.close_quiet()
+        replace_file(dir,"consent.json","{broken")?
+        assert (try consent(path,chat,false)) is .Err(.Storage)
+        std.sys.Fs.remove(file)?
+        std.sys.Fs.symlink("missing",file)?
+        assert (try consent(path,chat,false)) is .Err(.Storage)
+        std.sys.Fs.remove(file)?
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(file),.ReadWriteCreateNew,420)?
+        defer std.os.close_quiet(move fd)
+        std.sys.set_file_mode(fd,420)?
+        assert (try consent(path,chat,false)) is .Err(.Storage)
+        std.os.fchmod(dir.raw_fd(),493)?
+        assert (try read_file(path,"missing")) is .Err(.Storage)
+        std.sys.Fs.symlink(path,"$root/alias")?
+        assert (try read_file("$root/alias/nested","missing")) is .Err(.Storage)
+        for invalid_path in ["relative","/","/bad/../path","/a/./b","/a//b","/a/","/a\nb"] {
+            std.sys.Env.Test.set("XDG_CONFIG_HOME",invalid_path)
+            assert (try directory(false)) is .Err(.Storage)
+        }
+    }
+}
+
+test "custom_url_normalization_and_no_echo" {
+    assert address(" http://localhost:11434/v1/chat/completions/ ")? == "http://localhost:11434/v1"
+    for input in ["","ftp://x","http://has space/","https://user:password@host/x","https://x?secret","https://x#s","https://host:99999"] {
+        let answer = try address(input)
+        assert answer is .Err(.Refused(message)) && (input == "" || !message.contains(input)) && !message.contains("password")
+    }
+    assert (try custom("https://example.org"," ",std.Redacted.new(""))) is .Err(.Refused(msg)) && msg.contains("STOOP_CUSTOM_MODEL")
+}
+
+test "cancelled_task_is_terminal_before_http" {
+    provide { std.sys.Random.Live, std.sys.SystemProcess, std.sys.SystemFs, std.os.Libc, std.sys.Env.Test, std.sys.Clock.Test,
+        std.tasks.Tasks.Deterministic, http.Client.Stub(http.ClientStubConfig.empty()), Executed, Replay } {
+        let chat = custom("http://localhost:9000","model",std.Redacted.new(""))?
+        let run = prepared(chat)?
+        defer close(move run)
+        let src = std.tasks.CancelSource.new()
+        defer src.close()
+        src.cancel()
+        assert (try next_turn(mut run,chat,sample(),src.token())) is .Err(.Cancelled)
+        assert !run.prepared && http.ClientStubCtrl.request_count() == 0
+    }
+}

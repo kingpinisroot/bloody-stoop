@@ -1,0 +1,50 @@
+namespace bloody_stoop_providers
+
+priv fn fixture() -> Chat {
+    Chat { profile: .DeepSeek, base: "https://api.deepseek.com", host: .Some("api.deepseek.com"),
+        model: "deepseek-flash", key: std.Redacted.new("synthetic-value") }
+}
+
+test "core_session" {
+    provide { std.sys.SystemFs, std.os.Libc, std.sys.SystemProcess } {
+        let run = test_start(fixture(),"Open Files","/home/test",false)?
+        defer close(move run)
+        let shot = parse(r#"{"width":1280,"height":720,"image_width":1280,"image_height":720,"mime":"image/png","image_id":"test"}"#)?
+        assert prepare(mut run,shot,[])?.get_view("system") is .Some(_)
+    }
+}
+
+test "managed_custom_profile_uses_gui_namespace_as_a_unit" {
+    provide { std.sys.SystemFs, std.os.Libc, std.sys.Env.Test } {
+        let root = test_dir()?
+        defer discard_dir(root)
+        std.sys.Env.Test.set("BLOODY_STOOP_PROVIDER","custom")
+        std.sys.Env.Test.set("BLOODY_STOOP_CUSTOM_URL","http://localhost:11434/v1")
+        std.sys.Env.Test.set("BLOODY_STOOP_CUSTOM_MODEL","gui-model")
+        std.sys.Env.Test.set("STOOP_CUSTOM_KEY","unrelated-fixture")
+        let chat = configure("",true)?
+        assert chat.model == "gui-model" && !request(chat,"{}")?.headers.contains("authorization")
+    }
+}
+
+test "adapter_maps_prepared_history_without_sending_image_ids" {
+    provide { std.sys.SystemFs, std.os.Libc, std.sys.SystemProcess } {
+        let chat = fixture()
+        let run = test_start(chat,"Open Files","/home/test",false)?
+        defer close(move run)
+        let turn = prepare(mut run,shot_at("first")?,[])?
+        let images: Map<str,str> = Map.new()
+        assert (try from_prepared(turn,[],images)) is .Err(.Protocol(_))
+        images.insert("first","AAAA")
+        let req = from_prepared(turn,[],images)?
+        let encoded = body(chat,req)?
+        assert encoded.contains("Task: Open Files") && encoded.contains("data:image/png;base64,AAAA")
+        assert !encoded.contains("image_id") && !encoded.contains("synthetic-value")
+        assert encoded.contains(r#""temperature":0,"max_tokens":8192,"stream":true"#)
+    }
+}
+
+priv fn test_start(chat: Chat, task: str, home: str, full: bool) -> Run needs { std.sys.Process, std.sys.Fs, std.os.Libc } fails { ProviderError } {
+    let cwd = std.sys.Fs.read_link("/proc/self/cwd") catch { _ => fail core_error() }
+    start_at("$cwd/target/bloody-stoop",chat,task,home,full)?
+}

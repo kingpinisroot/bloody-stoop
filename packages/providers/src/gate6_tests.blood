@@ -1,0 +1,369 @@
+namespace bloody_stoop_providers
+
+priv const NO_INPUT: str = "Not executed because the user declined. The same goes for everything after it in this reply. Do not try to reach the same effect another way. Go on only with parts of the task that do not need it, otherwise stop and explain."
+
+priv fn batch(mut run: Run, actions: str) -> std.json.Value needs { std.sys.Process } fails { ProviderError } {
+    let call = parse("{\"id\":\"a\",\"name\":\"act\",\"args\":{\"actions\":[$actions]}}")?
+    let reply = Reply { text: "", calls: [move call], raw: parse("{}")?, tokens: .Null, ttft_ms: 0, total_ms: 0 }
+    ingest(mut run,.Some(reply))?
+}
+
+test "G6-01 decline records critical spots and all unplaced texts" {
+    provide { std.sys.SystemFs, std.os.Libc, std.sys.SystemProcess } {
+        let run = test_start(fixture(),"Open Files","/home/test",false)?
+        defer close(move run)
+        let _ = prepare(mut run,shot_at("first")?,[])?
+        let click = r#"{"action":"click","target":"Files","x":11,"y":12,"critical":true}"#
+        let text = r#"{"action":"type","target":"launcher","text":"Files","critical":false}"#
+        let key = r#"{"action":"key","keys":"super","critical":false}"#
+        assert string(batch(mut run,"$click,$key,$text")?,"status") == "ask"
+        let declined = parse("{\"step_index\":1,\"result\":${quote(NO_INPUT)}}")?
+        let _ = prepare(mut run,shot_at("second")?,[move declined])?
+        let state = exchange(mut run,"planner_state")?
+        assert get(state,"declined_texts_count").as_u64() == .Some(1)
+        assert get(state,"declined_spots_count").as_u64() == .Some(1)
+        assert string(batch(mut run,click.replace("true","false"))?,"status") == "ask"
+    }
+}
+
+priv layer AllExecuted: EarlyAction {
+    fn perform(_step: std.json.Value) -> Option<Execution> { .Some(Execution { result: "Done." }) }
+}
+
+test "G6-02 hold waits for final batch and defers suffix" {
+    provide { std.sys.Random.Live, std.sys.SystemFs, std.os.Libc, std.sys.SystemProcess, AllExecuted } {
+        let run = prepared(fixture())?
+        defer close(move run)
+        listen(mut run,"a","act",r#"{"actions":[{"action":"hold","keys":"ctrl"},{"action":"key","keys":"a"}]}"#)?
+        assert run.waiting && run.early.is_empty()
+    }
+}
+
+test "G6-03 confirmed hold and failed input sync across turns" {
+    provide { std.sys.SystemFs, std.os.Libc, std.sys.SystemProcess } {
+        let run = prepared(fixture())?
+        defer close(move run)
+        let _ = batch(mut run,r#"{"action":"hold","keys":"ctrl","critical":false}"#)?
+        let held = parse(r#"{"step_index":1,"result":"Done.","held":["ctrl"]}"#)?
+        let turn = prepare(mut run,shot_at("second")?,[move held])?
+        assert turn.encode().contains("Still held: ctrl")
+        assert get(exchange(mut run,"planner_state")?,"held").len() == 1
+        let _ = batch(mut run,r#"{"action":"key","keys":"a","critical":false}"#)?
+        let error = parse(r#"{"step_index":1,"result":"Failed: input"}"#)?
+        let next = prepare(mut run,shot_at("third")?,[move error])?
+        let turns = get(next,"turns")
+        assert !string(turns.at(turns.len()-1)?,"text").contains("Still held")
+        assert get(exchange(mut run,"planner_state")?,"held").len() == 0
+    }
+}
+
+priv layer SecondTry: Transport needs { Transport, http.ClientStubCtrl } {
+    fn send(mut run: Run, req: http.ClientRequest, cancel: std.tasks.CancelToken, mut f: Frame) fails { ProviderError } {
+        if http.ClientStubCtrl.request_count() == 1 { route(200,"$HELLO$END") }
+        Transport.send(mut run,req,cancel,mut f)?
+    }
+}
+
+test "G6-04 Gemini incomplete tool stream retries without executing" {
+    provide { std.sys.Random.Live, std.sys.SystemProcess, std.sys.SystemFs, std.os.Libc, std.sys.Env.Test, std.sys.Clock.Test,
+        std.tasks.Tasks.Deterministic, http.Client.Stub(http.ClientStubConfig.empty()), Executed, Replay, SecondTry } {
+        let chat = fixture()
+        chat.profile = .Gemini
+        chat.host = .None
+        let run = prepared(chat)?
+        defer close(move run)
+        let source = std.tasks.CancelSource.new()
+        defer source.close()
+        route(200,tool_line(r#"{"actions":[{"action":"key","keys":"a","critical":false}]}"#))
+        let outcome = next_turn(mut run,chat,sample(),source.token())?
+        assert outcome is .Completed { .. } && http.ClientStubCtrl.request_count() == 2
+        assert run.early.is_empty() && !run.heard
+    }
+}
+
+test "G6-05 oversized final ingest preserves completed prefix" {
+    provide { std.sys.Random.Live, std.sys.SystemProcess, std.sys.SystemFs, std.os.Libc, std.sys.Env.Test, std.sys.Clock.Test,
+        std.tasks.Tasks.Deterministic, http.Client.Stub(http.ClientStubConfig.empty()), Executed, Replay } {
+        let chat = custom("http://localhost:9000","model",std.Redacted.new(""))?
+        let run = prepared(chat)?
+        defer close(move run)
+        let source = std.tasks.CancelSource.new()
+        defer source.close()
+        let call = tool_line(r#"{"actions":[{"action":"key","keys":"a","critical":false}]}"#)
+        let text = HELLO.replace("Hello",std.text.repeat("A",530_000))
+        route(200,"$call$text$END")
+        let outcome = try next_turn(mut run,chat,sample(),source.token())
+        assert outcome is .Ok(.Interrupted { .. }) && !run.eager
+        assert prepare(mut run,shot_at("second")?,[])?.encode().contains("Press a: Done.")
+    }
+}
+
+priv fn peer(script: str) -> Run needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.argv_command(["/bin/sh","-c",script.clone()])
+    cmd.env = .Some([])
+    cmd.stdout = .Capture
+    cmd.stderr = .Null
+    let child = std.sys.spawn_stdin(cmd)?
+    Run { child: .Some(move child) }
+}
+
+test "G6-06 ids increase once per request" {
+    provide { std.sys.SystemFs, std.os.Libc, std.sys.SystemProcess } {
+        let run = prepared(fixture())?
+        defer close(move run)
+        assert string(exchange(mut run,"planner_state")?,"id") == "p-3"
+        assert string(exchange(mut run,"planner_state")?,"id") == "p-4"
+    }
+}
+
+test "M6-04 mismatched or malformed envelopes retire the peer" {
+    provide { std.sys.SystemFs, std.os.Libc, std.sys.SystemProcess } {
+        for bad in [r#"{"v":1,"id":"old","ok":true}"#,r#"{"v":"1","id":"p-1","ok":true}"#,
+            r#"{"v":1,"id":"p-1","ok":1}"#,r#"{"v":1,"id":"p-1","ok":false,"error":{"code":"x"}}"#,
+            r#"{"v":1,"id":"p-1","ok":true,"ok":true}"#,"[]","{"] {
+            let script = "read line && echo '$bad' && read line && echo '{\"v\":1,\"id\":\"p-2\",\"ok\":true}'"
+            let run = peer(script)?
+            defer close(move run)
+            assert (try exchange(mut run,"planner_state")) is .Err(.Refused(_))
+            assert (try exchange(mut run,"planner_state")) is .Err(.Refused(_))
+        }
+    }
+}
+
+priv layer CancelAtEnd: Transport needs { Transport, std.tasks.Tasks } {
+    fn send(mut run: Run, req: http.ClientRequest, cancel: std.tasks.CancelToken, mut f: Frame) fails { ProviderError } {
+        Transport.send(mut run,req,cancel,mut f)?
+        cancel.cancel()
+    }
+}
+
+test "G6-07 cancellation after successful transport wins" {
+    provide { std.sys.Random.Live, std.sys.SystemProcess, std.sys.SystemFs, std.os.Libc, std.sys.Env.Test, std.sys.Clock.Test,
+        std.tasks.Tasks.Deterministic, http.Client.Stub(http.ClientStubConfig.empty()), Executed, Replay, CancelAtEnd } {
+        let chat = custom("http://localhost:9000","model",std.Redacted.new(""))?
+        let run = prepared(chat)?
+        defer close(move run)
+        let source = std.tasks.CancelSource.new()
+        defer source.close()
+        route(200,"$HELLO$END")
+        assert (try next_turn(mut run,chat,sample(),source.token())) is .Err(.Cancelled)
+        assert !run.prepared && run.cancelled
+    }
+}
+
+// Return 1s only while another descriptor holds the directory lock.
+priv layer LockClock(path: str): std.sys.Clock needs { std.sys.Clock, std.os.Libc } {
+    fn wall() -> std.time.Timestamp {
+        let zero = std.time.Timestamp { ns: 0 }
+        let dir = std.os.DirFd.open_dir_nofollow(path) catch { std.os.Errno { .. } => return zero }
+        defer dir.close_quiet()
+        let locked_now = try std.os.Libc.flock(dir.raw_fd(),std.os.flock_flags(.ExclusiveNonBlocking))
+        if locked_now is .Err(std.os.Errno { code }) && code == std.os.EAGAIN {
+            return std.time.Timestamp { ns: 1_000_000_000 }
+        }
+        zero
+    }
+    ..
+}
+
+test "G6-08 pace samples wall clock under directory lock" {
+    provide { std.sys.Random.Live, std.sys.SystemProcess, std.sys.SystemFs, std.os.Libc, std.sys.Env.Test, std.sys.Clock.Test,
+        std.tasks.Tasks.Deterministic, http.Client.Stub(http.ClientStubConfig.empty()), Executed, Replay } {
+        let root = test_dir()?
+        defer discard_dir(root)
+        let path = directory(true)?
+        let chat = custom("http://localhost:9000","model",std.Redacted.new(""))?
+        chat.rpm = 1
+        let run = prepared(chat)?
+        defer close(move run)
+        let source = std.tasks.CancelSource.new()
+        defer source.close()
+        route(200,"$HELLO$END")
+        provide { LockClock(path) } {
+            let _ = ask(mut run,chat,sample(),source.token())?
+        }
+        assert read_file(path,"gemini-requests.json")? == .Some("1000\n")
+    }
+}
+
+test "G6-09 initial BOM across one byte chunks" {
+    provide { std.sys.Random.Live, std.sys.SystemFs, std.os.Libc, std.sys.SystemProcess, http.Client.Stub(http.ClientStubConfig.empty()), EarlyAction.Defer, std.sys.Clock.Test, Replay } {
+        let bom = std.text.from_utf8_slice([239,187,191])?
+        assert replay(fixture(),"$bom$HELLO$bom$HELLO$END",1)?.text == "Hello"
+    }
+}
+
+test "G6-10 only canonical loopback hosts are local" {
+    for host in ["127.0.0.2","127.255.255.255","127.0.0.0"] {
+        assert custom("http://$host:8000","m",std.Redacted.new(""))?.host is .None
+    }
+    for host in ["127.0.0.1.evil.com","[::ffff:127.0.0.1]","user@127.0.0.1","127.0.0.1.","LOCALHOST","localhost.","127.1","127.0.0.256","127.00.0.2"] {
+        if (try custom("http://$host","m",std.Redacted.new(""))) is .Ok(chat) { assert chat.host is .Some(_) }
+    }
+}
+
+test "G6-11 nested valid retry delay after null numeric and invalid fields" {
+    assert retry_delay(r#"{"retryDelay":null,"more":[{"retryDelay":3},{"retryDelay":"no"},{"retryDelay": "2.5s"}]}"#) == 2.5
+}
+
+test "G6-13 timings include all retries" {
+    provide { std.sys.Random.Live, std.sys.SystemProcess, std.sys.SystemFs, std.os.Libc, std.sys.Env.Test, std.sys.Clock.Test,
+        std.tasks.Tasks.Deterministic, http.Client.Stub(http.ClientStubConfig.empty()), Executed, Replay, Recover } {
+        let chat = custom("http://localhost:9000","model",std.Redacted.new(""))?
+        let run = prepared(chat)?
+        defer close(move run)
+        let source = std.tasks.CancelSource.new()
+        defer source.close()
+        route(500,"unavailable")
+        let reply = ask(mut run,chat,sample(),source.token())?
+        assert reply.ttft_ms == 3000 && reply.total_ms == 3000
+    }
+}
+
+test "G6-14 trim custom credentials before authorization" {
+    let blank = custom("http://localhost","m",std.Redacted.new(" \t "))?
+    assert !request(blank,"{}")?.headers.contains("authorization")
+    let padded = custom("http://localhost","m",std.Redacted.new("  synthetic  "))?
+    assert request(padded,"{}")?.headers.get("authorization") == .Some("Bearer synthetic")
+}
+
+test "G6-15 numeric Gemini done result becomes text" {
+    provide { std.sys.Random.Live, std.sys.SystemFs, std.os.Libc, std.sys.SystemProcess, http.Client.Stub(http.ClientStubConfig.empty()), EarlyAction.Defer, std.sys.Clock.Test, Replay } {
+        let chat = fixture()
+        chat.profile = .Gemini
+        let done = tool_line(r#"{"result":42}"#).replace("\"act\"","\"done\"")
+        let reply = replay(chat,"$done$END",1)?
+        assert reply.text == "42" && string(reply.raw,"content") == "42"
+    }
+}
+
+priv fn rejected(path: str) -> bool needs { std.sys.Process, std.sys.Fs, std.os.Libc } {
+    match move try start_at(path,fixture(),"test","/home/test",false) {
+        .Err(.Refused(_)) => true,
+        .Err(_) => false,
+        .Ok(run) => { close(move run)
+            false },
+    }
+}
+
+test "M6-01 reject symlinked child and parent" {
+    provide { std.sys.Random.Live, std.sys.SystemProcess, std.sys.SystemFs, std.os.Libc, std.sys.Env.Test } {
+        let root = test_dir()?
+        defer discard_dir(root)
+        let cwd = std.sys.Fs.read_link("/proc/self/cwd")?
+        std.sys.Fs.symlink("$cwd/target/bloody-stoop","$root/child-link")?
+        std.sys.Fs.symlink("$cwd/target","$root/parent-link")?
+        let refused = rejected("$root/child-link") && rejected("$root/parent-link/bloody-stoop")
+        std.sys.Fs.remove("$root/child-link")?
+        std.sys.Fs.remove("$root/parent-link")?
+        assert refused
+    }
+}
+
+test "M6-01 reject writable executable" {
+    provide { std.sys.Random.Live, std.sys.SystemProcess, std.sys.SystemFs, std.os.Libc, std.sys.Env.Test } {
+        let root = test_dir()?
+        defer discard_dir(root)
+        let path = "$root/child"
+        let _ = std.sys.Fs.copy_file("target/bloody-stoop",path)?
+        let fd = std.sys.Fs.open(path,.Read)?
+        defer std.os.close_quiet(move fd)
+        std.sys.set_file_mode(fd,511)?
+        assert rejected(path)
+    }
+}
+
+test "M6-02 exact one MiB child payload with CRLF and overflow retirement" {
+    provide { std.sys.SystemFs, std.os.Libc, std.sys.SystemProcess } {
+        let json = r#"{"v":1,"id":"p-1","ok":true}"#
+        for count in [1_048_576u64,1_048_577u64] {
+            let padding = count-json.len()
+            let run = peer("read line && printf '$json%${padding}s\\r\\n' '' && read line && echo '{\"v\":1,\"id\":\"p-2\",\"ok\":true}'")?
+            defer close(move run)
+            let result = try exchange(mut run,"planner_state")
+            if count == 1_048_576 { assert result is .Ok(_) }
+            else {
+                assert result is .Err(.Refused(_))
+                assert (try exchange(mut run,"planner_state")) is .Err(.Refused(_))
+            }
+        }
+    }
+}
+
+test "M6-03 cap distinct colliding tool indices while allowing updates" {
+    provide { std.sys.Random.Live } {
+        let f = frame(0)?
+        let n: u64 = 0
+        let count: u64 = 0
+        while count < 257 {
+            let i = n
+            n += 1
+            if (i.wrapping_mul(0xd1342543de82ef95).rotate_right(32) & 1023) != 0 { continue }
+            let event = parse("{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":$i}]}}]}")?
+            count += 1
+            if count <= 256 {
+                let _ = delta(mut f,event,0)?
+                if count == 256 { let _ = delta(mut f,event,0)? }
+            } else {
+                assert (try delta(mut f,event,0)) is .Err(.Protocol(_))
+            }
+        }
+        assert f.parts.len() == 256
+    }
+}
+
+test "M6-04 EOF retires child and valid errors remain redacted" {
+    provide { std.sys.SystemProcess } {
+        let run = peer("read line")?
+        defer close(move run)
+        assert (try exchange(mut run,"planner_state")) is .Err(.Refused(_))
+        assert run.child is .None
+        let valid = peer(r#"read line && echo '{"v":1,"id":"p-1","ok":false,"error":{"code":"invalid_type","message":"private fixture"}}' && read line && echo '{"v":1,"id":"p-2","ok":true}'"#)?
+        defer close(move valid)
+        let answer = try exchange(mut valid,"planner_state")
+        assert answer is .Err(.Protocol(msg)) && !msg.contains("private fixture")
+        assert get(exchange(mut valid,"planner_state")?,"ok").as_bool() == .Some(true)
+    }
+}
+
+test "M6-04 reject duplicate error discriminator" {
+    provide { std.sys.SystemProcess } {
+        let peer_run = peer(r#"read line && echo '{"v":1,"id":"p-1","ok":false,"error":{"code":"x","code":"y","message":"unexpected"}}'"#)?
+        defer close(move peer_run)
+        assert (try exchange(mut peer_run,"planner_state")) is .Err(.Refused(_))
+        assert peer_run.child is .None
+    }
+}
+
+test "M6-03 reject a single excessive delta before forwarding or listening" {
+    provide { std.sys.Random.Live, std.sys.SystemFs, std.os.Libc, std.sys.SystemProcess, AllExecuted } {
+        let run = prepared(fixture())?
+        defer close(move run)
+        let f = frame(0)?
+        let parts: Vec<str> = []
+        for i in 0u64..257u64 {
+            parts.push("{\"index\":$i,\"function\":{\"name\":\"act\",\"arguments\":\"{}\"}}")
+        }
+        let line = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[${std.text.join(parts,",")}]}}]}\n"
+        let before = run.sequence
+        assert (try feed(mut f,mut run,line,0)) is .Err(.Protocol(_))
+        assert run.sequence == before && !run.heard
+    }
+}
+
+priv layer LargeFailure: EarlyAction {
+    fn perform(_step: std.json.Value) -> Option<Execution> {
+        .Some(Execution { result: "Failed: ${std.text.repeat("x",1_048_576)}" })
+    }
+}
+
+test "G6-05 bound recovery even on oversized early failure detail" {
+    provide { std.sys.SystemFs, std.os.Libc, std.sys.SystemProcess, LargeFailure } {
+        let run = prepared(fixture())?
+        defer close(move run)
+        listen(mut run,"a","act",r#"{"actions":[{"action":"key","keys":"a","critical":false}]}"#)?
+        let recovered = try ingest(mut run,.None)
+        assert recovered is .Ok(_) && !run.eager
+        assert prepare(mut run,shot_at("second")?,[])?.encode().contains("Press a: Failed:")
+    }
+}

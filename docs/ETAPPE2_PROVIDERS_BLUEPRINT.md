@@ -828,3 +828,9 @@ user request.
 
 
 
+
+---
+
+## Gate 6 Adjudication Note — `G6-12` (corrupt `consent.json`)
+
+Intentional fail-closed divergence from `consent.ts:41-48` (never looser than `b74bb2e`, matching Gate 5 `G5-04` `.env` policy): corrupt or unreadable `consent.json` MUST return `Storage` rather than silently resetting to an empty grant list and allowing accidental overwrite of prior consent state.

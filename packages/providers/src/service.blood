@@ -1,0 +1,182 @@
+namespace bloody_stoop_providers
+
+// The core exports its NDJSON program only. Keep one session per task so that
+// planner state and guard history survive both turn boundaries and failures.
+pub linear struct Run {
+    priv child: Option<std.sys.PipeChild>,
+    priv sequence: u64 = 0,
+    priv pending: std.json.Value = .Null,
+    priv held: Vec<str> = [],
+    priv stale: Vec<Stale> = [],
+    priv acknowledged: u64 = 0,
+    priv early_failed: bool = false,
+    priv interrupted: bool = false,
+    priv eager: bool = true,
+    priv waited: u64 = 0,
+    priv heard: bool = false,
+    priv waiting: bool = false,
+    priv early: Vec<str> = [],
+    priv prepared: bool = false,
+    priv cancelled: bool = false,
+}
+
+priv fn start_at(path: str, chat: Chat, task: str, home: str, full: bool) -> Run needs { std.sys.Process, std.sys.Fs, std.os.Libc } fails { ProviderError } {
+    let child = spawn_core(path)?
+    let run = Run { child: .Some(move child), eager: chat.profile != .Gemini }
+    errdefer close(move run)
+    let grid = std.json.encode(picture(chat.profile).grid)
+    let access = if full { "full" } else { "safe" }
+    let _ = exchange(mut run,"loop_init",",\"task\":${quote(task)},\"home\":${quote(home)},\"access\":\"$access\",\"grid\":$grid")?
+    move run
+}
+
+pub fn start_task(chat: Chat, task: str, home: str, full: bool) -> Run needs { std.sys.Process, std.sys.Fs, std.os.Libc } fails { ProviderError } {
+    let exe = std.sys.Process.self_path() catch { _ => fail core_error() }
+    let dir = std.path.parent(exe) catch { _ => fail core_error() }
+    start_at("$dir/bloody-stoop",chat,task,home,full)?
+}
+
+pub fn prepare(mut run: Run, shot: std.json.Value, results: Vec<std.json.Value>) -> std.json.Value needs { std.sys.Process } fails { ProviderError } {
+    if run.cancelled { fail .Cancelled }
+    if run.prepared { fail invalid() }
+    let turn = feedback(mut run,shot,results)?
+    run.prepared = turn.get_view("stuck") is .None
+    move turn
+}
+
+pub struct Execution {
+    pub result: str,
+    pub held: Vec<str> = [],
+}
+
+// Return Some only for a step actually carried out. No desktop service is
+// required for the default layer, which leaves execution to the final batch.
+pub service EarlyAction default EarlyAction.Defer {
+    fn perform(step: std.json.Value) -> Option<Execution>;
+}
+
+pub layer EarlyAction.Defer: EarlyAction {
+    fn perform(_step: std.json.Value) -> Option<Execution> { .None }
+}
+
+priv fn listen(mut run: Run, id: str, name: str, piece: str) needs { std.sys.Process, EarlyAction } fails { ProviderError } {
+    if !run.eager { return }
+    run.heard = true
+    let fields = ",\"call_id\":${quote(id)},\"name\":${quote(name)},\"piece\":${quote(piece)}"
+    let result = exchange(mut run,"unpack_push",fields)?
+    let calls = get(result,"calls")
+    for i in 0u64..calls.len() {
+        // Each successful "Done." costs eight encoded bytes including its
+        // comma. Reserve room for the recovery envelope and one failure.
+        if run.waiting || run.early.len() >= (LINE_LIMIT-512)/8 { break }
+        let .Some(call) = calls.at_view(i) else { fail invalid() }
+        let planned = exchange(mut run,"planner_plan",",\"call\":${call.encode()}")?
+        let step = get(planned,"step")
+        if (get(step,"hard_guard_blocked").as_bool() ?? true) || step.get_view("ask") is .Some(_)
+            || (get(step,"waits").as_bool() ?? false) || step.get_view("error") is .Some(_) || get(step,"run").len() == 0 {
+            run.waiting = true
+            break
+        }
+        let .Some(answer) = EarlyAction.perform(step) else {
+            run.waiting = true
+            break
+        }
+        run.waiting = answer.result != "Done."
+        if run.waiting && quote(answer.result).len()+run.early.len()*8+256 > LINE_LIMIT {
+            run.early.push("Failed: input error detail exceeds the protocol limit.")
+        } else {
+            run.early.push(answer.result.clone())
+        }
+        if run.waiting {
+            run.early_failed = true
+        } else {
+            let index = get(step,"step_index").as_u64() ?? fail invalid()
+            let _ = exchange(mut run,"planner_done",",\"step_index\":$index")?
+            sync(mut run,answer.held)?
+        }
+    }
+}
+
+priv fn ingest(mut run: Run, reply: Option<view Reply>) -> std.json.Value needs { std.sys.Process } fails { ProviderError } {
+    let fields = ",\"early_ran\":${run.early.len()},\"early_results\":${std.json.encode(run.early)}"
+    let prefix = fields.len()
+    if reply is .Some(r) {
+        fields.push(",\"text\":${quote(r.text)},\"calls\":${std.json.encode(r.calls)},\"raw\":${r.raw.encode()}")
+    }
+    if run.sequence == std.u64.MAX { fail core_error() }
+    let overhead = request_line(run.sequence+1,"loop_ingest_reply","").len()
+    run.interrupted = reply is .None || overhead+fields.len() > LINE_LIMIT+1
+    if run.interrupted {
+        run.eager = false
+        fields = fields[0..prefix].clone()
+        fields.push(r#","text":"","calls":[],"raw":null,"stream_broken":true"#)
+    }
+    run.prepared = false
+    run.waited = 0
+    let plan = exchange(mut run,"loop_ingest_reply",fields)?
+    run.pending = get(plan,"steps")
+    move plan
+}
+
+// Busy consumes this frame. The caller must take a new screenshot and call
+// prepare again. A broken response is finalized by the same core session.
+pub enum Outcome {
+    Completed { reply: Reply, plan: std.json.Value },
+    Interrupted { plan: std.json.Value },
+    Refresh,
+}
+
+priv fn cancelled(mut run: Run) -> ProviderError {
+    run.cancelled = true
+    run.prepared = false
+    .Cancelled
+}
+
+priv fn pause_for(cancel: std.tasks.CancelToken, ms: u64) -> bool needs { std.tasks.Tasks, std.sys.Clock } {
+    let remaining = ms
+    while remaining > 0 {
+        if cancel.is_cancelled() { return false }
+        let step = std.num.min(remaining,50)
+        std.sys.Clock.sleep(std.time.millis(step.to_i64()))
+        remaining -= step
+    }
+    !cancel.is_cancelled()
+}
+
+priv fn next_turn(mut run: Run, chat: Chat, input: Request, cancel: std.tasks.CancelToken) -> Outcome
+    needs { Transport, std.sys.Random, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env, std.os.Libc, std.tasks.Tasks } fails { ProviderError } {
+    if run.cancelled || cancel.is_cancelled() { fail cancelled(mut run) }
+    run.heard = false
+    match try ask(mut run,chat,input,cancel) {
+        .Ok(reply) => {
+            if cancel.is_cancelled() { fail cancelled(mut run) }
+            let plan = ingest(mut run,.Some(reply))?
+            if cancel.is_cancelled() { fail cancelled(mut run) }
+            if run.interrupted { return .Interrupted { plan: move plan } }
+            .Completed { reply: move reply, plan: move plan }
+        },
+        .Err(e) => {
+            if e is .Cancelled || cancel.is_cancelled() { fail cancelled(mut run) }
+            if run.heard {
+                let plan = ingest(mut run,.None)?
+                return .Interrupted { plan: move plan }
+            }
+            if e is .Busy(seconds) && run.waited < 3 {
+                run.waited += 1
+                run.prepared = false
+                if !pause_for(cancel,std.f64.ceil(seconds*1000.0).to_u64()) { fail cancelled(mut run) }
+                return .Refresh
+            }
+            fail e
+        },
+    }
+}
+
+pub service ModelProvider default ModelProvider.Live {
+    fn describe(chat: Chat) -> Status fails { ProviderError };
+    fn check(chat: Chat, agree: bool) fails { ProviderError };
+    fn wait(chat: Chat) -> f64 fails { ProviderError };
+    fn next(mut run: Run, chat: Chat, input: Request, cancel: std.tasks.CancelToken) -> Outcome fails { ProviderError };
+    fn cancel(token: std.tasks.CancelToken);
+}
+

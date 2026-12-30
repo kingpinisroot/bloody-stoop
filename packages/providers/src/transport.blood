@@ -1,0 +1,107 @@
+namespace bloody_stoop_providers
+
+// Idle timeouts alone reset on comments and incomplete chunks. Cap each
+// underlying socket wait at the last complete data line's deadline too.
+priv layer Deadline(end: std.sync.Atomic<u64>): std.sys.Poll needs { std.sys.Poll, std.sys.Clock } {
+    fn wait(mut p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError } {
+        let until = end.load(.Acquire)
+        let now = std.sys.Clock.now()
+        if now >= until { fail std.sys.io_of(std.os.ETIMEDOUT,"provider") }
+        let limit = std.num.min(timeout_ns ?? std.u64.MAX,until-now)
+        std.sys.Poll.wait(mut p,mut out,.Some(limit))?
+    }
+    ..
+}
+
+priv layer PinnedLocal: http.HostLookup needs { http.HostLookup } {
+    fn resolve(host: str) -> Vec<str> fails { http.FetchError } {
+        if host == "localhost" { return ["127.0.0.1"] }
+        http.HostLookup.resolve(host)?
+    }
+}
+
+priv fn watch(end: std.sync.Atomic<u64>) needs { std.sys.Clock } fails { ProviderError } {
+    if std.sys.Clock.now() >= end.load(.Acquire) { fail .Network("Provider stopped sending data") }
+}
+
+priv fn receive(mut stream: http.HttpStream, mut run: Run, cancel: std.tasks.CancelToken, mut f: Frame,
+    end: std.sync.Atomic<u64>, silence: u64)
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, std.sys.Process, EarlyAction }
+    fails { ProviderError } {
+    let status = stream.status()
+    let error = std.bytes.Bytes.new()
+    loop {
+        watch(end)?
+        let next = stream.next_chunk_with_cancel(cancel) catch { e => {
+            watch(end)?
+            fail scrub(e)
+        } }
+        watch(end)?
+        let .Some(chunk) = move next else { break }
+        if stream.is_ok() {
+            feed(mut f,mut run,chunk.view_of(),std.sys.Clock.now())?
+            end.store(f.refreshed+silence,.Release)
+        } else {
+            error.push_bytes(chunk.view_of())
+        }
+    }
+    if !stream.is_ok() { fail http_error(status,error.to_str() ?? "") }
+}
+
+priv fn connect(mut run: Run, req: http.ClientRequest, cancel: std.tasks.CancelToken, mut f: Frame, end: std.sync.Atomic<u64>)
+    needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, std.sys.Process, EarlyAction }
+    fails { ProviderError } {
+    let url = http.parse_url(req.url) catch { _ => fail bad_url() }
+    let loopback = local(url.host)
+    let options = http.StreamConfig { allow_http: loopback, allow_private_ips: loopback, max_body_bytes: .Some(8_388_608) }
+    let stream = http.HttpStream.open_with_cancel(req,options,cancel) catch { e => {
+        watch(end)?
+        fail scrub(e)
+    } }
+    defer stream.close()
+    receive(mut stream,mut run,cancel,mut f,end,req.timeout.idle_ms*1_000_000)?
+}
+
+// http.tls.Live loads tls.TrustStore.system() in prepare_conn. HttpStream
+// requests HTTP/1.1 with alpn_h2 false. There is no plaintext retry.
+priv layer Transport.Live: Transport needs { http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks,
+    std.sys.Process, EarlyAction, std.sys.Random, std.sys.TlsRoots } {
+    fn send(mut run: Run, req: http.ClientRequest, cancel: std.tasks.CancelToken, mut f: Frame) fails { ProviderError } {
+        let end = std.sync.Atomic.new(f.refreshed+req.timeout.idle_ms*1_000_000)
+        watched(mut run,req,cancel,mut f,end)?
+    }
+}
+
+priv fn watched(mut run: Run, req: http.ClientRequest, cancel: std.tasks.CancelToken, mut f: Frame, end: view std.sync.Atomic<u64>)
+    needs { http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, std.sys.Process, EarlyAction, std.sys.Random, std.sys.TlsRoots }
+    fails { ProviderError } {
+    provide { Deadline(end), PinnedLocal } {
+        provide { http.tls.Live } {
+            connect(mut run,req,cancel,mut f,end)?
+        }
+    }
+}
+
+pub layer ModelProvider.Live: ModelProvider needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env, std.os.Libc,
+    std.tasks.Tasks, std.sys.Dns, std.sys.Net, std.sys.Poll, EarlyAction, std.sys.Random, std.sys.TlsRoots } {
+    fn describe(chat: Chat) -> Status fails { ProviderError } {
+        let granted = if chat.host is .None { true } else {
+            has(allowed(read_file(directory(false)?,"consent.json")?)?,chat)
+        }
+        Status { provider: chat.profile, host: chat.host.clone(), model: chat.model.clone(),
+            key_set: !chat.key.eq_str(""), consent_given: granted, picture: picture(chat.profile) }
+    }
+    fn check(chat: Chat, agree: bool) fails { ProviderError } {
+        if chat.host is .Some(_) { consent(directory(false)?,chat,agree)? }
+    }
+    fn wait(chat: Chat) -> f64 fails { ProviderError } {
+        if chat.rpm == 0 { return 0.0 }
+        pace(directory(true)?,chat.rpm,false)?
+    }
+    fn next(mut run: Run, chat: Chat, input: Request, cancel: std.tasks.CancelToken) -> Outcome fails { ProviderError } {
+        provide { http.DnsLookup, Transport.Live } {
+            next_turn(mut run,chat,input,cancel)?
+        }
+    }
+    fn cancel(token: std.tasks.CancelToken) { token.cancel() }
+}

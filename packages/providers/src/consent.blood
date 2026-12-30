@@ -1,0 +1,165 @@
+namespace bloody_stoop_providers
+
+priv fn checked_path(path: str) -> str fails { ProviderError } {
+    if !path.starts_with("/") || path.ends_with("/") || path.contains("//") { fail .Storage }
+    for part in path.split("/") {
+        if part == "." || part == ".." { fail .Storage }
+        for c in part.chars() { if c < 32 || c == 127 { fail .Storage } }
+    }
+    path.clone()
+}
+
+priv fn directory(state: bool) -> str needs { std.sys.Env } fails { ProviderError } {
+    let name = if state { "XDG_STATE_HOME" } else { "XDG_CONFIG_HOME" }
+    let root = std.sys.Env.var_strict(name) catch { _ => fail .Storage }
+    if root is .Some(path) && !path.is_empty() { return "${checked_path(path)?}/bloody-stoop" }
+    let home = std.sys.Env.var_strict("HOME") catch { _ => fail .Storage }
+    let .Some(dir) = home else { fail .Storage }
+    let base = checked_path(dir)?
+    if state { "$base/.local/state/bloody-stoop" } else { "$base/.config/bloody-stoop" }
+}
+
+priv fn anchor(path: str, create: bool) -> Option<std.os.DirFd> needs { std.os.Libc } fails { ProviderError } {
+    let parts = checked_path(path)?.split("/")
+    let dir = std.os.DirFd.open_dir_nofollow("/") catch { _ => fail .Storage }
+    for i in 1u64..parts.len() {
+        let part: view str = parts[i]
+        let step = match move try dir.open_dir_at_nofollow(part) {
+            .Ok(d) => Result<std.os.DirFd,std.os.Errno>.Ok(move d),
+            .Err(e) => {
+                if e.code != std.os.ENOENT || !create {
+                    dir.close_quiet()
+                    if e.code == std.os.ENOENT { return .None }
+                    fail .Storage
+                }
+                let made = try dir.mkdir_at_bytes(part,448)
+                if made is .Err(std.os.Errno { code }) && code != std.os.EEXIST {
+                    dir.close_quiet()
+                    fail .Storage
+                }
+                try dir.open_dir_at_nofollow(part)
+            },
+        }
+        dir.close_quiet()
+        dir = match move step {
+            .Ok(d) => move d,
+            .Err(_) => fail .Storage,
+        }
+    }
+    let stat = dir.borrow().fstat() catch { _ => {
+        dir.close_quiet()
+        fail .Storage
+    } }
+    let st = std.sys.stat_meta(stat)
+    if st.kind != .Dir || (st.mode & 4095) != 448 {
+        dir.close_quiet()
+        fail .Storage
+    }
+    .Some(move dir)
+}
+
+priv fn locked(path: str) -> std.os.DirFd needs { std.os.Libc } fails { ProviderError } {
+    let opened = anchor(path,true)?
+    let .Some(dir) = move opened else { fail .Storage }
+    // Lock the anchored directory, not the replaceable data inode. Release on close or crash.
+    let _ = std.os.Libc.flock(dir.raw_fd(),std.os.flock_flags(.Exclusive)) catch { _ => {
+        dir.close_quiet()
+        fail .Storage
+    } }
+    move dir
+}
+
+priv fn verify(st: std.sys.Stat) fails { ProviderError } {
+    if st.kind != .File || (st.mode & 4095) != 384 || st.nlink != 1 { fail .Storage }
+}
+
+priv fn exists(dir: std.os.DirFd, name: str) -> bool needs { std.os.Libc } fails { ProviderError } {
+    let st = dir.fstatat(name,std.os.AT_SYMLINK_NOFOLLOW) catch {
+        std.os.Errno { code } => {
+            if code == std.os.ENOENT { return false }
+            fail .Storage
+        },
+    }
+    verify(std.sys.stat_meta(st))?
+    true
+}
+
+priv fn read_at(dir: std.os.DirFd, name: str) -> Option<str> needs { std.os.Libc, std.sys.Fs } fails { ProviderError } {
+    if !exists(dir,name)? { return .None }
+    let flags = std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.o_nofollow() | std.os.O_CLOEXEC
+    let fd = dir.open_at_bytes(name,flags,0) catch { _ => fail .Storage }
+    defer std.os.close_quiet(move fd)
+    verify(std.sys.Fs.stat_fd(fd) catch { _ => fail .Storage })?
+    let bytes = std.sys.Fs.read_regular_bounded_fd(fd,1_048_576) catch { _ => fail .Storage }
+    .Some(bytes.to_str() catch { _ => fail .Storage })
+}
+
+priv fn read_file(path: str, name: str) -> Option<str> needs { std.os.Libc, std.sys.Fs } fails { ProviderError } {
+    let opened = anchor(path,false)?
+    let .Some(dir) = move opened else { return .None }
+    defer dir.close_quiet()
+    read_at(dir,name)?
+}
+
+priv fn cleanup(dir: std.os.DirFd, tmp: str) -> bool needs { std.os.Libc } {
+    dir.unlink_at(tmp,0) catch { std.os.Errno { .. } => return false }
+    true
+}
+
+priv fn stage(fd: std.os.Fd, data: str) needs { std.sys.Fs } fails { ProviderError } {
+    std.sys.set_file_mode(fd,384) catch { _ => fail .Storage }
+    verify(std.sys.Fs.stat_fd(fd) catch { _ => fail .Storage })?
+    std.sys.Fs.write_all(fd,data) catch { _ => fail .Storage }
+    std.sys.Fs.sync(fd,.Ordered) catch { _ => fail .Storage }
+}
+
+priv fn replace_file(dir: std.os.DirFd, name: str, data: str) needs { std.os.Libc, std.sys.Fs } fails { ProviderError } {
+    if data.len() > 1_048_576 { fail .Storage }
+    let tmp = ".$name.${std.os.current_pid()}.${std.perf.now_ns()}.new"
+    let flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.o_nofollow() | std.os.O_CLOEXEC
+    let fd = dir.open_at_bytes(tmp,flags,384) catch { _ => fail .Storage }
+    errdefer cleanup(dir,tmp)
+    let written = try stage(fd,data)
+    std.sys.Fs.close(move fd) catch { _ => fail .Storage }
+    if written is .Err(e) { fail e }
+    let _ = exists(dir,name)?
+    if !exists(dir,tmp)? { fail .Storage }
+    dir.rename_at_bytes(tmp,dir,name) catch { _ => fail .Storage }
+}
+
+@derive(std.Json)
+priv struct Recipient { provider: str, host: str, at: str }
+@derive(std.Json)
+priv struct Consents { allowed: Vec<Recipient> }
+
+priv fn allowed(data: Option<str>) -> Consents fails { ProviderError } {
+    let .Some(text) = data else { return Consents { allowed: [] } }
+    std.json.decode<Consents>(text) catch { _ => fail .Storage }
+}
+
+priv fn provider_name(chat: Chat) -> str {
+    match chat.profile { .Gemini => "gemini", .DeepSeek => "deepseek", .Custom => "custom" }
+}
+
+priv fn has(store: Consents, chat: Chat) -> bool {
+    let .Some(host) = chat.host else { return true }
+    for item in store.allowed {
+        if item.host == host && item.provider == provider_name(chat) { return true }
+    }
+    false
+}
+
+priv fn consent(path: str, chat: Chat, agree: bool) needs { std.os.Libc, std.sys.Fs, std.sys.Clock } fails { ProviderError } {
+    let .Some(host) = chat.host else { return }
+    if !agree {
+        let store = allowed(read_file(path,"consent.json")?)?
+        if !has(store,chat) { fail .ConsentRequired }
+        return
+    }
+    let dir = locked(path)?
+    defer dir.close_quiet()
+    let store = allowed(read_at(dir,"consent.json")?)?
+    if has(store,chat) { return }
+    store.allowed.push(Recipient { provider: provider_name(chat), host: host.clone(), at: std.time.format_rfc3339(std.sys.Clock.wall()) })
+    replace_file(dir,"consent.json",std.json.encode(store))?
+}

@@ -1,0 +1,105 @@
+namespace bloody_stoop_providers
+
+priv const DECLINED: str = "Not executed because the user declined. The same goes for everything after it in this reply. Do not try to reach the same effect another way. Go on only with parts of the task that do not need it, otherwise stop and explain."
+
+// Only the core's open descriptors determine the scope of a refusal.
+priv fn remember_decline(mut run: Run) needs { std.sys.Process } fails { ProviderError } {
+    let spots: Vec<std.json.Value> = []
+    let texts: Vec<str> = []
+    for i in 0u64..run.pending.len() {
+        let .Some(step) = run.pending.at_view(i) else { fail invalid() }
+        if step.get_view("ask") is .Some(_) {
+            for key in ["at","to"] {
+                if step.get_view(key) is .Some(point) { spots.push(point.to_owned()) }
+            }
+        }
+        if step.get_view("typed") is .Some(t) && get(t,"is_placed").as_bool() == .Some(false) {
+            texts.push(string(t,"text"))
+        }
+    }
+    let fields = ",\"spots\":${std.json.encode(spots)},\"unplaced_texts\":${std.json.encode(texts)}"
+    let _ = exchange(mut run,"planner_decline",fields)?
+}
+
+priv fn sync(mut run: Run, held: Vec<str>) needs { std.sys.Process } fails { ProviderError } {
+    let _ = exchange(mut run,"planner_sync",",\"held\":${std.json.encode(held)}")?
+    run.held = held.clone()
+}
+
+// The core invalidates an outstanding batch if a sync changes the held
+// set. For failed inputs, finalize the failure first, then clear the held
+// set and remove only the obsolete reminder from that tool turn.
+priv struct Stale { index: u64, reminder: str }
+
+priv fn without_stale(turn: std.json.Value, stale: Vec<Stale>) -> std.json.Value fails { ProviderError } {
+    let .Some(turns) = turn.get_view("turns") else { fail invalid() }
+    let history: Vec<std.json.Value> = []
+    for i in 0u64..turns.len() {
+        let .Some(item) = turns.at_view(i) else { fail invalid() }
+        let edited = for change in stale {
+            if i != change.index || string(item,"role") != "tool" { continue }
+            let text = string(item,"text")
+            let pos = text.rfind(change.reminder) ?? continue
+            let after = pos+change.reminder.len()
+            let out = except(item,"text")
+            out.push("text",.Str { value: "${text[0..pos]}${text[after..text.len()]}" })
+            history.push(out.finish())
+            break true
+        } else { false }
+        if !edited { history.push(item.to_owned()) }
+    }
+    let out = except(turn,"turns")
+    out.push("turns",parse(std.json.encode(history))?)
+    out.finish()
+}
+
+priv fn feedback(mut run: Run, shot: std.json.Value, results: Vec<std.json.Value>) -> std.json.Value
+    needs { std.sys.Process } fails { ProviderError } {
+    let fields = ",\"shot\":${shot.encode()},\"results\":${std.json.encode(results)}"
+    let declined = false
+    let failed = run.early_failed
+    let held: Vec<str> = []
+    let done: u64 = 0
+    // Validate the entire reported prefix before sending any acknowledgments.
+    for i in 0u64..results.len() {
+        let .Some(step) = run.pending.at_view(i) else { fail invalid() }
+        let result: view std.json.Value = results[i]
+        let .Some(index) = get(result,"step_index").as_u64() else { fail invalid() }
+        if get(step,"step_index").as_u64() != .Some(index) || !get(result,"result").is_str() { fail invalid() }
+        let answer = string(result,"result")
+        if answer == DECLINED { declined = true }
+        if answer.starts_with("Failed: ") { failed = true }
+        if answer == "Done." {
+            if done != i { fail invalid() }
+            done += 1
+            held = []
+            if result.get_view("held") is .Some(keys) {
+                held = std.json.decode<Vec<str>>(keys.encode()) catch { _ => fail invalid() }
+            }
+        }
+    }
+    if done > 0 && !failed {
+        // A hold must be committed before its daemon report is synchronized.
+        for i in run.acknowledged..done {
+            let index = get(results[i],"step_index").as_u64() ?? fail invalid()
+            let _ = exchange(mut run,"planner_done",",\"step_index\":$index")?
+            run.acknowledged += 1
+        }
+        sync(mut run,held)?
+    }
+    let turn = exchange(mut run,"loop_prepare_turn",fields)?
+    if declined { remember_decline(mut run)? }
+    if failed {
+        let turns = get(turn,"turns")
+        if !run.held.is_empty() && turns.len() > 0 && turn.get_view("stuck") is .None {
+            let reminder = "\nStill held: ${std.text.join(run.held,", ")}. Call `release` as soon as you do not need it anymore."
+            run.stale.push(Stale { index: turns.len()-1, reminder: move reminder })
+        }
+        sync(mut run,[])?
+    }
+    run.acknowledged = 0
+    run.pending = .Null
+    run.early_failed = false
+    if !run.stale.is_empty() { return without_stale(turn,run.stale)? }
+    move turn
+}
