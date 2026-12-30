@@ -1,0 +1,226 @@
+namespace bloody_stoop_desktop
+
+// Approval confirmation flow (org.freedesktop.Notifications) and buttonless desktop.notify.
+// Subscribe-before-send, XML-escaped in Blood, NO desktop-entry on approvals,
+// 60_000 ms timeout -> CloseNotification, calm + up to 3x re-snapshot changed check,
+// kill precedence, and lift/re-press discipline.
+
+pub const DEFAULT_CONFIRM_TIMEOUT_MS: u64 = 60_000u64
+pub const CONFIRM_RESNAPSHOT_RETRIES: u64 = 3u64
+pub const NOTIFY_APP_NAME: str = "bloody-stoop"
+pub const NOTIFY_ACTIONS_NL: str = "allow\nAllow\ndeny\nDeny"
+pub const NOTIFY_ALLOW_ACTION: str = "allow"
+pub const NOTIFY_URGENCY_CRITICAL: u8 = 2u8
+pub const NOTIFY_EXPIRE_NEVER: i32 = 0i32
+pub const NOTIFY_SHOW_EXPIRE_DEFAULT: i32 = -1i32
+pub const NOTIFY_CLOSE_ON_TIMEOUT: bool = true
+
+@derive(Eq, Show)
+pub enum ConfirmError {
+    NotReady(str),
+    ButtonHeld(str),
+    Revoked(str),
+    NotifyFailed(str),
+}
+
+@derive(Copy, Eq, Show)
+pub enum NotifyAskOutcome {
+    Allowed,
+    Denied,
+    TimedOut,
+}
+
+pub struct ConfirmResult {
+    pub allowed: bool,
+    pub changed: bool,
+    pub held: Vec<str>,
+    pub closed_notification: bool,
+    pub resnapshots_taken: u64,
+}
+
+// XML-escapes notification body text in Blood (&, <, >) per oracle confirm.rs:32.
+pub fn xml_escape_notify(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == 38u8 {
+            out.push_str("&amp;")
+        } else if b == 60u8 {
+            out.push_str("&lt;")
+        } else if b == 62u8 {
+            out.push_str("&gt;")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+// Live notification ask. Blood supplies all policy; C only subscribes, sends,
+// and waits. Timeout closure is an explicit Blood policy decision.
+pub fn notify_ask_live(
+    title: str,
+    body: str,
+    timeout_ms: u64,
+) -> (NotifyAskOutcome, u32) needs { DesktopShim } fails { ConfirmError } {
+    let escaped = xml_escape_notify(body)
+    let app = str_bytes(NOTIFY_APP_NAME)
+    let tb = str_bytes(title)
+    let bb = str_bytes(escaped)
+    let actions = str_bytes(NOTIFY_ACTIONS_NL)
+    let allow = str_bytes(NOTIFY_ALLOW_ACTION)
+    let eff_timeout = if timeout_ms > 2_147_483_647u64 { 2_147_483_647i32 } else { timeout_ms.to_i32() }
+    let nid: u32 = 0
+    let rc = DesktopShim.notify_ask(
+        app.view_of(), tb.view_of(), bb.view_of(), actions.view_of(), allow.view_of(),
+        NOTIFY_URGENCY_CRITICAL, NOTIFY_EXPIRE_NEVER, eff_timeout, mut nid,
+    )
+    if rc < 0 {
+        fail .NotifyFailed("notification ask failed")
+    }
+    let outcome = if rc == 1 {
+        NotifyAskOutcome.Allowed
+    } else if rc == 2 {
+        NotifyAskOutcome.TimedOut
+    } else {
+        NotifyAskOutcome.Denied
+    }
+    if outcome is .TimedOut && NOTIFY_CLOSE_ON_TIMEOUT {
+        if DesktopShim.notify_close(nid) < 0i32 {
+            fail .NotifyFailed("notification timeout close failed")
+        }
+    }
+    (outcome, nid)
+}
+
+// Live buttonless notification show. Empty-text removal and replace-chain
+// policy stay in Blood; the returned id is the next replaces_id.
+pub fn notify_show_live(
+    replaces_id: u32,
+    title: str,
+    body: str,
+) -> u32 needs { DesktopShim } fails { ConfirmError } {
+    if body.is_empty() {
+        if replaces_id != 0u32 && DesktopShim.notify_close(replaces_id) < 0i32 {
+            fail .NotifyFailed("notification close failed")
+        }
+        return 0u32
+    }
+    let escaped = xml_escape_notify(body)
+    let app = str_bytes(NOTIFY_APP_NAME)
+    let tb = str_bytes(title)
+    let bb = str_bytes(escaped)
+    let actions = str_bytes("")
+    let deb = str_bytes(UI_APP_ID)
+    let out_id: u32 = replaces_id
+    let rc = DesktopShim.notify_show(
+        app.view_of(), replaces_id, tb.view_of(), bb.view_of(), actions.view_of(),
+        deb.view_of(), NOTIFY_SHOW_EXPIRE_DEFAULT, mut out_id,
+    )
+    if rc < 0 {
+        fail .NotifyFailed("notification show failed")
+    }
+    out_id
+}
+
+// Pure confirm state-machine step (oracle session.rs:740-792) for both live wiring and offline tests.
+// Parameters capture all pre/post snapshots, ask outcome, and mid-question revocation.
+// Approval Allow NEVER skips or feeds HardGuard!
+pub fn confirm_execute_policy(
+    mut holding: Holding,
+    kill: KillLatch,
+    client_id: u64,
+    before_at: [u8],
+    before_to: [u8],
+    ask_outcome: NotifyAskOutcome,
+    revoked_during_ask: bool,
+    after_at_attempts: [Vec<u8>],
+    after_to_attempts: [Vec<u8>],
+    now_ms: u64,
+) -> ConfirmResult fails { ConfirmError } {
+    if KillLatch.is_killed(kill) {
+        let why = KillLatch.killed_by(kill) ?? "unknown"
+        fail .Revoked("Kill switch active ($why), continue with daemon.reset")
+    }
+    if KillLatch.is_client_cancelled(kill, client_id) {
+        fail .Revoked("This run was cancelled. A new connection can start a new one")
+    }
+
+    // Step 1: Lift all held keys BEFORE asking. If a mouse button is held, release all and refuse.
+    let (_released, lifted) = holding_lift(mut holding) catch {
+        InputError.HeldButtonBlocksLift(msg) => fail .ButtonHeld(msg),
+        InputError.SessionClosing => fail .Revoked("session is closing"),
+        _ => fail .ButtonHeld("could not lift held keys"),
+    }
+
+    // Step 2: Interpret ask outcome; timeout closes notification and denies.
+    let closed_notification = ask_outcome is .TimedOut
+    let allowed = ask_outcome is .Allowed
+
+    // Step 3: Kill/cancel/session-end during the question takes precedence over any answer.
+    // Lifted keys are NEVER re-pressed when revoked!
+    if revoked_during_ask || KillLatch.is_killed(kill) || KillLatch.is_client_cancelled(kill, client_id) || holding.closed {
+        fail .Revoked("approval interrupted by kill/cancel/session end")
+    }
+
+    // Step 4: If allowed, re-snapshot up to 3x after calm to absorb pointer drift and detect >1% change.
+    // Fail closed: any missing or empty required patch (before or after) means changed=true,
+    // and keys are restored ONLY on allowed && !changed with complete equal evidence.
+    let changed = false
+    let taken: u64 = 0
+    if allowed {
+        let has_to = !before_to.is_empty() || !after_to_attempts.is_empty()
+        let before_complete = !before_at.is_empty() && (!has_to || !before_to.is_empty())
+        let at_attempts = if after_at_attempts.len() < CONFIRM_RESNAPSHOT_RETRIES {
+            after_at_attempts.len()
+        } else {
+            CONFIRM_RESNAPSHOT_RETRIES
+        }
+        let to_attempts = if !has_to {
+            0u64
+        } else if after_to_attempts.len() < CONFIRM_RESNAPSHOT_RETRIES {
+            after_to_attempts.len()
+        } else {
+            CONFIRM_RESNAPSHOT_RETRIES
+        }
+        let attempts = if at_attempts > to_attempts { at_attempts } else { to_attempts }
+        if !before_complete || attempts == 0u64 {
+            changed = true
+        } else {
+            changed = true
+            for i in 0u64..attempts {
+                taken += 1u64
+                if i < after_at_attempts.len() {
+                    let at_now = after_at_attempts[i].view_of()
+                    if !at_now.is_empty() && !patch_differs(before_at, at_now) {
+                        if !has_to {
+                            changed = false
+                            break
+                        } else if i < after_to_attempts.len() {
+                            let to_now = after_to_attempts[i].view_of()
+                            if !to_now.is_empty() && !patch_differs(before_to, to_now) {
+                                changed = false
+                                break
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Step 5: Re-press lifted keys ONLY on allowed && !changed (oracle session.rs:788-791).
+    if allowed && !changed && !lifted.is_empty() {
+        holding_press_again(mut holding, lifted.view_of(), now_ms) catch {
+            _ => fail .Revoked("session closed while restoring held keys"),
+        }
+    }
+
+    ConfirmResult {
+        allowed: allowed,
+        changed: changed,
+        held: holding_names(holding),
+        closed_notification: closed_notification,
+        resnapshots_taken: taken,
+    }
+}

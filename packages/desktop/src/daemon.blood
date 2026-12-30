@@ -1,0 +1,358 @@
+namespace bloody_stoop_desktop
+
+// Unix socket JSON-RPC 2.0 server, anchored 0700/0600 socket setup, SO_PEERCRED UID verification,
+// and strictly bounded 1_048_576-byte (1 MiB) line framing.
+
+pub const MAX_RPC_LINE: u64 = 1_048_576u64
+pub const DAEMON_SOCK_DIR: str = "bloody-stoopd"
+pub const DAEMON_SOCK_NAME: str = "daemon.sock"
+
+@derive(Eq, Show)
+pub enum RpcLineError {
+    TooLong,
+    BadUtf8,
+    WouldBlock,
+    Io(str),
+}
+
+// Pure bounded line framer (oracle rpc.rs:92-98): a line including its '\n' may be
+// at most MAX_RPC_LINE (1_048_576) bytes. Reaching the cap without a newline rejects
+// immediately. A trailing '\r' before '\n' is stripped from the returned text.
+pub fn parse_bounded_rpc_line(raw: [u8]) -> Option<str> fails { RpcLineError } {
+    if raw.is_empty() {
+        return .None
+    }
+    let nl_index: u64 = 0
+    let has_nl = for i in 0u64..raw.len() {
+        if raw[i] == 10u8 {
+            nl_index = i
+            break true
+        }
+    } else {
+        false
+    }
+    let line_end: u64 = 0
+    if has_nl {
+        if nl_index >= MAX_RPC_LINE {
+            fail .TooLong
+        }
+        line_end = nl_index
+    } else {
+        if raw.len() >= MAX_RPC_LINE {
+            fail .TooLong
+        }
+        line_end = raw.len()
+    }
+    // Strip optional trailing '\r'
+    let content_end = if line_end > 0u64 && raw[line_end - 1u64] == 13u8 { line_end - 1u64 } else { line_end }
+    let text = std.text.from_utf8_slice(raw[0..content_end]) catch {
+        std.Malformed { .. } => fail .BadUtf8,
+    }
+    .Some(text)
+}
+
+// Reads one bounded line from an FD, reading byte chunks and failing immediately on
+// hitting MAX_RPC_LINE without a newline (oracle rpc.rs:92-98).
+pub fn read_bounded_fd_line(fd: i32, mut carry: Vec<u8>) -> Option<str> needs { DesktopShim } fails { RpcLineError } {
+    while true {
+        // Check if carry already contains '\n'
+        let nl_at: u64 = 0
+        let found_nl = for i in 0u64..carry.len() {
+            if carry[i] == 10u8 {
+                nl_at = i
+                break true
+            }
+        } else {
+            false
+        }
+        if found_nl {
+            if nl_at >= MAX_RPC_LINE {
+                fail .TooLong
+            }
+            let line_end = if nl_at > 0u64 && carry[nl_at - 1u64] == 13u8 { nl_at - 1u64 } else { nl_at }
+            let text = std.text.from_utf8_slice(carry.view_of()[0..line_end]) catch {
+                std.Malformed { .. } => fail .BadUtf8,
+            }
+            let rest: Vec<u8> = []
+            for k in (nl_at + 1u64)..carry.len() {
+                rest.push(carry[k])
+            }
+            carry = move rest
+            return .Some(text)
+        }
+        if carry.len() >= MAX_RPC_LINE {
+            fail .TooLong
+        }
+        let chunk = alloc_zero_vec(4096u64)
+        let n = DesktopShim.fd_read(fd, mut chunk.slice_mut(0u64, 4096u64))
+        if n == -11i64 {
+            fail .WouldBlock
+        }
+        if n < 0i64 {
+            fail .Io("socket read error")
+        }
+        if n == 0i64 {
+            if carry.is_empty() {
+                return .None
+            }
+            let line_end = if carry[carry.len() - 1u64] == 13u8 { carry.len() - 1u64 } else { carry.len() }
+            let text = std.text.from_utf8_slice(carry.view_of()[0..line_end]) catch {
+                std.Malformed { .. } => fail .BadUtf8,
+            }
+            carry = []
+            return .Some(text)
+        }
+        let got = n.to_u64()
+        let saw_nl = false
+        for i in 0u64..got {
+            let b = chunk[i]
+            carry.push(b)
+            if !saw_nl {
+                if b == 10u8 {
+                    saw_nl = true
+                } else if carry.len() >= MAX_RPC_LINE {
+                    fail .TooLong
+                }
+            }
+        }
+    }
+    .None
+}
+
+// Fail-closed peer UID check (SO_PEERCRED uid must equal daemon getuid()).
+pub fn peer_uid_allowed(daemon_uid: u32, peer_uid: u32) -> bool {
+    daemon_uid == peer_uid
+}
+
+pub fn format_rpc_ok(id_raw: str, result_json: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"result\":$result_json}"
+}
+
+pub fn format_rpc_err(id_raw: str, code: i64, message: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"error\":{\"code\":$code,\"message\":${json_quote_str(message)}}}"
+}
+
+// Processes a single JSON-RPC 2.0 request line; returns Option<response_line> (.None for notifications or empty lines).
+pub fn handle_rpc_line(
+    mut d: DaemonState,
+    client_id: u64,
+    line: str,
+    now_ms: u64,
+) -> Option<str> needs { bloody_stoop.HardGuard, DesktopShim } {
+    if line.trim().is_empty() {
+        return .None
+    }
+    let doc = std.json.Doc.parse(line) catch {
+        std.json.Bad { .. } => return .Some(format_rpc_err("null", RPC_ERR_PARSE, "Parse error")),
+    }
+    let root = doc.root()
+    if !root.is_object() {
+        return .Some(format_rpc_err("null", RPC_ERR_INVALID_REQUEST, "Not a valid JSON-RPC 2.0 request"))
+    }
+    let has_id = false
+    let id_raw = "null"
+    if root.get("id") is .Some(idn) {
+        has_id = true
+        id_raw = idn.encode()
+    }
+    let ver_ok = match root.get("jsonrpc") {
+        .Some(vn) => vn.is_str() && (vn.as_str() ?? "") == "2.0",
+        .None => false,
+    }
+    let method = match root.get("method") {
+        .Some(mn) => if mn.is_str() { mn.as_str() ?? "" } else { "" },
+        .None => "",
+    }
+    if !ver_ok || method.is_empty() {
+        return .Some(format_rpc_err(id_raw, RPC_ERR_INVALID_REQUEST, "Not a valid JSON-RPC 2.0 request"))
+    }
+    let params_json = match root.get("params") {
+        .Some(pn) => if pn.is_null() { "{}" } else { pn.encode() },
+        .None => "{}",
+    }
+    let reply = daemon_dispatch(mut d, client_id, method, params_json, now_ms)
+    if !has_id {
+        return .None
+    }
+    match reply {
+        .Ok(res) => .Some(format_rpc_ok(id_raw, res)),
+        .Err(err) => .Some(format_rpc_err(id_raw, err.code, err.message)),
+    }
+}
+
+pub fn write_all_fd(fd: i32, data: [u8]) -> bool needs { DesktopShim } {
+    let sent: u64 = 0
+    while sent < data.len() {
+        let n = DesktopShim.fd_write(fd, data[sent..data.len()])
+        if n <= 0i64 {
+            return false
+        }
+        sent += n.to_u64()
+    }
+    true
+}
+
+// Anchored listener startup ($XDG_RUNTIME_DIR/bloody-stoopd/daemon.sock, 0700 dir, 0600 socket).
+pub fn daemon_listen_socket(runtime_dir: str) -> i32 needs { DesktopShim } fails { RpcLineError } {
+    let b = str_bytes(runtime_dir)
+    let s = str_bytes(DAEMON_SOCK_DIR)
+    let f = str_bytes(DAEMON_SOCK_NAME)
+    let err = alloc_zero_vec(256u64)
+    let fd = DesktopShim.unix_listen_anchored(b.view_of(), s.view_of(), f.view_of(), mut err.slice_mut(0u64, 256u64))
+    if fd < 0 {
+        fail .Io(cbuf_to_str(err.view_of()))
+    }
+    fd
+}
+
+pub struct DaemonClient {
+    pub fd: i32,
+    pub client_id: u64,
+    pub carry: Vec<u8>,
+}
+
+priv fn close_daemon_client(move client: DaemonClient) -> Option<DaemonClient> needs { DesktopShim } {
+    let _ = DesktopShim.fd_close(client.fd)
+    .None
+}
+
+// Services at most one line. Nonblocking WouldBlock keeps the client alive and
+// immediately returns so kill/cancel/reset, other clients, and signals can run.
+pub fn daemon_service_client_once(
+    mut d: DaemonState,
+    move client: DaemonClient,
+    now_ms: u64,
+) -> Option<DaemonClient> needs { bloody_stoop.HardGuard, DesktopShim } {
+    let owned = client
+    if owned.fd < 0i32 {
+        return .None
+    }
+    let line_opt = read_bounded_fd_line(owned.fd, mut owned.carry) catch {
+        RpcLineError.WouldBlock => return .Some(move owned),
+        RpcLineError.TooLong => {
+            let err_line = "${format_rpc_err("null", RPC_ERR_INVALID_REQUEST, "Line too long")}\n"
+            let _ = write_all_fd(owned.fd, str_bytes(err_line).view_of())
+            return close_daemon_client(move owned)
+        },
+        RpcLineError.BadUtf8 => return close_daemon_client(move owned),
+        RpcLineError.Io(_) => return close_daemon_client(move owned),
+    }
+    match line_opt {
+        .None => close_daemon_client(move owned),
+        .Some(line) => {
+            if handle_rpc_line(mut d, owned.client_id, line, now_ms) is .Some(resp) {
+                let out = "$resp\n"
+                if !write_all_fd(owned.fd, str_bytes(out).view_of()) {
+                    return close_daemon_client(move owned)
+                }
+            }
+            .Some(move owned)
+        },
+    }
+}
+
+// Main daemon serve loop: signals and all clients are polled fairly; no client
+// can starve safety.kill/cancel/reset or SIGUSR1 by idling or sending a partial line.
+pub fn run_daemon_server(runtime_dir: str, home: str) -> u8 needs {
+    bloody_stoop.HardGuard,
+    DesktopShim,
+    std.sys.Signals,
+    std.sys.Stdio,
+} {
+    let listen_fd = daemon_listen_socket(runtime_dir) catch {
+        RpcLineError.Io(m) => {
+            let _ = std.sys.Stdio.eprintln("bloody-stoop-desktop: listen failed: $m")
+            return 1u8
+        },
+        RpcLineError.TooLong => return 1u8,
+        RpcLineError.BadUtf8 => return 1u8,
+        RpcLineError.WouldBlock => return 1u8,
+    }
+    let watcher = open_kill_signal_watcher() catch {
+        std.sys.IoError { .. } => {
+            let _ = DesktopShim.fd_close(listen_fd)
+            return 1u8
+        },
+    }
+    let daemon_uid = DesktopShim.getuid()
+    let state = daemon_state_new(home, home)
+    let clients: Vec<DaemonClient> = []
+    let running = true
+
+    while running {
+        let now_ms = DesktopShim.clock_monotonic_us() / 1000u64
+        let sig = poll_kill_signal(mut state.kill, watcher, now_ms) catch {
+            std.sys.IoError { .. } => {
+                let _ = latch_signal_watcher_failure(mut state.kill, now_ms)
+                running = false
+                break
+            },
+        }
+        match sig {
+            .ShutdownTerm => {
+                let _ = KillLatch.trigger(mut state.kill, "shutdown", now_ms)
+                running = false
+                break
+            },
+            .ShutdownInt => {
+                let _ = KillLatch.trigger(mut state.kill, "shutdown", now_ms)
+                running = false
+                break
+            },
+            .KilledByUsr1 => {
+                match move state.session {
+                    .Some(s) => {
+                        let rel = holding_close_and_drain(mut s.holding)
+                        let release_failures = ei_release_entries(mut s.ei, rel.view_of(), ms_to_us(now_ms))
+                        if release_failures > 0u64 {
+                            let _ = std.sys.Stdio.eprintln("bloody-stoop-desktop: held-input release emission failed during SIGUSR1 close")
+                        }
+                        ei_client_close_fds(mut s.ei)
+                        let _ = clipboard_execute_restore_now(mut s.clipboard)
+                        state.session = .None
+                    },
+                    .None => {
+                        state.session = .None
+                    },
+                }
+            },
+            .None => {},
+        }
+
+        let peer_uid: u32 = 0
+        let peer_gid: u32 = 0
+        let peer_pid: i32 = 0
+        let cfd = DesktopShim.unix_accept_peer(listen_fd, 1, mut peer_uid, mut peer_gid, mut peer_pid)
+        if cfd >= 0i32 {
+            if !peer_uid_allowed(daemon_uid, peer_uid) || DesktopShim.fd_set_nonblocking(cfd, 1) < 0i32 {
+                let _ = DesktopShim.fd_close(cfd)
+            } else {
+                let client_id = state.next_client_id
+                state.next_client_id = sat_add_u64(state.next_client_id, 1u64)
+                clients.push(DaemonClient { fd: cfd, client_id: client_id, carry: [] })
+            }
+        }
+
+        let next: Vec<DaemonClient> = []
+        for i in 0u64..clients.len() {
+            let placeholder = DaemonClient { fd: -1i32, client_id: 0u64, carry: [] }
+            let current = std.mem.replace(mut clients[i], move placeholder)
+            let req_ms = DesktopShim.clock_monotonic_us() / 1000u64
+            match daemon_service_client_once(mut state, move current, req_ms) {
+                .Some(kept) => next.push(move kept),
+                .None => {},
+            }
+        }
+        clients = move next
+    }
+
+    for i in 0u64..clients.len() {
+        let _ = DesktopShim.fd_close(clients[i].fd)
+    }
+    let watcher_close = try std.sys.Signals.close(move watcher)
+    if watcher_close is .Err(_) {
+        return 1u8
+    }
+    let _ = DesktopShim.fd_close(listen_fd)
+    0u8
+}

@@ -1,0 +1,271 @@
+namespace bloody_stoop_desktop
+
+// Thin FFI declarations for the C shim (portal, PipeWire, xkbcommon, X11)
+// plus the single confined raw-FD adoption edge. Zero policy in C.
+
+pub extern service DesktopShim {
+    // Low-level POSIX / SCM_RIGHTS / monotonic µs
+    fn clock_monotonic_us() -> u64 = "bs_clock_monotonic_us"
+    fn getuid() -> u32 = "bs_getuid"
+    fn sleep_ms(ms: u32) = "bs_sleep_ms"
+    fn fd_set_nonblocking(fd: i32, nonblock: i32) -> i32 = "bs_fd_set_nonblocking"
+    fn fd_poll_read(fd: i32, timeout_ms: i32) -> i32 = "bs_fd_poll_read"
+    fn fd_dup_cloexec(fd: i32) -> i32 = "bs_fd_dup_cloexec"
+    fn fd_close(fd: i32) -> i32 = "bs_fd_close"
+    fn fd_read(fd: i32, mut dst: [u8]) -> i64 = "bs_fd_read"
+    fn fd_write(fd: i32, src: [u8]) -> i64 = "bs_fd_write"
+    fn unix_socketpair(nonblock: i32, mut fd0_out: i32, mut fd1_out: i32) -> i32 = "bs_unix_socketpair"
+    fn unix_peer_cred(fd: i32, mut uid_out: u32, mut gid_out: u32, mut pid_out: i32) -> i32 = "bs_unix_peer_cred"
+    fn unix_send_fds(sockfd: i32, data: [u8], fds: [i32]) -> i64 = "bs_unix_send_fds"
+    fn unix_recv_fds(sockfd: i32, mut data: [u8], mut fds_out: [i32], mut nfds_out: std.ffi.CSize) -> i64 = "bs_unix_recv_fds"
+    fn secure_token_write(
+        base_dir: [u8],
+        sub_dir: [u8],
+        file_name: [u8],
+        data: [u8],
+        mut err_buf: [u8],
+    ) -> i32 = "bs_secure_token_write"
+    fn secure_token_read(
+        base_dir: [u8],
+        sub_dir: [u8],
+        file_name: [u8],
+        mut out_buf: [u8],
+        mut out_len: std.ffi.CSize,
+        mut err_buf: [u8],
+    ) -> i32 = "bs_secure_token_read"
+    fn secure_token_remove(
+        base_dir: [u8],
+        sub_dir: [u8],
+        file_name: [u8],
+        mut err_buf: [u8],
+    ) -> i32 = "bs_secure_token_remove"
+    fn unix_listen_anchored(
+        base_dir: [u8],
+        sub_dir: [u8],
+        sock_name: [u8],
+        mut err_buf: [u8],
+    ) -> i32 = "bs_unix_listen_anchored"
+    fn unix_connect_anchored(
+        base_dir: [u8],
+        sub_dir: [u8],
+        sock_name: [u8],
+        mut err_buf: [u8],
+    ) -> i32 = "bs_unix_connect_anchored"
+    fn unix_accept_peer(
+        listen_fd: i32,
+        timeout_ms: i32,
+        mut peer_uid_out: u32,
+        mut peer_gid_out: u32,
+        mut peer_pid_out: i32,
+    ) -> i32 = "bs_unix_accept_peer"
+    fn spawn_orb_subprocess(
+        exe_path: [u8],
+        mut stdin_w_out: i32,
+        mut stdout_r_out: i32,
+        mut pid_out: i32,
+    ) -> i32 = "bs_spawn_orb_subprocess"
+    fn reap_child(pid: i32, send_term: i32) -> i32 = "bs_reap_child"
+
+    // Portal / GDBus
+    fn portal_ping() -> i32 = "bs_portal_ping"
+    fn portal_register_app(app_id: [u8], mut err_buf: [u8]) -> i32 = "bs_portal_register_app"
+    fn mutter_monitors(mut out_buf: [u8], mut out_len: std.ffi.CSize) -> i32 = "bs_mutter_monitors"
+    fn portal_create_session(iface: [u8], timeout_ms: i32, mut out_buf: [u8], mut out_len: std.ffi.CSize) -> i32 = "bs_portal_create_session"
+    fn portal_close_session(session_path: [u8]) -> i32 = "bs_portal_close_session"
+    fn portal_select_devices(
+        session_path: [u8],
+        devices_mask: u32,
+        persist_mode: u32,
+        restore_token: [u8],
+        timeout_ms: i32,
+        mut err_buf: [u8],
+    ) -> i32 = "bs_portal_select_devices"
+    fn portal_select_sources(
+        session_path: [u8],
+        source_types: u32,
+        multiple: i32,
+        cursor_mode: u32,
+        has_persist: i32,
+        persist_mode: u32,
+        restore_token: [u8],
+        timeout_ms: i32,
+        mut err_buf: [u8],
+    ) -> i32 = "bs_portal_select_sources"
+    fn portal_request_clipboard(session_path: [u8], mut err_buf: [u8]) -> i32 = "bs_portal_request_clipboard"
+    fn portal_start(
+        iface: [u8],
+        session_path: [u8],
+        timeout_ms: i32,
+        mut out_buf: [u8],
+        mut out_len: std.ffi.CSize,
+    ) -> i32 = "bs_portal_start"
+    fn portal_connect_to_eis(session_path: [u8], mut err_buf: [u8]) -> i32 = "bs_portal_connect_to_eis"
+    fn portal_open_pipewire_remote(session_path: [u8], mut err_buf: [u8]) -> i32 = "bs_portal_open_pipewire_remote"
+
+    // Clipboard portal
+    fn clip_watch_open(session_path: [u8]) -> u64 = "bs_clip_watch_open"
+    fn clip_watch_close(handle: u64) = "bs_clip_watch_close"
+    fn clip_watch_poll(handle: u64, timeout_ms: i32, mut out_buf: [u8], mut out_len: std.ffi.CSize) -> i32 = "bs_clip_watch_poll"
+    fn clip_set_selection(session_path: [u8], mimes_nl: [u8], mut err_buf: [u8]) -> i32 = "bs_clip_set_selection"
+    fn clip_selection_read(session_path: [u8], mime: [u8], mut err_buf: [u8]) -> i32 = "bs_clip_selection_read"
+    fn clip_selection_write(session_path: [u8], serial: u32, mut err_buf: [u8]) -> i32 = "bs_clip_selection_write"
+    fn clip_selection_write_done(session_path: [u8], serial: u32, success: i32, mut err_buf: [u8]) -> i32 = "bs_clip_selection_write_done"
+
+    // Notifications: Blood owns every policy value; C only transports it.
+    fn notify_ask(
+        app_name: [u8],
+        title: [u8],
+        body: [u8],
+        actions_nl: [u8],
+        allow_action: [u8],
+        urgency: u8,
+        expire_timeout: i32,
+        timeout_ms: i32,
+        mut out_id: u32,
+    ) -> i32 = "bs_notify_ask"
+    fn notify_close(id: u32) -> i32 = "bs_notify_close"
+    fn notify_show(
+        app_name: [u8],
+        replaces_id: u32,
+        title: [u8],
+        body: [u8],
+        actions_nl: [u8],
+        desktop_entry: [u8],
+        expire_timeout: i32,
+        mut out_id: u32,
+    ) -> i32 = "bs_notify_show"
+
+    // GlobalShortcuts
+    fn shortcuts_open(
+        shortcut_id: [u8],
+        desc: [u8],
+        trigger: [u8],
+        timeout_ms: i32,
+        mut out_buf: [u8],
+        mut out_len: std.ffi.CSize,
+    ) -> u64 = "bs_shortcuts_open"
+    fn shortcuts_poll(handle: u64, timeout_ms: i32, mut out_buf: [u8], mut out_len: std.ffi.CSize) -> i32 = "bs_shortcuts_poll"
+    fn shortcuts_close(handle: u64) = "bs_shortcuts_close"
+
+    // PipeWire
+    fn pw_ping() -> i32 = "bs_pw_ping"
+    fn pw_connect(pw_fd: i32, node_id: u32, is_window: i32) -> u64 = "bs_pw_connect"
+    fn pw_disconnect(handle: u64) = "bs_pw_disconnect"
+    fn pw_status(
+        handle: u64,
+        mut seq_out: u64,
+        mut w_out: u32,
+        mut h_out: u32,
+        mut fmt_out: u32,
+        mut has_crop_out: i32,
+        mut crop_x: i32,
+        mut crop_y: i32,
+        mut crop_w: u32,
+        mut crop_h: u32,
+        mut dropped_no_crop_out: u64,
+        mut broken_out: i32,
+    ) -> i32 = "bs_pw_status"
+    fn pw_copy_latest(
+        handle: u64,
+        mut dst: [u8],
+        mut seq_out: u64,
+        mut w_out: u32,
+        mut h_out: u32,
+        mut fmt_out: u32,
+        mut has_crop_out: i32,
+        mut crop_x: i32,
+        mut crop_y: i32,
+        mut crop_w: u32,
+        mut crop_h: u32,
+    ) -> i32 = "bs_pw_copy_latest"
+
+    // xkbcommon
+    fn xkb_ping() -> u32 = "bs_xkb_ping"
+    fn xkb_parse_string(text: [u8]) -> u64 = "bs_xkb_parse_string"
+    fn xkb_new_from_layout(layout: [u8]) -> u64 = "bs_xkb_new_from_layout"
+    fn xkb_free(handle: u64) = "bs_xkb_free"
+    fn xkb_num_layouts(handle: u64) -> u32 = "bs_xkb_num_layouts"
+    fn xkb_min_keycode(handle: u64) -> u32 = "bs_xkb_min_keycode"
+    fn xkb_max_keycode(handle: u64) -> u32 = "bs_xkb_max_keycode"
+    fn xkb_num_levels(handle: u64, keycode: u32, layout: u32) -> u32 = "bs_xkb_num_levels"
+    fn xkb_sym_at(handle: u64, keycode: u32, layout: u32, level: u32) -> u32 = "bs_xkb_sym_at"
+    fn xkb_level_shift_kind(handle: u64, keycode: u32, layout: u32, level: u32) -> i32 = "bs_xkb_level_shift_kind"
+    fn xkb_keysym_from_name(name: [u8]) -> u32 = "bs_xkb_keysym_from_name"
+    fn xkb_utf32_to_keysym(cp: u32) -> u32 = "bs_xkb_utf32_to_keysym"
+    fn xkb_keysym_to_utf32(sym: u32) -> u32 = "bs_xkb_keysym_to_utf32"
+    fn xkb_keysym_get_name(sym: u32, mut out: [u8]) -> i32 = "bs_xkb_keysym_get_name"
+
+    // X11 orb/marker
+    fn x11_ping() -> i32 = "bs_x11_ping"
+    fn x11_connect() -> u64 = "bs_x11_connect"
+    fn x11_disconnect(handle: u64) = "bs_x11_disconnect"
+    fn x11_monitors(handle: u64, mut out_buf: [u8], mut out_len: std.ffi.CSize) -> i32 = "bs_x11_monitors"
+    fn x11_make_window(
+        handle: u64,
+        x: i32,
+        y: i32,
+        w: u32,
+        h: u32,
+        override_redirect: i32,
+        bg_rgb: u32,
+        argb: i32,
+        select_input: i32,
+    ) -> u64 = "bs_x11_make_window"
+    fn x11_destroy_window(handle: u64, win: u64) = "bs_x11_destroy_window"
+    fn x11_shape_rects(handle: u64, win: u64, is_input: i32, rects_xywh: [i16]) -> i32 = "bs_x11_shape_rects"
+    fn x11_configure(handle: u64, win: u64, x: i32, y: i32, w: u32, h: u32, raise_above: i32) = "bs_x11_configure"
+    fn x11_map(handle: u64, win: u64) = "bs_x11_map"
+    fn x11_unmap(handle: u64, win: u64) = "bs_x11_unmap"
+    fn x11_sync(handle: u64) = "bs_x11_sync"
+    fn x11_flush(handle: u64) = "bs_x11_flush"
+    fn x11_set_cursor_hand(handle: u64, win: u64) = "bs_x11_set_cursor_hand"
+    fn x11_put_rgba(handle: u64, win: u64, w: u32, h: u32, rgba: [u8]) -> i32 = "bs_x11_put_rgba"
+    fn x11_next_event(
+        handle: u64,
+        timeout_ms: i32,
+        mut kind_out: i32,
+        mut win_out: u64,
+        mut detail_out: i32,
+        mut root_x_out: i32,
+        mut root_y_out: i32,
+        mut ev_x_out: i32,
+        mut ev_y_out: i32,
+    ) -> i32 = "bs_x11_next_event"
+}
+
+// Confined FD adoption edge (portal/EIS/PipeWire raw descriptors -> linear std.os.Fd).
+pub fn adopt_raw_fd(raw: i32) -> Option<std.os.Fd> {
+    if raw < 0 {
+        return .None
+    }
+    .Some(std.os.from_raw(raw))
+}
+
+pub fn str_bytes(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0u64..s.len() {
+        out.push(s.byte(i))
+    }
+    out
+}
+
+pub fn cbuf_to_str(buf: [u8]) -> str {
+    let end: u64 = 0
+    while end < buf.len() && buf[end] != 0u8 {
+        end += 1u64
+    }
+    std.text.from_utf8_lossy(buf[0..end])
+}
+
+pub fn bytes_to_str_lossy(buf: [u8], len: u64) -> str {
+    let n = if len <= buf.len() { len } else { buf.len() }
+    std.text.from_utf8_lossy(buf[0..n])
+}
+
+pub fn alloc_zero_vec(n: u64) -> Vec<u8> {
+    let v: Vec<u8> = []
+    for _ in 0u64..n {
+        v.push(0u8)
+    }
+    v
+}

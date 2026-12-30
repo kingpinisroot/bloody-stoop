@@ -1,0 +1,173 @@
+namespace bloody_stoop_desktop
+
+// Gate 7 offline tests: pure xkb policy (alias table, hex rejection,
+// forward/reverse lookup, holdable whitelist) over a hand-built KeyMap.
+// Live layout resolution via the C shim stays in the live smoke checks.
+
+priv fn fixture_keymap() -> KeyMap {
+    // Minimal German-like layout 0: ctrl 29, shift 42, alt 56, super 125,
+    // space 57, arrows 72/80/75/77, a 30, Return 28, Tab 15, F5 63.
+    let forward: std.Map<u64, KeyPressSpec> = Map.new()
+    forward.insert(XKB_CONTROL_L.to_u64(), KeyPressSpec { code: 29u32, needs_shift: false })
+    forward.insert(XKB_SHIFT_L.to_u64(), KeyPressSpec { code: 42u32, needs_shift: false })
+    forward.insert(XKB_ALT_L.to_u64(), KeyPressSpec { code: 56u32, needs_shift: false })
+    forward.insert(XKB_SUPER_L.to_u64(), KeyPressSpec { code: 125u32, needs_shift: false })
+    forward.insert(XKB_SPACE.to_u64(), KeyPressSpec { code: 57u32, needs_shift: false })
+    forward.insert(XKB_UP.to_u64(), KeyPressSpec { code: 72u32, needs_shift: false })
+    forward.insert(XKB_DOWN.to_u64(), KeyPressSpec { code: 80u32, needs_shift: false })
+    forward.insert(XKB_LEFT.to_u64(), KeyPressSpec { code: 75u32, needs_shift: false })
+    forward.insert(XKB_RIGHT.to_u64(), KeyPressSpec { code: 77u32, needs_shift: false })
+    forward.insert(0x61u64, KeyPressSpec { code: 30u32, needs_shift: false })
+    forward.insert(0x41u64, KeyPressSpec { code: 30u32, needs_shift: true })
+    forward.insert(XKB_RETURN.to_u64(), KeyPressSpec { code: 28u32, needs_shift: false })
+    forward.insert(XKB_TAB.to_u64(), KeyPressSpec { code: 15u32, needs_shift: false })
+    forward.insert(0x00ffc2u64, KeyPressSpec { code: 63u32, needs_shift: false })
+    let reverse: std.Map<u64, u32> = Map.new()
+    reverse.insert(58u64, XKB_CONTROL_L)
+    reverse.insert(84u64, XKB_SHIFT_L)
+    reverse.insert(112u64, XKB_ALT_L)
+    reverse.insert(250u64, XKB_SUPER_L)
+    reverse.insert(114u64, XKB_SPACE)
+    reverse.insert(144u64, XKB_UP)
+    reverse.insert(160u64, XKB_DOWN)
+    reverse.insert(150u64, XKB_LEFT)
+    reverse.insert(154u64, XKB_RIGHT)
+    reverse.insert(60u64, 0x61u32)
+    reverse.insert(61u64, 0x41u32)
+    reverse.insert(56u64, XKB_RETURN)
+    reverse.insert(30u64, XKB_TAB)
+    reverse.insert(126u64, 0x00ffc2u32)
+    KeyMap { forward: move forward, reverse: move reverse, num_layouts: 1u32 }
+}
+
+test "keys_alias_table_resolves_all_22_strings" {
+    let pairs: Vec<str> = [
+        "ctrl", "control", "strg",
+        "alt", "option",
+        "shift",
+        "super", "win", "windows", "meta", "cmd",
+        "enter", "esc", "del",
+        "pageup", "pgup", "pagedown", "pgdn",
+        "arrowup", "arrowdown", "arrowleft", "arrowright",
+    ]
+    assert pairs.len() == 22u64
+    for i in 0u64..pairs.len() {
+        match key_alias_canonical(pairs[i]) {
+            .Some(_) => {},
+            .None => assert false,
+        }
+    }
+    match key_alias_canonical("control") {
+        .Some(c) => assert c == "Control_L",
+        .None => assert false,
+    }
+    match key_alias_canonical("cmd") {
+        .Some(c) => assert c == "Super_L",
+        .None => assert false,
+    }
+    assert (key_alias_canonical("quatsch")) is .None
+    assert (key_alias_canonical("F5")) is .None
+}
+
+test "keys_rejects_hex_and_unknown_names" {
+    assert is_rejected_hex_key("0xff0d")
+    assert is_rejected_hex_key("0xFF0D")
+    assert is_rejected_hex_key("U000D")
+    assert is_rejected_hex_key("u6a")
+    assert is_rejected_hex_key("0x6a")
+    assert !is_rejected_hex_key("enter")
+    assert !is_rejected_hex_key("0xquatsch")
+    assert !is_rejected_hex_key("u")
+    assert !is_rejected_hex_key("0x")
+    assert !is_rejected_hex_key("")
+    assert !is_rejected_hex_key("plus")
+}
+
+test "keys_lookup_and_reverse_roundtrip" {
+    let km = fixture_keymap()
+    match keymap_lookup(km, 0u32, XKB_CONTROL_L) {
+        .Some(sp) => {
+            assert sp.code == 29u32
+            assert !sp.needs_shift
+        },
+        .None => assert false,
+    }
+    // Uppercase A needs shift on this layout.
+    match keymap_lookup(km, 0u32, 0x41u32) {
+        .Some(sp) => {
+            assert sp.code == 30u32
+            assert sp.needs_shift
+        },
+        .None => assert false,
+    }
+    assert (keymap_lookup(km, 0u32, 0x1234u32)) is .None
+    // Reverse honors the shift level; unknown codes map to NoSymbol.
+    assert keymap_reverse(km, 0u32, 30u32, false) == 0x61u32
+    assert keymap_reverse(km, 0u32, 30u32, true) == 0x41u32
+    assert keymap_reverse(km, 0u32, 29u32, false) == XKB_CONTROL_L
+    assert keymap_reverse(km, 0u32, 29u32, true) == XKB_CONTROL_L
+    assert keymap_reverse(km, 0u32, 200u32, false) == XKB_NO_SYMBOL
+    // Out-of-range layouts fall back to layout 0.
+    assert keymap_reverse(km, 9u32, 29u32, false) == XKB_CONTROL_L
+}
+
+test "keys_holdable_whitelist" {
+    let km = fixture_keymap()
+    // Modifiers, space, arrows, F-keys: holdable.
+    assert keymap_is_holdable(km, 29u32, 0u32)
+    assert keymap_is_holdable(km, 42u32, 0u32)
+    assert keymap_is_holdable(km, 56u32, 0u32)
+    assert keymap_is_holdable(km, 125u32, 0u32)
+    assert keymap_is_holdable(km, 57u32, 0u32)
+    assert keymap_is_holdable(km, 72u32, 0u32)
+    assert keymap_is_holdable(km, 80u32, 0u32)
+    assert keymap_is_holdable(km, 75u32, 0u32)
+    assert keymap_is_holdable(km, 77u32, 0u32)
+    assert keymap_is_holdable(km, 63u32, 0u32)
+    // Anything that writes, deletes, or confirms: never holdable.
+    assert !keymap_is_holdable(km, 30u32, 0u32)
+    assert !keymap_is_holdable(km, 28u32, 0u32)
+    assert !keymap_is_holdable(km, 15u32, 0u32)
+}
+
+priv fn assert_codes(actual: Vec<u32>, expected: [u32]) {
+    assert actual.len() == expected.len()
+    for i in 0u64..expected.len() {
+        assert actual[i] == expected[i]
+    }
+}
+
+test "keys_german_chord_codes_match_oracle_vectors" {
+    provide { DesktopShim } {
+        let km = keymap_from_layout("de")?
+        assert_codes(keymap_chord(km, "ctrl++", 0u32)?, [29u32, 27u32])
+        assert_codes(keymap_chord(km, "A", 0u32)?, [42u32, 30u32])
+        assert_codes(keymap_chord(km, "ctrl+v", 0u32)?, [29u32, 47u32])
+        assert_codes(keymap_chord(km, "ctrl+z", 0u32)?, [29u32, 21u32])
+        assert_codes(keymap_chord(km, "Enter", 0u32)?, [28u32])
+        assert_codes(keymap_chord(km, "super", 0u32)?, [125u32])
+        assert_codes(keymap_chord(km, "alt+F4", 0u32)?, [56u32, 62u32])
+        assert_codes(keymap_chord(km, "ctrl+/", 0u32)?, [29u32, 42u32, 8u32])
+    }
+}
+
+test "keys_german_strokes_match_guard_oracle_vectors" {
+    provide { DesktopShim } {
+        let km = keymap_from_layout("de")?
+        let slash = keymap_strokes(km, "shift+7", 0u32, [])?
+        assert slash.len() == 2u64
+        assert slash[0] is .Other
+        match slash[1] {
+            .Char(c) => assert c == "/",
+            _ => assert false,
+        }
+        let held_ctrl: Vec<u32> = [29u32]
+        let paste = keymap_strokes(km, "v", 0u32, held_ctrl.view_of())?
+        assert paste.len() == 1u64 && paste[0] is .Paste
+        let word = keymap_strokes(km, "w", 0u32, held_ctrl.view_of())?
+        assert word.len() == 1u64 && word[0] is .Word
+        let hidden = keymap_strokes(km, "ctrl+shift+u", 0u32, [])?
+        assert hidden.len() == 3u64
+        assert hidden[2] is .Hidden
+    }
+}

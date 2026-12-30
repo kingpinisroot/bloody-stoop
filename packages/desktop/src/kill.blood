@@ -1,0 +1,168 @@
+namespace bloody_stoop_desktop
+
+// Kill switch latch (first-wins), std.sys.Signals watcher (SIGUSR1 -> "SIGUSR1",
+// SIGTERM/SIGINT -> clean exit), safety.cancel watermark strictly separate from kill,
+// unexpected session-end supervisor lock, and monotonic 1500ms unlock hold.
+
+pub const UNLOCK_HOLD_MS: u64 = 1_500
+
+@derive(Copy, Eq, Show)
+pub enum SignalAction {
+    None,
+    KilledByUsr1,
+    ShutdownTerm,
+    ShutdownInt,
+}
+
+pub enum KillError {
+    Busy(str),
+    UnlockHold(str),
+}
+
+pub fn KillError.code(e: KillError) -> i64 {
+    match e {
+        .Busy(_) => -32007,
+        .UnlockHold(_) => -32007,
+    }
+}
+
+pub fn KillError.message(e: KillError) -> str {
+    match e {
+        .Busy(m) => m.clone(),
+        .UnlockHold(m) => m.clone(),
+    }
+}
+
+pub struct KillLatch {
+    reason: Option<str> = .None,
+    killed_at_ms: u64 = 0,
+    last_monotonic_ms: u64 = 0,
+    closing: bool = false,
+    cancelled_watermark: u64 = 0,
+}
+
+pub fn KillLatch.new() -> KillLatch {
+    KillLatch {}
+}
+
+pub fn sat_add_u64(a: u64, b: u64) -> u64 {
+    std.u64.saturating_add(a, b)
+}
+
+pub fn sat_mul_u64(a: u64, b: u64) -> u64 {
+    std.u64.saturating_mul(a, b)
+}
+
+pub fn ms_to_us(ms: u64) -> u64 {
+    sat_mul_u64(ms, 1000u64)
+}
+
+priv fn advance_monotonic(mut k: KillLatch, sample_ms: u64) -> u64 {
+    if sample_ms > k.last_monotonic_ms {
+        k.last_monotonic_ms = sample_ms
+    }
+    k.last_monotonic_ms
+}
+
+pub fn KillLatch.is_killed(k: KillLatch) -> bool {
+    k.reason is .Some(_)
+}
+
+pub fn KillLatch.killed_by(k: KillLatch) -> Option<str> {
+    k.reason.clone()
+}
+
+pub fn KillLatch.unlock_deadline_ms(k: KillLatch) -> u64 {
+    sat_add_u64(k.killed_at_ms, UNLOCK_HOLD_MS)
+}
+
+// First-wins latch: only the first trigger changes reason and timestamp.
+pub fn KillLatch.trigger(mut k: KillLatch, reason: str, now_ms: u64) -> bool {
+    let eff_now = advance_monotonic(mut k, now_ms)
+    if k.reason is .Some(_) {
+        return false
+    }
+    k.killed_at_ms = eff_now
+    k.reason = .Some(reason.clone())
+    true
+}
+
+// Unexpected session end (portal Closed / PipeWire or EIS breakage while session is current)
+// triggers the kill latch so a saved restore token cannot silently resurrect a revoked share.
+pub fn KillLatch.on_unexpected_session_end(mut k: KillLatch, reason: str, now_ms: u64) -> bool {
+    k.trigger(reason, now_ms)
+}
+
+// safety.cancel: advances cancelled watermark WITHOUT triggering the kill latch!
+pub fn KillLatch.cancel_before(mut k: KillLatch, next_client_id: u64) {
+    if next_client_id > k.cancelled_watermark {
+        k.cancelled_watermark = next_client_id
+    }
+}
+
+pub fn KillLatch.is_client_cancelled(k: KillLatch, client_id: u64) -> bool {
+    client_id < k.cancelled_watermark
+}
+
+pub fn KillLatch.set_closing(mut k: KillLatch, closing: bool) {
+    k.closing = closing
+}
+
+// Checks whether reset/unlock is permitted at `now_ms`.
+// Ignores regressive clocks and handles u64::MAX without overflow or premature unlock.
+pub fn KillLatch.can_reset(mut k: KillLatch, now_ms: u64) -> bool {
+    let eff_now = advance_monotonic(mut k, now_ms)
+    if k.closing {
+        return false
+    }
+    if k.reason is .None {
+        return true
+    }
+    if eff_now < k.killed_at_ms {
+        return false
+    }
+    (eff_now - k.killed_at_ms) >= UNLOCK_HOLD_MS
+}
+
+// daemon.reset: refuses while closing (BUSY) and refuses before monotonic 1500ms hold.
+pub fn KillLatch.reset(mut k: KillLatch, now_ms: u64) fails { KillError } {
+    let eff_now = advance_monotonic(mut k, now_ms)
+    if k.closing {
+        fail .Busy("The session is still closing")
+    }
+    if k.reason is .Some(_) {
+        if eff_now < k.killed_at_ms || (eff_now - k.killed_at_ms) < UNLOCK_HOLD_MS {
+            fail .UnlockHold("Wait 1.5s after kill before unlocking")
+        }
+    }
+    k.reason = .None
+    k.killed_at_ms = 0u64
+}
+
+// Open pure-Blood std.sys.Signals watcher for SIGUSR1, SIGTERM, SIGINT.
+pub fn open_kill_signal_watcher() -> std.sys.SignalWatcher needs { std.sys.Signals } fails { std.sys.IoError } {
+    let sigs: Vec<std.sys.Signal> = [.Usr1, .Term, .Int]
+    std.sys.Signals.open(sigs)?
+}
+
+pub fn latch_signal_watcher_failure(mut k: KillLatch, now_ms: u64) -> bool {
+    k.trigger("signal watcher failed", now_ms)
+}
+
+// Drain one pending signal from std.sys.Signals watcher.
+pub fn poll_kill_signal(
+    mut k: KillLatch,
+    watcher: view std.sys.SignalWatcher,
+    now_ms: u64,
+) -> SignalAction needs { std.sys.Signals } fails { std.sys.IoError } {
+    let got = std.sys.Signals.try_recv(watcher)?
+    match got {
+        .Some(.Usr1) => {
+            let _ = k.trigger("SIGUSR1", now_ms)
+            .KilledByUsr1
+        },
+        .Some(.Term) => .ShutdownTerm,
+        .Some(.Int) => .ShutdownInt,
+        _ => .None,
+    }
+}

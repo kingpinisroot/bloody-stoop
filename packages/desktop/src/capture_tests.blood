@@ -1,0 +1,426 @@
+namespace bloody_stoop_desktop
+
+// Gate 7 offline tests: fit/shrink, calm threshold, settle timing matrix,
+// marker exclusion, patch differs, JPEG encode validation, and spot mapping.
+
+priv fn solid_rgba(count: u64, r: u8, g: u8, b: u8, a: u8) -> Vec<u8> {
+    let v: Vec<u8> = []
+    for _ in 0u64..count {
+        v.push(r)
+        v.push(g)
+        v.push(b)
+        v.push(a)
+    }
+    v
+}
+
+priv fn frame_100x50() -> StreamFrame {
+    StreamFrame {
+        width: 100u32,
+        height: 50u32,
+        pixels: solid_rgba(5000u64, 10u8, 20u8, 30u8, 255u8),
+        crop: .None,
+        seq: 1u64,
+        calm_since_ms: 0u64,
+    }
+}
+
+test "capture_fit_never_enlarges" {
+    assert capture_fit(1920u32, 1080u32, 1440000u32) == (1600u32, 900u32)
+    assert capture_fit(1920u32, 1080u32, 921600u32) == (1280u32, 720u32)
+    assert capture_fit(1280u32, 720u32, 1440000u32) == (1280u32, 720u32)
+    // Oracle rounds (not floors): (3440,1440) -> exactly (1855,776).
+    assert capture_fit(3440u32, 1440u32, 1440000u32) == (1855u32, 776u32)
+    assert capture_fit(0u32, 0u32, 1440000u32) == (1u32, 1u32)
+}
+
+test "capture_calm_pixels_threshold" {
+    // 32x32 = 1024 px; flip exactly 600 vs 601 RGB pixels.
+    let a = solid_rgba(1024u64, 0u8, 0u8, 0u8, 255u8)
+    let b600 = solid_rgba(1024u64, 0u8, 0u8, 0u8, 255u8)
+    for i in 0u64..600u64 {
+        b600[i * 4u64] = 1u8
+    }
+    assert count_changed_pixels(a.view_of(), b600.view_of()) == 600u64
+    assert is_calm_diff(a.view_of(), b600.view_of())
+
+    let b601 = solid_rgba(1024u64, 0u8, 0u8, 0u8, 255u8)
+    for i in 0u64..601u64 {
+        b601[i * 4u64] = 1u8
+    }
+    assert count_changed_pixels(a.view_of(), b601.view_of()) == 601u64
+    assert !is_calm_diff(a.view_of(), b601.view_of())
+
+    // Alpha is part of the pixel, matching the oracle's full RGBA comparison.
+    let alpha = solid_rgba(1024u64, 0u8, 0u8, 0u8, 255u8)
+    for i in 0u64..1024u64 {
+        alpha[i * 4u64 + 3u64] = 0u8
+    }
+    assert count_changed_pixels(a.view_of(), alpha.view_of()) == 1024u64
+    assert !is_calm_diff(a.view_of(), alpha.view_of())
+
+    // Length change is never calm.
+    let short = solid_rgba(1000u64, 0u8, 0u8, 0u8, 255u8)
+    assert !is_calm_diff(a.view_of(), short.view_of())
+}
+
+test "capture_settle_without_prior_input_uses_grace" {
+    let opts = default_settle_opts()
+    // Long-calm screen still waits past start + min(40, calm).
+    let early = settle_evaluate(1039u64, 1000u64, 0u64, .None, opts, false)
+    assert !early.ready_now
+    assert !early.settled
+    assert early.deadline_ms == 3000u64
+    let ready = settle_evaluate(1040u64, 1000u64, 0u64, .None, opts, false)
+    assert ready.ready_now
+    assert ready.settled
+    // Early encode arms at calm_at - calm/2 = 1120 - 60 = 1060... but the
+    // grace path resolves earlier: ready_at = max(120, 1040) = 1040,
+    // early_at = 1040 - 60 = 980 <= now -> should_early true while waiting.
+    assert early.should_early_encode
+}
+
+test "capture_settle_long_input_waits_react_from_finish" {
+    let opts = default_settle_opts()
+    // Input ran 1000..1100 with no change since it started.
+    let acted = Acted { started_ms: 1000u64, finished_ms: 1100u64 }
+    let wait = settle_evaluate(1499u64, 1000u64, 500u64, .Some(acted), opts, false)
+    assert !wait.ready_now
+    assert !wait.should_early_encode
+    let ready = settle_evaluate(1500u64, 1000u64, 500u64, .Some(acted), opts, false)
+    assert ready.ready_now
+    assert ready.settled
+}
+
+test "capture_settle_change_during_input_waits_calm_only" {
+    let opts = default_settle_opts()
+    // A change arrived mid-input (calm_since inside the input window):
+    // only the calm wait applies, no reaction extension.
+    let acted = Acted { started_ms: 1000u64, finished_ms: 1100u64 }
+    let ready = settle_evaluate(1170u64, 1000u64, 1050u64, .Some(acted), opts, false)
+    assert ready.ready_now
+    assert ready.settled
+    let wait = settle_evaluate(1169u64, 1000u64, 1050u64, .Some(acted), opts, false)
+    assert !wait.ready_now
+}
+
+test "capture_settle_timeout_returns_unsettled_frame" {
+    let opts = default_settle_opts()
+    // Picture still moving at the hard deadline: frame comes back unsettled.
+    let late = settle_evaluate(2000u64, 0u64, 100000u64, .None, opts, false)
+    assert late.ready_now
+    assert !late.settled
+    assert late.deadline_ms == 2000u64
+}
+
+test "capture_settle_marker_extends_to_lag" {
+    let opts = default_settle_opts()
+    let wait = settle_evaluate(1699u64, 1000u64, 1000u64, .None, opts, true)
+    assert !wait.ready_now
+    assert !wait.should_early_encode
+    assert wait.deadline_ms == 3000u64
+    let ready = settle_evaluate(1700u64, 1000u64, 1000u64, .None, opts, true)
+    assert ready.ready_now
+    assert ready.settled
+}
+
+test "capture_marker_exclusion_and_differs" {
+    // 20 marker-colored pixels near the mark -> marker present.
+    let marked = solid_rgba(40000u64, 0u8, 0u8, 0u8, 255u8)
+    for i in 0u64..20u64 {
+        marked[i * 4u64] = MARKER_R
+        marked[i * 4u64 + 1u64] = MARKER_G
+        marked[i * 4u64 + 2u64] = MARKER_B
+    }
+    let marks: Vec<MarkPoint> = [MarkPoint { x: 5.0, y: 5.0 }]
+    assert has_marker_in_frame(marked.view_of(), 200u32, 200u32, marks.view_of())
+
+    // 19 pixels are not enough.
+    let few = solid_rgba(40000u64, 0u8, 0u8, 0u8, 255u8)
+    for i in 0u64..19u64 {
+        few[i * 4u64] = MARKER_R
+        few[i * 4u64 + 1u64] = MARKER_G
+        few[i * 4u64 + 2u64] = MARKER_B
+    }
+    assert !has_marker_in_frame(few.view_of(), 200u32, 200u32, marks.view_of())
+
+    // Tolerance is +-6 per channel: off-by-7 fails.
+    let off = solid_rgba(40000u64, 0u8, 0u8, 0u8, 255u8)
+    for i in 0u64..30u64 {
+        off[i * 4u64] = MARKER_R + 7u8
+        off[i * 4u64 + 1u64] = MARKER_G
+        off[i * 4u64 + 2u64] = MARKER_B
+    }
+    assert !has_marker_in_frame(off.view_of(), 200u32, 200u32, marks.view_of())
+
+    // patch differs: 120x60 = 7200 px, strictly more than 1% differs.
+    let before = solid_rgba(7200u64, 50u8, 50u8, 50u8, 255u8)
+    let wiggle = solid_rgba(7200u64, 50u8, 50u8, 50u8, 255u8)
+    for i in 0u64..40u64 {
+        wiggle[i * 4u64] = 51u8
+    }
+    assert !patch_differs(before.view_of(), wiggle.view_of())
+    let changed = solid_rgba(7200u64, 50u8, 50u8, 50u8, 255u8)
+    for i in 0u64..73u64 {
+        changed[i * 4u64] = 51u8
+    }
+    assert patch_differs(before.view_of(), changed.view_of())
+    let edge = solid_rgba(7200u64, 50u8, 50u8, 50u8, 255u8)
+    for i in 0u64..72u64 {
+        edge[i * 4u64] = 51u8
+    }
+    assert !patch_differs(before.view_of(), edge.view_of())
+    let shorter = solid_rgba(7199u64, 50u8, 50u8, 50u8, 255u8)
+    assert patch_differs(before.view_of(), shorter.view_of())
+}
+
+test "capture_shrink_keeps_solid_colors_exact" {
+    let big = solid_rgba(128u64 * 128u64, 200u8, 100u8, 50u8, 255u8)
+    let small = capture_shrink(big.view_of(), 128u32, 128u32, 64u32, 64u32)
+    assert small.len() == 64u64 * 64u64 * 4u64
+    for i in 0u64..small.len() {
+        let want = if i % 4u64 == 0u64 {
+            200u8
+        } else if i % 4u64 == 1u64 {
+            100u8
+        } else if i % 4u64 == 2u64 {
+            50u8
+        } else {
+            255u8
+        }
+        assert small[i] == want
+    }
+    // Identity size copies without resampling.
+    let same = capture_shrink(big.view_of(), 128u32, 128u32, 128u32, 128u32)
+    assert same.len() == big.len()
+    assert same[0] == 200u8
+}
+
+test "capture_encode_validates_and_writes_jpeg" {
+    let rgba = solid_rgba(100u64 * 100u64, 255u8, 0u8, 0u8, 255u8)
+    let shot = encode_rgba_shot(rgba.view_of(), 100u32, 100u32, 100000u32, 85u8)?
+    assert shot.width == 100u32
+    assert shot.height == 100u32
+    assert shot.image_width == 100u32
+    assert shot.image_height == 100u32
+    assert shot.jpeg.len() > 2u64
+    assert shot.jpeg[0] == 0xffu8
+    assert shot.jpeg[1] == 0xd8u8
+    assert !shot.base64.is_empty()
+
+    match try encode_rgba_shot(rgba.view_of(), 100u32, 100u32, 9999u32, 85u8) {
+        .Err(.BadParams(_)) => {},
+        _ => assert false,
+    }
+    match try encode_rgba_shot(rgba.view_of(), 100u32, 100u32, 100000u32, 0u8) {
+        .Err(.BadParams(_)) => {},
+        _ => assert false,
+    }
+    match try encode_rgba_shot(rgba.view_of(), 100u32, 100u32, 100000u32, 101u8) {
+        .Err(.BadParams(_)) => {},
+        _ => assert false,
+    }
+    let tiny: Vec<u8> = [1u8, 2u8, 3u8]
+    match try encode_rgba_shot(tiny.view_of(), 100u32, 100u32, 100000u32, 85u8) {
+        .Err(.NoFrame(_)) => {},
+        _ => assert false,
+    }
+}
+
+test "capture_view_spot_maps_pixels_to_streams" {
+    let v = CaptureView { frames: [frame_100x50()] }
+    let (w, h) = view_size(v)
+    assert w == 100u32
+    assert h == 50u32
+    match view_spot(v, 10.0, 20.0) {
+        .Some(s) => {
+            assert s.stream == 0u64
+            assert std.f64.abs(s.fx - 0.105) < 0.000001
+            assert std.f64.abs(s.fy - 0.41) < 0.000001
+        },
+        .None => assert false,
+    }
+    assert (view_spot(v, 100.0, 0.0)) is .None
+    assert (view_spot(v, -1.0, 0.0)) is .None
+    assert (view_spot(v, 0.0, 50.0)) is .None
+
+    // Cropped window pixel with alpha < 128 is never clickable.
+    let cf = StreamFrame {
+        width: 10u32,
+        height: 10u32,
+        pixels: solid_rgba(100u64, 9u8, 9u8, 9u8, 10u8),
+        crop: .Some(CropRect { x: 0u32, y: 0u32, width: 10u32, height: 10u32, of_w: 10u32, of_h: 10u32 }),
+        seq: 1u64,
+        calm_since_ms: 0u64,
+    }
+    let cv = CaptureView { frames: [move cf] }
+    assert (view_spot(cv, 5.0, 5.0)) is .None
+}
+
+test "capture_bgra_swap_and_crop_clamp" {
+    let bgra: Vec<u8> = [30u8, 20u8, 10u8, 255u8, 1u8, 2u8]
+    let rgba = bgra_to_rgba(bgra.view_of())
+    assert rgba.len() == 4u64
+    assert rgba[0] == 10u8
+    assert rgba[1] == 20u8
+    assert rgba[2] == 30u8
+    assert rgba[3] == 255u8
+
+    // Negative origins are hostile and rejected, never silently moved into frame.
+    assert (clamp_crop(-5, -5, 200u32, 200u32, 100u32, 100u32)) is .None
+    assert (clamp_crop(-1, 0, 10u32, 10u32, 100u32, 100u32)) is .None
+    assert (clamp_crop(0, -1, 10u32, 10u32, 100u32, 100u32)) is .None
+    // Overflowing extents are clamped to the remaining frame.
+    match clamp_crop(90, 80, 200u32, 200u32, 100u32, 100u32) {
+        .Some(c) => {
+            assert c.x == 90u32
+            assert c.y == 80u32
+            assert c.width == 10u32
+            assert c.height == 20u32
+        },
+        .None => assert false,
+    }
+    assert (clamp_crop(0, 0, 0u32, 10u32, 100u32, 100u32)) is .None
+    assert (clamp_crop(200, 200, 10u32, 10u32, 100u32, 100u32)) is .None
+}
+
+test "capture_ingestion_rejects_noncanonical_crops_and_truncation" {
+    let bad = frame_100x50()
+    bad.crop = .Some(CropRect {
+        x: 90u32, y: 0u32, width: 20u32, height: 50u32, of_w: 100u32, of_h: 50u32,
+    })
+    let view = CaptureView { frames: [bad] }
+    match try view_composite_rgba(view) {
+        .Err(.NoFrame(_)) => {},
+        .Err(_) => assert false,
+        .Ok(_) => assert false,
+    }
+    assert (view_spot(view, 1.0, 1.0)) is .None
+
+    let truncated = frame_100x50()
+    truncated.pixels = []
+    match try view_composite_rgba(CaptureView { frames: [truncated] }) {
+        .Err(.NoFrame(_)) => {},
+        .Err(_) => assert false,
+        .Ok(_) => assert false,
+    }
+}
+
+test "capture_shares_use_oracle_integer_telescoping" {
+    let shares = compute_shares(5u32, 3u32)
+    assert shares.len() == 3u64
+    assert shares[0].weights.len() == 2u64
+    assert shares[0].weights[0] == 153u32
+    assert shares[0].weights[1] == 103u32
+    assert shares[1].weights.len() == 3u64
+    assert shares[1].weights[0] == 51u32
+    assert shares[1].weights[1] == 153u32
+    assert shares[1].weights[2] == 52u32
+    assert shares[2].weights.len() == 2u64
+    assert shares[2].weights[0] == 102u32
+    assert shares[2].weights[1] == 154u32
+}
+
+test "capture_settle_react_present_without_dominance_suppresses_early_encode" {
+    // Oracle capture.rs:447,463: react_at is Some whenever nothing changed since
+    // input started, even when react_ms=0 keeps it below calm_at. is_due is then
+    // false: no early encode while a reaction is still pending.
+    let opts = SettleOpts { calm_ms: 120u64, react_ms: 0u64, timeout_ms: 2000u64 }
+    let acted = Acted { started_ms: 1000u64, finished_ms: 1000u64 }
+    let step = settle_evaluate(1060u64, 1000u64, 500u64, .Some(acted), opts, false)
+    assert !step.ready_now
+    assert !step.settled
+    assert !step.should_early_encode
+    assert step.next_wake_ms == 1120u64
+    assert step.deadline_ms == 3000u64
+}
+
+test "capture_settle_no_input_wakes_at_likely_at" {
+    // Oracle capture.rs:461-469: with no reaction pending and the likely picture
+    // not due yet, the next wake is likely_at (calm_at - calm/2), not ready_at.
+    let opts = SettleOpts { calm_ms: 120u64, react_ms: 400u64, timeout_ms: 2000u64 }
+    let step = settle_evaluate(1000u64, 1000u64, 1000u64, .None, opts, false)
+    assert !step.ready_now
+    assert !step.should_early_encode
+    assert step.next_wake_ms == 1060u64
+
+    // Once the likely point is reached the early encode fires and the next wake
+    // moves to ready_at (the likely callback is one-shot).
+    let due = settle_evaluate(1070u64, 1000u64, 1000u64, .None, opts, false)
+    assert !due.ready_now
+    assert due.should_early_encode
+    assert due.next_wake_ms == 1120u64
+
+    // The wake never overshoots the hard deadline.
+    let tight = SettleOpts { calm_ms: 120u64, react_ms: 400u64, timeout_ms: 10u64 }
+    let capped = settle_evaluate(1000u64, 1000u64, 1000u64, .None, tight, false)
+    assert !capped.ready_now
+    assert capped.next_wake_ms == 1010u64
+    assert capped.deadline_ms == 1010u64
+}
+
+test "capture_early_cache_miss_on_different_encoding_params" {
+    // Same frame seq and identical pixels, but a different max_pixels/quality:
+    // the cached 100x100/quality-10 shot must never serve a 200x200/quality-90
+    // request. Removing max_pixels/quality from the cache key must turn this red.
+    let rgba = solid_rgba(40000u64, 10u8, 20u8, 30u8, 255u8)
+    let cache = early_cache_new()
+    early_cache_prepare(mut cache, 7u64, rgba.view_of(), 200u32, 200u32, 10000u32, 10u8)?
+    let shot = early_cache_finish(mut cache, 7u64, rgba.view_of(), 200u32, 200u32, 40000u32, 90u8)?
+    assert shot.image_width == 200u32
+    assert shot.image_height == 200u32
+    assert cache.reuse_count == 0u64
+    assert cache.encode_count == 2u64
+
+    // Quality-only change misses as well.
+    let cache_q = early_cache_new()
+    early_cache_prepare(mut cache_q, 7u64, rgba.view_of(), 200u32, 200u32, 40000u32, 10u8)?
+    let shot_q = early_cache_finish(mut cache_q, 7u64, rgba.view_of(), 200u32, 200u32, 40000u32, 90u8)?
+    assert shot_q.image_width == 200u32
+    assert cache_q.reuse_count == 0u64
+
+    // Same source bytes but different source dims are a different picture.
+    let cache_d = early_cache_new()
+    early_cache_prepare(mut cache_d, 7u64, rgba.view_of(), 200u32, 200u32, 40000u32, 90u8)?
+    let shot_d = early_cache_finish(mut cache_d, 7u64, rgba.view_of(), 100u32, 100u32, 40000u32, 90u8)?
+    assert shot_d.image_width == 100u32
+    assert shot_d.image_height == 100u32
+    assert cache_d.reuse_count == 0u64
+}
+
+test "capture_early_cache_reuse_on_identical_key" {
+    // Full key match (seq + source identity + params) still reuses the encode.
+    let rgba = solid_rgba(40000u64, 10u8, 20u8, 30u8, 255u8)
+    let cache = early_cache_new()
+    early_cache_prepare(mut cache, 7u64, rgba.view_of(), 200u32, 200u32, 10000u32, 10u8)?
+    let shot = early_cache_finish(mut cache, 7u64, rgba.view_of(), 200u32, 200u32, 10000u32, 10u8)?
+    assert shot.image_width == 100u32
+    assert shot.image_height == 100u32
+    assert cache.reuse_count == 1u64
+
+    // A new frame seq never reuses, even with identical params.
+    let other = solid_rgba(40000u64, 11u8, 20u8, 30u8, 255u8)
+    let shot2 = early_cache_finish(mut cache, 8u64, other.view_of(), 200u32, 200u32, 10000u32, 10u8)?
+    assert shot2.image_width == 100u32
+    assert cache.reuse_count == 1u64
+    assert cache.encode_count == 2u64
+}
+
+test "capture_early_cache_prepare_reencodes_on_same_seq_pixel_mutation" {
+    let rgba_a = solid_rgba(40000u64, 10u8, 20u8, 30u8, 255u8)
+    let cache = early_cache_new()
+    early_cache_prepare(mut cache, 7u64, rgba_a.view_of(), 200u32, 200u32, 40000u32, 85u8)?
+    assert cache.encode_count == 1u64
+
+    let rgba_b = solid_rgba(40000u64, 10u8, 20u8, 30u8, 255u8)
+    rgba_b[0] = 99u8
+    early_cache_prepare(mut cache, 7u64, rgba_b.view_of(), 200u32, 200u32, 40000u32, 85u8)?
+    assert cache.encode_count == 2u64
+    assert cache.cached_source.view_of() == rgba_b.view_of()
+
+    let shot = early_cache_finish(mut cache, 7u64, rgba_b.view_of(), 200u32, 200u32, 40000u32, 85u8)?
+    assert shot.image_width == 200u32
+    assert shot.image_height == 200u32
+    assert cache.reuse_count == 1u64
+    assert cache.encode_count == 2u64
+}

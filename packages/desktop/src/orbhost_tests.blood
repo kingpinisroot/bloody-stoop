@@ -1,0 +1,127 @@
+namespace bloody_stoop_desktop
+
+// Gate 7 offline tests: marker pixel budget (must never count as movement),
+// monitor matching tolerance, too-late guard, mood palette, and the
+// newline-JSON orb protocol shapes.
+
+test "orb_marker_pixel_budget_stays_below_calm" {
+    // Oracle budget: click marker 60..<600 px at scales 1.0-2.0.
+    let scales: Vec<f64> = [1.0, 1.25, 1.5, 2.0]
+    for i in 0u64..scales.len() {
+        let click = marker_shape_rects(500.0, 500.0, false, 0.0, 0.0, MARKER_RING, scales[i])
+        let n = marker_pixel_count(click.view_of())
+        assert n >= 60u64
+        assert n < CALM_PIXELS
+        let pulsed = marker_shape_rects(500.0, 500.0, false, 0.0, 0.0, MARKER_PULSED, scales[i])
+        let np = marker_pixel_count(pulsed.view_of())
+        assert np >= 60u64
+        assert np < CALM_PIXELS
+    }
+    // Scale-1 drag marker also stays below the calm threshold.
+    let drag = marker_shape_rects(100.0, 100.0, true, 900.0, 700.0, MARKER_RING, 1.0)
+    let nd = marker_pixel_count(drag.view_of())
+    assert nd < CALM_PIXELS
+    let click1 = marker_shape_rects(100.0, 100.0, false, 0.0, 0.0, MARKER_RING, 1.0)
+    assert nd > marker_pixel_count(click1.view_of())
+    // Empty shapes cover nothing.
+    let none: Vec<ShapeRect> = []
+    assert marker_pixel_count(none.view_of()) == 0u64
+}
+
+test "orb_marker_too_late_guard_saturates" {
+    let area = MarkerArea { x: 0.0, y: 0.0, width: 1920.0, height: 1080.0 }
+    let t = MarkerTarget {
+        id: 1u64, at_x: 0.5, at_y: 0.5, has_to: false,
+        to_x: 0.0, to_y: 0.0, desktop: area,
+        until_ms: 10000u64, pulse: false,
+    }
+    assert !marker_is_too_late(9000u64, t)
+    assert marker_is_too_late(9900u64, t)
+    // Saturating add at u64::MAX never wraps into "show anyway".
+    let tmax = MarkerTarget {
+        id: 2u64, at_x: 0.5, at_y: 0.5, has_to: true,
+        to_x: 0.6, to_y: 0.6, desktop: area,
+        until_ms: std.u64.MAX, pulse: false,
+    }
+    assert !marker_is_too_late(std.u64.MAX, tmax)
+}
+
+test "orb_monitor_match_tolerates_2px_per_edge" {
+    let mons: Vec<X11Monitor> = [
+        X11Monitor { left: 0, top: 0, width: 1920, height: 1080, primary: true },
+        X11Monitor { left: 1920, top: 0, width: 1920, height: 1080, primary: false },
+    ]
+    let desk = MarkerArea { x: 1920.0, y: 0.0, width: 1920.0, height: 1080.0 }
+    match match_x11_monitor(mons.view_of(), desk) {
+        .Some((m, scale)) => {
+            assert m.left == 1920
+            assert scale == 1.0
+        },
+        .None => assert false,
+    }
+    // 2 px off still matches; 3 px does not ("better none than wrong").
+    let near = MarkerArea { x: 1922.0, y: 0.0, width: 1920.0, height: 1080.0 }
+    assert (match_x11_monitor(mons.view_of(), near)) is .Some(_)
+    let far = MarkerArea { x: 1923.0, y: 0.0, width: 1920.0, height: 1080.0 }
+    assert (match_x11_monitor(mons.view_of(), far)) is .None
+    let zero = MarkerArea { x: 0.0, y: 0.0, width: 0.0, height: 1080.0 }
+    assert (match_x11_monitor(mons.view_of(), zero)) is .None
+}
+
+test "orb_mood_palette_is_blood_red" {
+    assert orb_mood_color_rgb("locked") == CRIMSON_DANGER_RGB
+    assert orb_mood_color_rgb("asking") == CRIMSON_AMBER_RGB
+    assert orb_mood_color_rgb("acting") == CRIMSON_ACCENT_RGB
+    assert orb_mood_color_rgb("thinking") == CRIMSON_ACCENT_RGB
+    assert orb_mood_color_rgb("idle") == CRIMSON_LINK_RGB
+    assert orb_mood_color_rgb("paused") == CRIMSON_SKY_RGB
+    assert orb_mood_color_rgb("whatever") == CRIMSON_NIGHT_RGB
+    // Orb window geometry constants (oracle floating.rs parity).
+    assert ORB_WIDTH == ORB_SIZE + 2u32 * ORB_TEXT_ROOM
+    assert ORB_HEIGHT == 304u32
+}
+
+test "orb_protocol_encodes_and_parses_lines" {
+    assert encode_orb_unmarked(7u64) == "{\"unmarked\":7}"
+    assert encode_orb_moved(-3, 42) == "{\"moved\":[-3,42]}"
+    assert encode_orb_gone("bye") == "{\"gone\":\"bye\"}"
+    let look = encode_orb_look("Asking", true, "hi")
+    assert look.contains("\"mood\":\"Asking\"")
+    assert look.contains("\"still\":true")
+
+    let (k1, _, id1) = parse_orb_stdin_line("{\"mark\":{\"id\":9}}")
+    assert k1 == "mark"
+    assert id1 == 9u64
+    let (k2, mood2, _) = parse_orb_stdin_line("{\"mood\":\"Acting\"}")
+    assert k2 == "look"
+    assert mood2 == "acting"
+    let (k3, _, _) = parse_orb_stdin_line("not json")
+    assert k3 == "ignore"
+    let (k4, _, _) = parse_orb_stdin_line("   ")
+    assert k4 == "ignore"
+}
+
+test "orb_rgba_renders_mood_tinted_square" {
+    let px = render_orb_rgba(16u32, "locked", true)
+    assert px.len() == 16u64 * 16u64 * 4u64
+    // Center pixel carries the mood color (0xC91F2A) with core alpha 242.
+    let ci = (8u64 * 16u64 + 8u64) * 4u64
+    assert px[ci + 3u64] == 242u8
+    assert px[ci] >= 197u8
+    assert px[ci] <= 201u8
+    assert px[ci + 1u64] >= 29u8
+    assert px[ci + 1u64] <= 31u8
+    assert px[ci + 2u64] >= 40u8
+    assert px[ci + 2u64] <= 42u8
+    // Different moods tint differently.
+    let idle = render_orb_rgba(16u32, "idle", false)
+    assert idle.len() == px.len()
+    let same = true
+    for i in 0u64..px.len() {
+        if px[i] != idle[i] {
+            same = false
+            break
+        }
+    }
+    assert !same
+}

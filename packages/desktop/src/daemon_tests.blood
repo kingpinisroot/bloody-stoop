@@ -1,0 +1,206 @@
+namespace bloody_stoop_desktop
+
+// Socketpair regressions for fair nonblocking client service and production FD framing.
+
+test "daemon_idle_client_does_not_starve_kill_reset_or_sigusr1" {
+    provide { bloody_stoop.HardGuard.Strict, DesktopShim, std.sys.Signals.Test } {
+        let idle_fd: i32 = -1
+        let idle_peer: i32 = -1
+        assert DesktopShim.unix_socketpair(1, mut idle_fd, mut idle_peer) == 0i32
+        let control_fd: i32 = -1
+        let control_peer: i32 = -1
+        assert DesktopShim.unix_socketpair(1, mut control_fd, mut control_peer) == 0i32
+
+        let d = daemon_state_new("/tmp", "/tmp")
+        let idle = DaemonClient { fd: idle_fd, client_id: 1u64, carry: [] }
+        let .Some(idle) = daemon_service_client_once(mut d, move idle, 0u64) else {
+            assert false
+        }
+
+        let kill_req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"safety.kill\"}\n"
+        assert write_all_fd(control_peer, str_bytes(kill_req).view_of())
+        let control = DaemonClient { fd: control_fd, client_id: 2u64, carry: [] }
+        let .Some(control) = daemon_service_client_once(mut d, move control, 0u64) else {
+            assert false
+        }
+        assert KillLatch.is_killed(d.kill)
+        assert (KillLatch.killed_by(d.kill) ?? "") == "safety.kill"
+
+        // The idle connection remains alive and reset is serviced on the other client.
+        let .Some(idle) = daemon_service_client_once(mut d, move idle, 1u64) else {
+            assert false
+        }
+        let reset_req = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"daemon.reset\"}\n"
+        assert write_all_fd(control_peer, str_bytes(reset_req).view_of())
+        let .Some(control) = daemon_service_client_once(mut d, move control, 2000u64) else {
+            assert false
+        }
+        assert !KillLatch.is_killed(d.kill)
+
+        // Signal polling is also reachable while the first client stays idle.
+        let signaled = daemon_state_new("/tmp", "/tmp")
+        let watcher = open_kill_signal_watcher()?
+        std.sys.Signals.TestControl.inject(.Usr1)
+        let .Some(idle) = daemon_service_client_once(mut signaled, move idle, 2u64) else {
+            assert false
+        }
+        match try poll_kill_signal(mut signaled.kill, watcher, 2u64) {
+            .Ok(action) => assert action is .KilledByUsr1,
+            .Err(_) => {
+                let _ = try std.sys.Signals.close(move watcher)
+                assert false
+            },
+        }
+        assert (KillLatch.killed_by(signaled.kill) ?? "") == "SIGUSR1"
+
+        let _ = DesktopShim.fd_close(idle.fd)
+        let _ = DesktopShim.fd_close(idle_peer)
+        let _ = DesktopShim.fd_close(control.fd)
+        let _ = DesktopShim.fd_close(control_peer)
+        let _ = try std.sys.Signals.close(move watcher)
+    }
+}
+
+test "daemon_fd_cap_without_newline_rejects_immediately" {
+    provide { DesktopShim } {
+        // Oracle rpc.rs:92-98: cap bytes without a newline reject at once.
+        let fd: i32 = -1
+        let peer: i32 = -1
+        assert DesktopShim.unix_socketpair(1, mut fd, mut peer) == 0i32
+        let carry: Vec<u8> = alloc_zero_vec(MAX_RPC_LINE)
+        match try read_bounded_fd_line(fd, mut carry) {
+            .Err(.TooLong) => {},
+            _ => assert false,
+        }
+        // Same input at EOF rejects as well (never accepted as a final line).
+        let efd: i32 = -1
+        let epeer: i32 = -1
+        assert DesktopShim.unix_socketpair(1, mut efd, mut epeer) == 0i32
+        let _ = DesktopShim.fd_close(epeer)
+        let ecarry: Vec<u8> = alloc_zero_vec(MAX_RPC_LINE)
+        match try read_bounded_fd_line(efd, mut ecarry) {
+            .Err(.TooLong) => {},
+            _ => assert false,
+        }
+        let _ = DesktopShim.fd_close(fd)
+        let _ = DesktopShim.fd_close(peer)
+        let _ = DesktopShim.fd_close(efd)
+    }
+}
+
+test "daemon_fd_crlf_boundaries_match_parser" {
+    provide { DesktopShim } {
+        // Oracle rpc.rs:92-98: the whole line including its terminator may be at most
+        // MAX_RPC_LINE bytes. FD reader and pure parser must agree on every boundary.
+        // Cases: content length, crlf, expected_too_long.
+        let cases: Vec<(u64, bool, bool)> = [
+            (MAX_RPC_LINE - 1u64, false, false),
+            (MAX_RPC_LINE, false, true),
+            (MAX_RPC_LINE + 1u64, false, true),
+            (MAX_RPC_LINE - 2u64, true, false),
+            (MAX_RPC_LINE - 1u64, true, true),
+            (MAX_RPC_LINE, true, true),
+        ]
+        for case in 0u64..cases.len() {
+            let content_len = cases[case].0
+            let crlf = cases[case].1
+            let expect_too_long = cases[case].2
+            let raw = alloc_zero_vec(content_len)
+            if crlf {
+                raw.push(13u8)
+            }
+            raw.push(10u8)
+            let parsed_too_long = match try parse_bounded_rpc_line(raw.view_of()) {
+                .Err(.TooLong) => true,
+                .Ok(_) => false,
+                .Err(_) => false,
+            }
+            assert parsed_too_long == expect_too_long
+            let fd: i32 = -1
+            let peer: i32 = -1
+            assert DesktopShim.unix_socketpair(1, mut fd, mut peer) == 0i32
+            let carry = raw.clone()
+            let fd_too_long = match try read_bounded_fd_line(fd, mut carry) {
+                .Err(.TooLong) => true,
+                .Ok(_) => false,
+                .Err(_) => false,
+            }
+            assert fd_too_long == expect_too_long
+            if !expect_too_long {
+                match parse_bounded_rpc_line(raw.view_of())? {
+                    .Some(text) => assert text.len() == content_len,
+                    .None => assert false,
+                }
+            }
+            let _ = DesktopShim.fd_close(fd)
+            let _ = DesktopShim.fd_close(peer)
+        }
+
+        // Unterminated tails agree too: cap length rejects, shorter serves.
+        let bare_cap = alloc_zero_vec(MAX_RPC_LINE)
+        match try parse_bounded_rpc_line(bare_cap.view_of()) {
+            .Err(.TooLong) => {},
+            _ => assert false,
+        }
+        let short: Vec<u8> = [104u8, 105u8]
+        match parse_bounded_rpc_line(short.view_of())? {
+            .Some(text) => assert text == "hi",
+            .None => assert false,
+        }
+        let efd: i32 = -1
+        let epeer: i32 = -1
+        assert DesktopShim.unix_socketpair(1, mut efd, mut epeer) == 0i32
+        let _ = DesktopShim.fd_close(epeer)
+        let ecarry: Vec<u8> = [104u8, 105u8]
+        match read_bounded_fd_line(efd, mut ecarry)? {
+            .Some(text) => assert text == "hi",
+            .None => assert false,
+        }
+        // A trailing CR at EOF is stripped by both framers.
+        let cfd: i32 = -1
+        let cpeer: i32 = -1
+        assert DesktopShim.unix_socketpair(1, mut cfd, mut cpeer) == 0i32
+        let _ = DesktopShim.fd_close(cpeer)
+        let ccarry: Vec<u8> = [104u8, 105u8, 13u8]
+        match read_bounded_fd_line(cfd, mut ccarry)? {
+            .Some(text) => assert text == "hi",
+            .None => assert false,
+        }
+        let cshort: Vec<u8> = [104u8, 105u8, 13u8]
+        match parse_bounded_rpc_line(cshort.view_of())? {
+            .Some(text) => assert text == "hi",
+            .None => assert false,
+        }
+        let _ = DesktopShim.fd_close(efd)
+        let _ = DesktopShim.fd_close(cfd)
+    }
+}
+
+test "daemon_production_fd_line_reader_preserves_partial_frames" {
+    provide { DesktopShim } {
+        let fd: i32 = -1
+        let peer: i32 = -1
+        assert DesktopShim.unix_socketpair(1, mut fd, mut peer) == 0i32
+        let carry: Vec<u8> = []
+        match try read_bounded_fd_line(fd, mut carry) {
+            .Err(.WouldBlock) => {},
+            _ => assert false,
+        }
+        let first = "{\"jsonrpc\":"
+        assert write_all_fd(peer, str_bytes(first).view_of())
+        match try read_bounded_fd_line(fd, mut carry) {
+            .Err(.WouldBlock) => {},
+            _ => assert false,
+        }
+        assert carry.len() == first.len()
+        let rest = "\"2.0\"}\n"
+        assert write_all_fd(peer, str_bytes(rest).view_of())
+        match read_bounded_fd_line(fd, mut carry)? {
+            .Some(line) => assert line == "{\"jsonrpc\":\"2.0\"}",
+            .None => assert false,
+        }
+        assert carry.is_empty()
+        let _ = DesktopShim.fd_close(fd)
+        let _ = DesktopShim.fd_close(peer)
+    }
+}

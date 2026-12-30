@@ -1,0 +1,263 @@
+namespace bloody_stoop_desktop
+
+// Gate 7 offline tests: source choice validation, per-choice token naming,
+// fail-closed check matrix, and portal JSON parsers.
+
+priv fn stream_at(node: u32, stype: Option<u32>, x: i32, y: i32, mid: Option<str>) -> SharedStream {
+    SharedStream {
+        node: node,
+        mapping_id: mid.clone(),
+        source_type: stype,
+        has_position: true,
+        pos_x: x,
+        pos_y: y,
+        has_size: true,
+        size_w: 1920,
+        size_h: 1080,
+    }
+}
+
+test "portal_choice_params_reject_bad_selectors" {
+    assert choice_from_params(false, .None, false)? == .Any
+    assert choice_from_params(true, .None, false)? == .All
+    assert choice_from_params(false, .Some(2u32), false)? == .Monitor(2u32)
+    assert choice_from_params(false, .None, true)? == .Window
+    match try choice_from_params(false, .Some(0u32), false) {
+        .Err(.BadChoice(_)) => {},
+        _ => assert false,
+    }
+    match try choice_from_params(true, .None, true) {
+        .Err(.BadChoice(_)) => {},
+        _ => assert false,
+    }
+    match try choice_from_params(false, .Some(1u32), true) {
+        .Err(.BadChoice(_)) => {},
+        _ => assert false,
+    }
+}
+
+test "portal_token_names_never_cross_choices" {
+    match choice_token_name(.Any, "control") {
+        .Some(n) => assert n == "token-control",
+        .None => assert false,
+    }
+    match choice_token_name(.Monitor(2u32), "control") {
+        .Some(n) => assert n == "token-control-monitor-2",
+        .None => assert false,
+    }
+    match choice_token_name(.All, "capture") {
+        .Some(n) => assert n == "token-capture-all",
+        .None => assert false,
+    }
+    // Window permissions are never persisted.
+    assert (choice_token_name(.Window, "control")) is .None
+    // Persist modes: window never persists, everything else explicitly revoked.
+    assert choice_persist_mode(.Window) == PERSIST_DO_NOT
+    assert choice_persist_mode(.Any) == PERSIST_EXPLICITLY_REVOKED
+    assert choice_persist_mode(.Monitor(1u32)) == PERSIST_EXPLICITLY_REVOKED
+    assert choice_persist_mode(.All) == PERSIST_EXPLICITLY_REVOKED
+    assert choice_source_types(.Window) == SOURCE_WINDOW
+    assert choice_source_types(.Any) == SOURCE_MONITOR
+    assert choice_multiple(.All)
+    assert !choice_multiple(.Any)
+}
+
+test "portal_check_window_demands_exactly_one_window" {
+    let win = stream_at(11u32, .Some(SOURCE_WINDOW), 0, 0, .None)
+    let ok: Vec<SharedStream> = [win]
+    let got = choice_check(.Window, .None, ok.view_of())?
+    assert got.len() == 1u64
+    assert got[0].node == 11u32
+
+    // A monitor shared for a window request is refused.
+    let mon = stream_at(12u32, .Some(SOURCE_MONITOR), 0, 0, .None)
+    let wrong: Vec<SharedStream> = [mon]
+    match try choice_check(.Window, .None, wrong.view_of()) {
+        .Err(.Mismatch(_)) => {},
+        _ => assert false,
+    }
+    // Unknown source type is not enough to capture a whole screen.
+    let unk = stream_at(13u32, .None, 0, 0, .None)
+    let unknown: Vec<SharedStream> = [unk]
+    match try choice_check(.Window, .None, unknown.view_of()) {
+        .Err(.Mismatch(_)) => {},
+        _ => assert false,
+    }
+    // Two streams for one window is refused.
+    let two: Vec<SharedStream> = [stream_at(11u32, .Some(SOURCE_WINDOW), 0, 0, .None), stream_at(12u32, .Some(SOURCE_WINDOW), 0, 0, .None)]
+    match try choice_check(.Window, .None, two.view_of()) {
+        .Err(.Mismatch(_)) => {},
+        _ => assert false,
+    }
+}
+
+test "portal_check_monitor_matches_pre_read_corner" {
+    let streams: Vec<SharedStream> = [stream_at(21u32, .Some(SOURCE_MONITOR), 1920, 0, .Some("WL-2"))]
+    let want = MonitorOrigin { x: 1920, y: 0 }
+    let got = choice_check(.Monitor(2u32), .Some(want), streams.view_of())?
+    assert got.len() == 1u64
+    assert got[0].node == 21u32
+
+    // A different corner is a different monitor: refuse.
+    let other = MonitorOrigin { x: 0, y: 0 }
+    match try choice_check(.Monitor(2u32), .Some(other), streams.view_of()) {
+        .Err(.Mismatch(_)) => {},
+        _ => assert false,
+    }
+    // Missing wanted corner refuses instead of guessing.
+    match try choice_check(.Monitor(2u32), .None, streams.view_of()) {
+        .Err(.Mismatch(_)) => {},
+        _ => assert false,
+    }
+}
+
+test "portal_check_all_rejects_windows_and_sorts" {
+    let streams: Vec<SharedStream> = [
+        stream_at(31u32, .Some(SOURCE_MONITOR), 1920, 0, .None),
+        stream_at(30u32, .Some(SOURCE_MONITOR), 0, 0, .None),
+    ]
+    let got = choice_check(.All, .None, streams.view_of())?
+    assert got.len() == 2u64
+    assert got[0].node == 30u32
+    assert got[1].node == 31u32
+
+    let with_win: Vec<SharedStream> = [
+        stream_at(30u32, .Some(SOURCE_MONITOR), 0, 0, .None),
+        stream_at(40u32, .Some(SOURCE_WINDOW), 0, 0, .None),
+    ]
+    match try choice_check(.All, .None, with_win.view_of()) {
+        .Err(.Mismatch(_)) => {},
+        _ => assert false,
+    }
+}
+
+test "portal_check_any_truncates_and_empty_refuses" {
+    let streams: Vec<SharedStream> = [
+        stream_at(50u32, .Some(SOURCE_MONITOR), 0, 0, .None),
+        stream_at(51u32, .Some(SOURCE_MONITOR), 1920, 0, .None),
+    ]
+    let got = choice_check(.Any, .None, streams.view_of())?
+    assert got.len() == 1u64
+    assert got[0].node == 50u32
+
+    let empty: Vec<SharedStream> = []
+    match try choice_check(.Any, .None, empty.view_of()) {
+        .Err(.Mismatch(_)) => {},
+        _ => assert false,
+    }
+}
+
+test "portal_mutter_monitors_parse_and_sort" {
+    let origins = parse_mutter_monitors_json("[{\"x\":1920,\"y\":0},{\"x\":0,\"y\":0}]")?
+    assert origins.len() == 2u64
+    assert origins[0].x == 0
+    assert origins[1].x == 1920
+    match try parse_mutter_monitors_json("{\"x\":0}") {
+        .Err(.Protocol(_)) => {},
+        _ => assert false,
+    }
+    match try parse_mutter_monitors_json("[{\"x\":0}]") {
+        .Err(.Protocol(_)) => {},
+        _ => assert false,
+    }
+    match try parse_mutter_monitors_json("nope") {
+        .Err(.Protocol(_)) => {},
+        _ => assert false,
+    }
+}
+
+test "portal_start_json_parses_devices_and_streams" {
+    let res = parse_portal_start_json("{\"devices\":3,\"clipboard_enabled\":true,\"restore_token\":\"tok-1\",\"streams\":[{\"node\":41,\"mapping_id\":\"WL-1\",\"source_type\":1,\"position\":[0,0],\"size\":[1920,1080]}]}")?
+    assert res.devices == 3u32
+    assert res.clipboard_enabled
+    match res.restore_token {
+        .Some(t) => assert t == "tok-1",
+        .None => assert false,
+    }
+    assert res.streams.len() == 1u64
+    assert res.streams[0].node == 41u32
+    assert res.streams[0].has_position
+    assert res.streams[0].pos_x == 0
+    assert res.streams[0].has_size
+    assert res.streams[0].size_w == 1920
+
+    // Missing node fails closed; absent optionals default safely.
+    match try parse_portal_start_json("{\"streams\":[{\"mapping_id\":\"x\"}]}") {
+        .Err(.Protocol(_)) => {},
+        _ => assert false,
+    }
+    let bare = parse_portal_start_json("{}")?
+    assert bare.devices == 0u32
+    assert !bare.clipboard_enabled
+    assert bare.streams.is_empty()
+}
+
+priv fn token_test_root() -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let root = "/tmp/opencode/bloody-stoop-token-${std.perf.now_ns()}"
+    std.sys.Fs.create_dir_mode(root, 448u32)?
+    root
+}
+
+priv fn cleanup_token_root(root: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove_tree(root)
+}
+
+test "portal_secure_token_renew_complete_matrix" {
+    provide { DesktopShim, std.sys.SystemFs } {
+        let root = token_test_root()?
+        defer cleanup_token_root(root)
+        for complete_i in 0u64..2u64 {
+            for present_i in 0u64..2u64 {
+                for window_i in 0u64..2u64 {
+                    let sub = "state-$complete_i-$present_i-$window_i"
+                    let complete = complete_i == 1u64
+                    let present = present_i == 1u64
+                    let window = window_i == 1u64
+                    let choice = if window { SourceChoice.Window } else { SourceChoice.Any }
+                    let new_token: Option<str> = if present { .Some("new-test-token") } else { .None }
+                    if !window {
+                        secure_token_write(root, sub, "token-control", "old-test-token")?
+                    }
+                    secure_token_renew(root, sub, choice, "control", new_token, complete)?
+                    if window {
+                        match try std.sys.Fs.stat("$root/$sub/token-control") {
+                            .Err(_) => {},
+                            .Ok(_) => assert false,
+                        }
+                    } else if complete && present {
+                        assert (secure_token_read(root, sub, "token-control")? ?? "") == "new-test-token"
+                    } else {
+                        assert (secure_token_read(root, sub, "token-control")? is .None)
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "portal_window_renew_preserves_existing_token" {
+    provide { DesktopShim, std.sys.SystemFs } {
+        let root = token_test_root()?
+        defer cleanup_token_root(root)
+        secure_token_write(root, "state", "token-control", "old-nonwindow-token")?
+        secure_token_renew(root, "state", .Window, "control", .Some("new-window-token"), true)?
+        assert (secure_token_read(root, "state", "token-control")? ?? "") == "old-nonwindow-token"
+        // Incomplete window renew must not delete the unrelated saved token either.
+        secure_token_renew(root, "state", .Window, "control", .None, false)?
+        assert (secure_token_read(root, "state", "token-control")? ?? "") == "old-nonwindow-token"
+    }
+}
+
+test "portal_secure_token_roundtrip_is_0600" {
+    provide { DesktopShim, std.sys.SystemFs } {
+        let root = token_test_root()?
+        defer cleanup_token_root(root)
+        secure_token_write(root, "state", "token-control", "roundtrip-test-token")?
+        let st = std.sys.Fs.stat("$root/state/token-control")?
+        assert (st.mode & 4095u16) == 384u16
+        assert st.nlink == 1u64
+        assert (secure_token_read(root, "state", "token-control")? ?? "") == "roundtrip-test-token"
+        secure_token_remove(root, "state", "token-control")?
+        assert (secure_token_read(root, "state", "token-control")? is .None)
+    }
+}

@@ -1,0 +1,494 @@
+namespace bloody_stoop_desktop
+
+// Pure-Blood xkbcommon keymap policy (oracle daemon/src/input.rs parity).
+// Exact alias table (13 arms / 22 strings), hex rejection, is_holdable whitelist,
+// chord resolution with shift insertion, and all 22 strokes() arms.
+
+// Keysym constants from /usr/include/xkbcommon/xkbcommon-keysyms.h (ETAPPE2_DESKTOP_TABLES.md §3)
+pub const XKB_NO_SYMBOL: u32 = 0x000000u32
+pub const XKB_SPACE: u32 = 0x000020u32
+pub const XKB_BACKSPACE: u32 = 0x00ff08u32
+pub const XKB_TAB: u32 = 0x00ff09u32
+pub const XKB_RETURN: u32 = 0x00ff0du32
+pub const XKB_ESCAPE: u32 = 0x00ff1bu32
+pub const XKB_MULTI_KEY: u32 = 0x00ff20u32
+pub const XKB_HOME: u32 = 0x00ff50u32
+pub const XKB_LEFT: u32 = 0x00ff51u32
+pub const XKB_UP: u32 = 0x00ff52u32
+pub const XKB_RIGHT: u32 = 0x00ff53u32
+pub const XKB_DOWN: u32 = 0x00ff54u32
+pub const XKB_PAGE_UP: u32 = 0x00ff55u32
+pub const XKB_PAGE_DOWN: u32 = 0x00ff56u32
+pub const XKB_END: u32 = 0x00ff57u32
+pub const XKB_INSERT: u32 = 0x00ff63u32
+pub const XKB_MODE_SWITCH: u32 = 0x00ff7eu32
+pub const XKB_KP_ENTER: u32 = 0x00ff8du32
+pub const XKB_KP_INSERT: u32 = 0x00ff9eu32
+pub const XKB_KP_DELETE: u32 = 0x00ff9fu32
+pub const XKB_F1: u32 = 0x00ffbeu32
+pub const XKB_F12: u32 = 0x00ffc9u32
+pub const XKB_SHIFT_L: u32 = 0x00ffe1u32
+pub const XKB_SHIFT_R: u32 = 0x00ffe2u32
+pub const XKB_CONTROL_L: u32 = 0x00ffe3u32
+pub const XKB_CONTROL_R: u32 = 0x00ffe4u32
+pub const XKB_META_L: u32 = 0x00ffe7u32
+pub const XKB_META_R: u32 = 0x00ffe8u32
+pub const XKB_ALT_L: u32 = 0x00ffe9u32
+pub const XKB_ALT_R: u32 = 0x00ffeau32
+pub const XKB_SUPER_L: u32 = 0x00ffebu32
+pub const XKB_SUPER_R: u32 = 0x00ffecu32
+pub const XKB_HYPER_L: u32 = 0x00ffedu32
+pub const XKB_HYPER_R: u32 = 0x00ffeeu32
+pub const XKB_DELETE: u32 = 0x00ffffu32
+pub const XKB_ISO_LEVEL3_SHIFT: u32 = 0x00fe03u32
+pub const XKB_ISO_LEVEL5_SHIFT: u32 = 0x00fe11u32
+pub const XKB_ISO_ENTER: u32 = 0x00fe34u32
+pub const XKB_DEAD_FIRST: u32 = 0x00fe50u32
+pub const XKB_DEAD_LAST: u32 = 0x00fe93u32
+pub const XKB_XF86_PASTE: u32 = 0x1008ff6du32
+
+@derive(Eq, Show)
+pub enum KeyError {
+    BadKey(str),
+}
+
+@derive(Copy, Eq, Show)
+pub struct KeyPressSpec {
+    pub code: u32,
+    pub needs_shift: bool,
+}
+
+pub struct KeyMap {
+    // Forward: (layout << 32) | keysym -> KeyPressSpec (level 0 wins)
+    pub forward: std.Map<u64, KeyPressSpec>,
+    // Reverse: (layout << 32) | (code << 1) | shift_bit -> keysym
+    pub reverse: std.Map<u64, u32>,
+    pub num_layouts: u32,
+}
+
+priv fn fwd_key(layout: u32, sym: u32) -> u64 {
+    (layout.to_u64() << 32u64) | sym.to_u64()
+}
+
+priv fn rev_key(layout: u32, code: u32, shift: bool) -> u64 {
+    let sb: u64 = if shift { 1u64 } else { 0u64 }
+    (layout.to_u64() << 32u64) | (code.to_u64() << 1u64) | sb
+}
+
+priv fn keymap_build_from_handle(handle: u64) -> KeyMap needs { DesktopShim } fails { KeyError } {
+    if handle == 0u64 {
+        fail .BadKey("failed to parse xkb keymap")
+    }
+    let num_layouts = DesktopShim.xkb_num_layouts(handle)
+    let min_kc = DesktopShim.xkb_min_keycode(handle)
+    let max_kc = DesktopShim.xkb_max_keycode(handle)
+    let forward: std.Map<u64, KeyPressSpec> = Map.new()
+    let reverse: std.Map<u64, u32> = Map.new()
+
+    // Level 0 first so plain keys always win over shifted duplicates (oracle input.rs:782-799).
+    for level in 0u32..2u32 {
+        for layout in 0u32..num_layouts {
+            if max_kc >= min_kc {
+                for kc in min_kc..=max_kc {
+                    if kc < 8u32 {
+                        continue
+                    }
+                    let evdev = kc - 8u32
+                    let nlevels = DesktopShim.xkb_num_levels(handle, kc, layout)
+                    if level >= nlevels {
+                        continue
+                    }
+                    let shift_kind = DesktopShim.xkb_level_shift_kind(handle, kc, layout, level)
+                    if shift_kind < 0 {
+                        continue
+                    }
+                    let sym = DesktopShim.xkb_sym_at(handle, kc, layout, level)
+                    if sym == 0u32 {
+                        continue
+                    }
+                    let needs_shift = shift_kind == 1
+                    let fk = fwd_key(layout, sym)
+                    if !forward.contains(fk) {
+                        forward.insert(fk, KeyPressSpec { code: evdev, needs_shift: needs_shift })
+                    }
+                    let rk = rev_key(layout, evdev, needs_shift)
+                    if !reverse.contains(rk) {
+                        reverse.insert(rk, sym)
+                    }
+                }
+            }
+        }
+    }
+    DesktopShim.xkb_free(handle)
+    KeyMap { forward: move forward, reverse: move reverse, num_layouts: num_layouts }
+}
+
+pub fn keymap_from_text(text: [u8]) -> KeyMap needs { DesktopShim } fails { KeyError } {
+    let h = DesktopShim.xkb_parse_string(text)
+    keymap_build_from_handle(h)?
+}
+
+pub fn keymap_from_layout(layout: str) -> KeyMap needs { DesktopShim } fails { KeyError } {
+    let bytes = str_bytes(layout)
+    let h = DesktopShim.xkb_new_from_layout(bytes.view_of())
+    keymap_build_from_handle(h)?
+}
+
+priv fn is_ascii_hex(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 70u8) || (b >= 97u8 && b <= 102u8)
+}
+
+// Rejects hex forms like 0xff0d, U000D, 0x6a so hidden control keys cannot bypass recognition.
+pub fn is_rejected_hex_key(name: str) -> bool {
+    let low = name.ascii_lower_str()
+    if low.len() > 2u64 && low.starts_with("0x") {
+        let all_hex = true
+        for i in 2u64..low.len() {
+            if !is_ascii_hex(low.byte(i)) {
+                all_hex = false
+                break
+            }
+        }
+        if all_hex {
+            return true
+        }
+    }
+    if low.len() > 1u64 && low.byte(0) == 117u8 {
+        let all_hex = true
+        for i in 1u64..low.len() {
+            if !is_ascii_hex(low.byte(i)) {
+                all_hex = false
+                break
+            }
+        }
+        if all_hex {
+            return true
+        }
+    }
+    false
+}
+
+// All 13 alias arms (22 alias strings) verbatim from ETAPPE2_DESKTOP_TABLES.md §3.3.
+pub fn key_alias_canonical(low: str) -> Option<str> {
+    if low == "ctrl" || low == "control" || low == "strg" { return .Some("Control_L") }
+    if low == "alt" || low == "option" { return .Some("Alt_L") }
+    if low == "shift" { return .Some("Shift_L") }
+    if low == "super" || low == "win" || low == "windows" || low == "meta" || low == "cmd" { return .Some("Super_L") }
+    if low == "enter" { return .Some("Return") }
+    if low == "esc" { return .Some("Escape") }
+    if low == "del" { return .Some("Delete") }
+    if low == "pageup" || low == "pgup" { return .Some("Page_Up") }
+    if low == "pagedown" || low == "pgdn" { return .Some("Page_Down") }
+    if low == "arrowup" { return .Some("Up") }
+    if low == "arrowdown" { return .Some("Down") }
+    if low == "arrowleft" { return .Some("Left") }
+    if low == "arrowright" { return .Some("Right") }
+    .None
+}
+
+priv fn single_char_codepoint(s: str) -> Option<u32> {
+    if s.is_empty() {
+        return .None
+    }
+    let count: u64 = 0
+    let first: u32 = 0
+    for cp in s.chars() {
+        if count == 0u64 {
+            first = cp.to_u64().to_u32()
+        }
+        count += 1u64
+        if count > 1u64 {
+            return .None
+        }
+    }
+    if count == 1u64 { .Some(first) } else { .None }
+}
+
+pub fn resolve_symbol(name: str) -> Option<u32> needs { DesktopShim } {
+    if name.is_empty() {
+        return .None
+    }
+    if single_char_codepoint(name) is .Some(cp) {
+        let sym = DesktopShim.xkb_utf32_to_keysym(cp)
+        return if sym != 0u32 { .Some(sym) } else { .None }
+    }
+    if is_rejected_hex_key(name) {
+        return .None
+    }
+    let low = name.ascii_lower_str()
+    let canonical = match key_alias_canonical(low) {
+        .Some(c) => c,
+        .None => name.clone(),
+    }
+    let bytes = str_bytes(canonical)
+    let sym = DesktopShim.xkb_keysym_from_name(bytes.view_of())
+    if sym != 0u32 { .Some(sym) } else { .None }
+}
+
+pub fn keymap_lookup(km: KeyMap, layout: u32, sym: u32) -> Option<KeyPressSpec> {
+    let eff_layout = if layout < km.num_layouts { layout } else { 0u32 }
+    match km.forward.get_view(fwd_key(eff_layout, sym)) {
+        .Some(spec) => .Some(KeyPressSpec { code: spec.code, needs_shift: spec.needs_shift }),
+        .None => .None,
+    }
+}
+
+pub fn keymap_reverse(km: KeyMap, layout: u32, code: u32, shift: bool) -> u32 {
+    let eff_layout = if layout < km.num_layouts { layout } else { 0u32 }
+    match km.reverse.get_view(rev_key(eff_layout, code, shift)) {
+        .Some(sym) => sym,
+        .None => {
+            if shift {
+                match km.reverse.get_view(rev_key(eff_layout, code, false)) {
+                    .Some(s0) => s0,
+                    .None => XKB_NO_SYMBOL,
+                }
+            } else {
+                XKB_NO_SYMBOL
+            }
+        },
+    }
+}
+
+// Parse chord string into component key names, honoring trailing '+' ("ctrl++" -> ["ctrl", "plus"]).
+priv fn split_chord_parts(chord_str: str) -> Vec<str> {
+    let trimmed = chord_str.trim()
+    if trimmed.is_empty() {
+        return []
+    }
+    let parts: Vec<str> = []
+    if trimmed.ends_with("+") {
+        let head = trimmed[0..trimmed.len() - 1u64].clone()
+        if !head.is_empty() {
+            let raw = head.split("+")
+            for i in 0u64..raw.len() {
+                let p = raw[i].trim()
+                if !p.is_empty() {
+                    parts.push(p)
+                }
+            }
+        }
+        parts.push("+")
+        return parts
+    }
+    let raw = trimmed.split("+")
+    for i in 0u64..raw.len() {
+        let p = raw[i].trim()
+        if !p.is_empty() {
+            parts.push(p)
+        }
+    }
+    parts
+}
+
+priv fn contains_code(codes: [u32], code: u32) -> bool {
+    for i in 0u64..codes.len() {
+        if codes[i] == code {
+            return true
+        }
+    }
+    false
+}
+
+// Resolves a chord (e.g., "ctrl+v", "ctrl+/", "A", "ctrl++") into evdev keycodes.
+pub fn keymap_chord(km: KeyMap, chord_str: str, layout: u32) -> Vec<u32> needs { DesktopShim } fails { KeyError } {
+    let parts = split_chord_parts(chord_str)
+    if parts.is_empty() {
+        fail .BadKey("unknown key \"\" in \"$chord_str\"")
+    }
+    let has_mods = parts.len() > 1u64
+    let codes: Vec<u32> = []
+    let shift_l_code = match keymap_lookup(km, layout, XKB_SHIFT_L) {
+        .Some(sp) => sp.code,
+        .None => 42u32,
+    }
+    let shift_r_code = match keymap_lookup(km, layout, XKB_SHIFT_R) {
+        .Some(sp) => sp.code,
+        .None => 54u32,
+    }
+
+    for i in 0u64..parts.len() {
+        let raw_name = parts[i].clone()
+        // Multi-part chord with single-char final key: Ctrl+C -> C key, not Ctrl+Shift+C.
+        let eff_name = if has_mods && i + 1u64 == parts.len() && single_char_codepoint(raw_name) is .Some(_) {
+            raw_name.lower()
+        } else {
+            raw_name.clone()
+        }
+        let sym = match resolve_symbol(eff_name) {
+            .Some(s) => s,
+            .None => fail .BadKey("unknown key \"$raw_name\" in \"$chord_str\""),
+        }
+        let spec = match keymap_lookup(km, layout, sym) {
+            .Some(sp) => sp,
+            .None => fail .BadKey("key \"$raw_name\" cannot be pressed directly on this keyboard layout"),
+        }
+        if spec.needs_shift && !contains_code(codes.view_of(), shift_l_code) && !contains_code(codes.view_of(), shift_r_code) {
+            codes.push(shift_l_code)
+        }
+        if !contains_code(codes.view_of(), spec.code) {
+            codes.push(spec.code)
+        }
+    }
+    codes
+}
+
+// Exact is_holdable whitelist (ETAPPE2_DESKTOP_TABLES.md §3.4).
+pub fn keymap_is_holdable(km: KeyMap, code: u32, layout: u32) -> bool {
+    let sym = keymap_reverse(km, layout, code, false)
+    if sym == XKB_CONTROL_L || sym == XKB_CONTROL_R ||
+       sym == XKB_SHIFT_L || sym == XKB_SHIFT_R ||
+       sym == XKB_ALT_L || sym == XKB_ALT_R ||
+       sym == XKB_SUPER_L || sym == XKB_SUPER_R ||
+       sym == XKB_SPACE {
+        return true
+    }
+    if sym == XKB_NO_SYMBOL ||
+       sym == XKB_UP || sym == XKB_DOWN || sym == XKB_LEFT || sym == XKB_RIGHT ||
+       sym == XKB_HOME || sym == XKB_END || sym == XKB_PAGE_UP || sym == XKB_PAGE_DOWN {
+        return true
+    }
+    sym >= XKB_F1 && sym <= XKB_F12
+}
+
+pub fn keymap_key_name(km: KeyMap, code: u32, layout: u32) -> str needs { DesktopShim } {
+    let sym = keymap_reverse(km, layout, code, false)
+    if sym == XKB_CONTROL_L || sym == XKB_CONTROL_R { return "ctrl" }
+    if sym == XKB_SHIFT_L || sym == XKB_SHIFT_R { return "shift" }
+    if sym == XKB_ALT_L || sym == XKB_ALT_R { return "alt" }
+    if sym == XKB_SUPER_L || sym == XKB_SUPER_R { return "super" }
+    let buf = alloc_zero_vec(64u64)
+    let n = DesktopShim.xkb_keysym_get_name(sym, mut buf.slice_mut(0u64, 64u64))
+    if n > 0 {
+        bytes_to_str_lossy(buf.view_of(), n.to_u64())
+    } else {
+        "key-$code"
+    }
+}
+
+priv fn codepoint_to_lower_str(cp: u32) -> str {
+    // ASCII uppercase folded to lowercase (matches oracle c.to_ascii_lowercase())
+    let folded = if cp >= 65u32 && cp <= 90u32 { cp + 32u32 } else { cp }
+    let b = std.bytes.Bytes.new()
+    if folded < 0x80u32 {
+        b.push_byte(folded.to_u8())
+    } else if folded < 0x800u32 {
+        b.push_byte((0xc0u32 | (folded >> 6u32)).to_u8())
+        b.push_byte((0x80u32 | (folded & 0x3fu32)).to_u8())
+    } else if folded < 0x10000u32 {
+        b.push_byte((0xe0u32 | (folded >> 12u32)).to_u8())
+        b.push_byte((0x80u32 | ((folded >> 6u32) & 0x3fu32)).to_u8())
+        b.push_byte((0x80u32 | (folded & 0x3fu32)).to_u8())
+    } else {
+        b.push_byte((0xf0u32 | (folded >> 18u32)).to_u8())
+        b.push_byte((0x80u32 | ((folded >> 12u32) & 0x3fu32)).to_u8())
+        b.push_byte((0x80u32 | ((folded >> 6u32) & 0x3fu32)).to_u8())
+        b.push_byte((0x80u32 | (folded & 0x3fu32)).to_u8())
+    }
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+priv fn is_control_cp(cp: u32) -> bool {
+    cp < 0x20u32 || (cp >= 0x7fu32 && cp <= 0x9fu32)
+}
+
+// All 22 strokes() classification arms in exact source order (ETAPPE2_DESKTOP_TABLES.md §3.5).
+pub fn keymap_strokes(
+    km: KeyMap,
+    chord_str: str,
+    layout: u32,
+    held_codes: [u32],
+) -> Vec<bloody_stoop.Stroke> needs { DesktopShim } fails { KeyError } {
+    let chord_codes = keymap_chord(km, chord_str, layout)?
+    let combined: Vec<u32> = []
+    for i in 0u64..held_codes.len() {
+        if !contains_code(chord_codes.view_of(), held_codes[i]) {
+            combined.push(held_codes[i])
+        }
+    }
+    let held_prefix_len = combined.len()
+    for i in 0u64..chord_codes.len() {
+        combined.push(chord_codes[i])
+    }
+
+    let shift = false
+    let ctrl = false
+    let alt = false
+    let hidden = false
+    let all_strokes: Vec<bloody_stoop.Stroke> = []
+
+    for i in 0u64..combined.len() {
+        let code = combined[i]
+        let plain = keymap_reverse(km, layout, code, false)
+        let typed = keymap_reverse(km, layout, code, shift)
+
+        let st: bloody_stoop.Stroke = if plain == XKB_SHIFT_L || plain == XKB_SHIFT_R {
+            shift = true
+            .Other
+        } else if plain == XKB_CONTROL_L || plain == XKB_CONTROL_R {
+            ctrl = true
+            .Other
+        } else if plain == XKB_ALT_L || plain == XKB_ALT_R ||
+                  plain == XKB_META_L || plain == XKB_META_R ||
+                  plain == XKB_SUPER_L || plain == XKB_SUPER_R ||
+                  plain == XKB_HYPER_L || plain == XKB_HYPER_R {
+            alt = true
+            .Other
+        } else if plain == XKB_ISO_LEVEL3_SHIFT || plain == XKB_ISO_LEVEL5_SHIFT ||
+                  plain == XKB_MODE_SWITCH || plain == XKB_MULTI_KEY {
+            hidden = true
+            .Other
+        } else if (plain == XKB_RETURN || plain == XKB_KP_ENTER || plain == XKB_ISO_ENTER) && (ctrl || alt || shift) {
+            .Char("\n")
+        } else if plain == XKB_RETURN || plain == XKB_KP_ENTER || plain == XKB_ISO_ENTER {
+            .Enter
+        } else if plain == XKB_BACKSPACE && (ctrl || alt) {
+            .Word
+        } else if plain == 0x77u32 && ctrl {
+            .Word
+        } else if plain == XKB_BACKSPACE {
+            .Back
+        } else if plain == 0x68u32 && ctrl {
+            .Back
+        } else if plain == XKB_DELETE || plain == XKB_KP_DELETE {
+            .Delete
+        } else if plain == 0x64u32 && ctrl {
+            .Delete
+        } else if plain == XKB_TAB && !ctrl && !alt && !shift {
+            .Tab
+        } else if plain == 0x69u32 && ctrl {
+            .Tab
+        } else if (plain == XKB_INSERT || plain == XKB_KP_INSERT) && shift {
+            .Paste
+        } else if plain == XKB_XF86_PASTE {
+            .Paste
+        } else if plain == 0x76u32 && ctrl {
+            .Paste
+        } else if plain == 0x75u32 && ctrl && shift {
+            .Hidden
+        } else if ctrl || alt {
+            .Other
+        } else {
+            let cp = DesktopShim.xkb_keysym_to_utf32(typed)
+            if cp != 0u32 && !is_control_cp(cp) {
+                if hidden {
+                    .Hidden
+                } else {
+                    .Char(codepoint_to_lower_str(cp))
+                }
+            } else if typed >= XKB_DEAD_FIRST && typed <= XKB_DEAD_LAST {
+                .Hidden
+            } else {
+                .Other
+            }
+        }
+        all_strokes.push(move st)
+    }
+
+    // Return only the strokes for this chord's newly pressed codes.
+    let result: Vec<bloody_stoop.Stroke> = []
+    for i in held_prefix_len..all_strokes.len() {
+        result.push(all_strokes[i].clone())
+    }
+    result
+}

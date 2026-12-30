@@ -1,4 +1,4 @@
 Workspace {
-    members: [".", "packages/gui", "packages/providers"]
+    members: [".", "packages/gui", "packages/providers", "packages/desktop"]
     toolchain: "0.0.26"
 }

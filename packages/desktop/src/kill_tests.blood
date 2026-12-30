@@ -1,0 +1,130 @@
+namespace bloody_stoop_desktop
+
+// Gate 7 offline tests: kill latch first-wins, monotonic 1500 ms unlock hold,
+// cancel watermark separation, reset gating, and supervisor lock.
+
+test "kill_latch_first_wins_and_stays_locked" {
+    let k = KillLatch.new()
+    assert !KillLatch.is_killed(k)
+    assert KillLatch.can_reset(mut k, 0u64)
+
+    assert KillLatch.trigger(mut k, "safety.kill", 1000u64)
+    assert KillLatch.is_killed(k)
+    // Second trigger keeps both the first reason and the first timestamp.
+    assert !KillLatch.trigger(mut k, "SIGUSR1", 1200u64)
+    match KillLatch.killed_by(k) {
+        .Some(r) => assert r == "safety.kill",
+        .None => assert false,
+    }
+    // The hold still runs from the first trigger: 1000 + 1500.
+    assert KillLatch.unlock_deadline_ms(k) == 2500u64
+    assert !KillLatch.can_reset(mut k, 2499u64)
+    assert KillLatch.can_reset(mut k, 2500u64)
+
+    KillLatch.reset(mut k, 2500u64)?
+    assert !KillLatch.is_killed(k)
+    assert KillLatch.can_reset(mut k, 2700u64)
+}
+
+test "kill_unlock_hold_is_monotonic_1500ms" {
+    let k = KillLatch.new()
+    assert KillLatch.trigger(mut k, "safety.kill", 5000u64)
+    // Too early: both can_reset and reset refuse.
+    assert !KillLatch.can_reset(mut k, 6499u64)
+    match try KillLatch.reset(mut k, 6499u64) {
+        .Err(.UnlockHold(_)) => {},
+        _ => assert false,
+    }
+    assert KillLatch.is_killed(k)
+    // Exactly at the deadline it unlocks.
+    KillLatch.reset(mut k, 6500u64)?
+    assert !KillLatch.is_killed(k)
+}
+
+test "kill_regressive_clock_never_unlocks_early" {
+    let k = KillLatch.new()
+    assert KillLatch.trigger(mut k, "safety.kill", 10000u64)
+    // Clock jumps backwards: still locked (monotonic watermark holds).
+    assert !KillLatch.can_reset(mut k, 100u64)
+    match try KillLatch.reset(mut k, 100u64) {
+        .Err(.UnlockHold(_)) => {},
+        _ => assert false,
+    }
+    // Forward past the deadline unlocks normally.
+    assert KillLatch.can_reset(mut k, 11500u64)
+    KillLatch.reset(mut k, 11500u64)?
+}
+
+test "kill_u64_max_wraps_fail_closed" {
+    // Trigger at the edge of u64: no wrap, no premature unlock.
+    let k = KillLatch.new()
+    assert KillLatch.trigger(mut k, "safety.kill", std.u64.MAX)
+    assert KillLatch.unlock_deadline_ms(k) == std.u64.MAX
+    assert !KillLatch.can_reset(mut k, std.u64.MAX)
+    match try KillLatch.reset(mut k, std.u64.MAX) {
+        .Err(.UnlockHold(_)) => {},
+        _ => assert false,
+    }
+    assert KillLatch.is_killed(k)
+}
+
+test "kill_reset_refuses_while_closing" {
+    let k = KillLatch.new()
+    assert KillLatch.trigger(mut k, "safety.kill", 0u64)
+    KillLatch.set_closing(mut k, true)
+    assert !KillLatch.can_reset(mut k, 100000u64)
+    match try KillLatch.reset(mut k, 100000u64) {
+        .Err(.Busy(_)) => {},
+        _ => assert false,
+    }
+    KillLatch.set_closing(mut k, false)
+    KillLatch.reset(mut k, 100000u64)?
+    assert !KillLatch.is_killed(k)
+}
+
+test "kill_cancel_watermark_never_latches" {
+    let k = KillLatch.new()
+    KillLatch.cancel_before(mut k, 5u64)
+    assert !KillLatch.is_killed(k)
+    assert KillLatch.is_client_cancelled(k, 4u64)
+    assert !KillLatch.is_client_cancelled(k, 5u64)
+    assert !KillLatch.is_client_cancelled(k, 99u64)
+    // Watermark only advances, never retreats.
+    KillLatch.cancel_before(mut k, 3u64)
+    assert KillLatch.is_client_cancelled(k, 4u64)
+    // Cancel does not disturb reset.
+    assert KillLatch.can_reset(mut k, 0u64)
+    KillLatch.reset(mut k, 0u64)?
+}
+
+test "kill_supervisor_unexpected_end_locks" {
+    let k = KillLatch.new()
+    assert KillLatch.on_unexpected_session_end(mut k, "portal closed", 7000u64)
+    assert KillLatch.is_killed(k)
+    match KillLatch.killed_by(k) {
+        .Some(r) => assert r == "portal closed",
+        .None => assert false,
+    }
+    assert !KillLatch.can_reset(mut k, 8499u64)
+    KillLatch.reset(mut k, 8500u64)?
+}
+
+test "kill_signal_watcher_failure_latches_and_never_continues_unprotected" {
+    let k = KillLatch.new()
+    assert latch_signal_watcher_failure(mut k, 100u64)
+    assert KillLatch.is_killed(k)
+    assert (KillLatch.killed_by(k) ?? "") == "signal watcher failed"
+    assert KillLatch.unlock_deadline_ms(k) == 1600u64
+}
+
+test "kill_error_codes_are_busy" {
+    let k = KillLatch.new()
+    KillLatch.set_closing(mut k, true)
+    match try KillLatch.reset(mut k, 0u64) {
+        .Err(e) => {
+            assert KillError.code(e) == -32007
+            assert KillError.message(e) == "The session is still closing"
+        },
+        .Ok(_) => assert false,
+    }
+}

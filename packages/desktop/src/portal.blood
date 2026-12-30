@@ -1,0 +1,717 @@
+namespace bloody_stoop_desktop
+
+// XDG Desktop Portal sequencing (ScreenCast, RemoteDesktop, Clipboard, Registry),
+// fail-closed Choice::check, Mutter DisplayConfig parser, and anchored secure restore tokens.
+
+pub const DAEMON_APP_ID: str = "io.github.kingpinisroot.bloody_stoopd"
+pub const UI_APP_ID: str = "io.github.kingpinisroot.bloody_stoop"
+
+// Portal bitflags (ETAPPE2_DESKTOP_TABLES.md §2.1 & §2.2)
+pub const SOURCE_MONITOR: u32 = 1u32
+pub const SOURCE_WINDOW: u32 = 2u32
+pub const CURSOR_EMBEDDED: u32 = 2u32
+pub const PERSIST_DO_NOT: u32 = 0u32
+pub const PERSIST_EXPLICITLY_REVOKED: u32 = 2u32
+pub const DEVICE_KEYBOARD: u32 = 1u32
+pub const DEVICE_POINTER: u32 = 2u32
+
+pub const IFACE_SCREENCAST: str = "org.freedesktop.portal.ScreenCast"
+pub const IFACE_REMOTEDESKTOP: str = "org.freedesktop.portal.RemoteDesktop"
+
+@derive(Eq, Show)
+pub enum PortalError {
+    BadChoice(str),
+    Denied,
+    Mismatch(str),
+    Protocol(str),
+    TokenIo(str),
+}
+
+@derive(Copy, Eq, Show)
+pub enum SourceChoice {
+    Any,
+    Monitor(u32),
+    All,
+    Window,
+}
+
+@derive(Copy, Eq, Show)
+pub struct MonitorOrigin {
+    pub x: i32,
+    pub y: i32,
+}
+
+pub struct SharedStream {
+    pub node: u32,
+    pub mapping_id: Option<str>,
+    pub source_type: Option<u32>,
+    pub has_position: bool,
+    pub pos_x: i32,
+    pub pos_y: i32,
+    pub has_size: bool,
+    pub size_w: i32,
+    pub size_h: i32,
+}
+
+pub struct PortalStartResult {
+    pub devices: u32,
+    pub clipboard_enabled: bool,
+    pub restore_token: Option<str>,
+    pub streams: Vec<SharedStream>,
+}
+
+// Choice::new(monitor_all, monitor_num, window) validation (oracle source.rs:46-55).
+pub fn choice_from_params(
+    monitor_all: bool,
+    monitor_num: Option<u32>,
+    window: bool,
+) -> SourceChoice fails { PortalError } {
+    let has_mon = monitor_all || (monitor_num is .Some(_))
+    if has_mon && window {
+        fail .BadChoice("monitor and window exclude each other")
+    }
+    if window {
+        return .Window
+    }
+    if monitor_all {
+        return .All
+    }
+    match monitor_num {
+        .Some(n) => {
+            if n == 0u32 {
+                fail .BadChoice("monitors are counted from 1")
+            }
+            .Monitor(n)
+        },
+        .None => .Any,
+    }
+}
+
+// Per-choice token naming: tokens NEVER cross choices (prevents dialog-skip across scopes).
+// Window returns .None (never persisted).
+pub fn choice_token_name(choice: SourceChoice, base: str) -> Option<str> {
+    match choice {
+        .Any => .Some("token-$base"),
+        .Monitor(n) => .Some("token-$base-monitor-$n"),
+        .All => .Some("token-$base-all"),
+        .Window => .None,
+    }
+}
+
+pub fn choice_persist_mode(choice: SourceChoice) -> u32 {
+    match choice {
+        .Window => PERSIST_DO_NOT,
+        .Any | .Monitor(_) | .All => PERSIST_EXPLICITLY_REVOKED,
+    }
+}
+
+pub fn choice_source_types(choice: SourceChoice) -> u32 {
+    match choice {
+        .Window => SOURCE_WINDOW,
+        .Any | .Monitor(_) | .All => SOURCE_MONITOR,
+    }
+}
+
+pub fn choice_multiple(choice: SourceChoice) -> bool {
+    choice is .All
+}
+
+priv fn sort_monitor_origins(move list: Vec<MonitorOrigin>) -> Vec<MonitorOrigin> {
+    let n = list.len()
+    for i in 0u64..n {
+        for j in (i + 1u64)..n {
+            let a = list[i]
+            let b = list[j]
+            if b.x < a.x || (b.x == a.x && b.y < a.y) {
+                list[i] = b
+                list[j] = a
+            }
+        }
+    }
+    list
+}
+
+priv fn sort_streams_by_position(move list: Vec<SharedStream>) -> Vec<SharedStream> {
+    let n = list.len()
+    for i in 0u64..n {
+        for j in (i + 1u64)..n {
+            let ax = list[i].pos_x
+            let ay = list[i].pos_y
+            let bx = list[j].pos_x
+            let by = list[j].pos_y
+            if bx < ax || (bx == ax && by < ay) {
+                let tmp = SharedStream {
+                    node: list[i].node,
+                    mapping_id: list[i].mapping_id.clone(),
+                    source_type: list[i].source_type,
+                    has_position: list[i].has_position,
+                    pos_x: list[i].pos_x,
+                    pos_y: list[i].pos_y,
+                    has_size: list[i].has_size,
+                    size_w: list[i].size_w,
+                    size_h: list[i].size_h,
+                }
+                list[i] = SharedStream {
+                    node: list[j].node,
+                    mapping_id: list[j].mapping_id.clone(),
+                    source_type: list[j].source_type,
+                    has_position: list[j].has_position,
+                    pos_x: list[j].pos_x,
+                    pos_y: list[j].pos_y,
+                    has_size: list[j].has_size,
+                    size_w: list[j].size_w,
+                    size_h: list[j].size_h,
+                }
+                list[j] = move tmp
+            }
+        }
+    }
+    list
+}
+
+// Fail-closed Choice::check (oracle source.rs:88-109).
+pub fn choice_check(
+    choice: SourceChoice,
+    wanted_origin: Option<MonitorOrigin>,
+    shared: [SharedStream],
+) -> Vec<SharedStream> fails { PortalError } {
+    if shared.is_empty() {
+        fail .Mismatch("GNOME did not share a screen")
+    }
+    match choice {
+        .Window => {
+            if shared.len() != 1u64 {
+                fail .Mismatch("expected exactly one shared window")
+            }
+            match shared[0].source_type {
+                .Some(st) => {
+                    if st != SOURCE_WINDOW {
+                        fail .Mismatch("GNOME shared a monitor instead of a window")
+                    }
+                },
+                .None => fail .Mismatch("GNOME did not confirm window source_type"),
+            }
+            return [clone_stream(shared[0])]
+        },
+        .Monitor(n) => {
+            if shared.len() != 1u64 {
+                fail .Mismatch("expected exactly one shared monitor for monitor $n")
+            }
+            let want = match wanted_origin {
+                .Some(w) => w,
+                .None => fail .Mismatch("wanted monitor corner missing"),
+            }
+            if !shared[0].has_position || shared[0].pos_x != want.x || shared[0].pos_y != want.y {
+                fail .Mismatch("GNOME shared a different monitor than monitor $n")
+            }
+            return [clone_stream(shared[0])]
+        },
+        .All => {
+            let out: Vec<SharedStream> = []
+            for i in 0u64..shared.len() {
+                if shared[i].source_type is .Some(st) {
+                    if st == SOURCE_WINDOW {
+                        fail .Mismatch("a window was shared when all monitors were requested")
+                    }
+                }
+                out.push(clone_stream(shared[i]))
+            }
+            return sort_streams_by_position(move out)
+        },
+        .Any => {
+            return [clone_stream(shared[0])]
+        },
+    }
+}
+
+priv fn clone_stream(s: SharedStream) -> SharedStream {
+    SharedStream {
+        node: s.node,
+        mapping_id: s.mapping_id.clone(),
+        source_type: s.source_type,
+        has_position: s.has_position,
+        pos_x: s.pos_x,
+        pos_y: s.pos_y,
+        has_size: s.has_size,
+        size_w: s.size_w,
+        size_h: s.size_h,
+    }
+}
+
+pub fn parse_mutter_monitors_json(json: str) -> Vec<MonitorOrigin> fails { PortalError } {
+    let doc = std.json.Doc.parse(json) catch {
+        std.json.Bad { .. } => fail .Protocol("invalid Mutter monitors JSON"),
+    }
+    let root = doc.root()
+    if !root.is_array() {
+        fail .Protocol("Mutter monitors JSON is not an array")
+    }
+    let out: Vec<MonitorOrigin> = []
+    let it = root.elems()
+    while true {
+        match it.next(root) {
+            .None => break,
+            .Some(item) => {
+                let x = match item.get("x") {
+                    .Some(n) => (n.as_i64() ?? 0i64).to_i32(),
+                    .None => fail .Protocol("monitor missing x"),
+                }
+                let y = match item.get("y") {
+                    .Some(n) => (n.as_i64() ?? 0i64).to_i32(),
+                    .None => fail .Protocol("monitor missing y"),
+                }
+                out.push(MonitorOrigin { x: x, y: y })
+            },
+        }
+    }
+    sort_monitor_origins(move out)
+}
+
+pub fn parse_portal_start_json(json: str) -> PortalStartResult fails { PortalError } {
+    let doc = std.json.Doc.parse(json) catch {
+        std.json.Bad { .. } => fail .Protocol("invalid portal Start JSON"),
+    }
+    let root = doc.root()
+    if !root.is_object() {
+        fail .Protocol("portal Start JSON is not an object")
+    }
+    let devices = match root.get("devices") {
+        .Some(n) => (n.as_u64() ?? 0u64).to_u32(),
+        .None => 0u32,
+    }
+    let clipboard_enabled = match root.get("clipboard_enabled") {
+        .Some(n) => n.as_bool() ?? false,
+        .None => false,
+    }
+    let restore_token: Option<str> = match root.get("restore_token") {
+        .Some(n) => if n.is_str() { n.as_str() } else { .None },
+        .None => .None,
+    }
+    let streams: Vec<SharedStream> = []
+    if root.get("streams") is .Some(arr) {
+        if arr.is_array() {
+            let it = arr.elems()
+            while true {
+                match it.next(arr) {
+                    .None => break,
+                    .Some(item) => {
+                        let node = match item.get("node") {
+                            .Some(n) => (n.as_u64() ?? 0u64).to_u32(),
+                            .None => fail .Protocol("stream missing node"),
+                        }
+                        let mapping_id: Option<str> = match item.get("mapping_id") {
+                            .Some(n) => if n.is_str() { n.as_str() } else { .None },
+                            .None => .None,
+                        }
+                        let source_type: Option<u32> = match item.get("source_type") {
+                            .Some(n) => match n.as_u64() {
+                                .Some(v) => .Some(v.to_u32()),
+                                .None => .None,
+                            },
+                            .None => .None,
+                        }
+                        let has_position = false
+                        let pos_x: i32 = 0
+                        let pos_y: i32 = 0
+                        if item.get("position") is .Some(pa) {
+                            if pa.is_array() && pa.len() == 2u64 {
+                                let p0 = pa.at(0u64)
+                                let p1 = pa.at(1u64)
+                                if p0 is .Some(v0) && p1 is .Some(v1) {
+                                    pos_x = (v0.as_i64() ?? 0i64).to_i32()
+                                    pos_y = (v1.as_i64() ?? 0i64).to_i32()
+                                    has_position = true
+                                }
+                            }
+                        }
+                        let has_size = false
+                        let size_w: i32 = 0
+                        let size_h: i32 = 0
+                        if item.get("size") is .Some(sa) {
+                            if sa.is_array() && sa.len() == 2u64 {
+                                let s0 = sa.at(0u64)
+                                let s1 = sa.at(1u64)
+                                if s0 is .Some(v0) && s1 is .Some(v1) {
+                                    size_w = (v0.as_i64() ?? 0i64).to_i32()
+                                    size_h = (v1.as_i64() ?? 0i64).to_i32()
+                                    has_size = true
+                                }
+                            }
+                        }
+                        streams.push(SharedStream {
+                            node: node,
+                            mapping_id: move mapping_id,
+                            source_type: source_type,
+                            has_position: has_position,
+                            pos_x: pos_x,
+                            pos_y: pos_y,
+                            has_size: has_size,
+                            size_w: size_w,
+                            size_h: size_h,
+                        })
+                    },
+                }
+            }
+        }
+    }
+    PortalStartResult {
+        devices: devices,
+        clipboard_enabled: clipboard_enabled,
+        restore_token: move restore_token,
+        streams: move streams,
+    }
+}
+
+// Anchored secure restore-token I/O (O_DIRECTORY|O_NOFOLLOW, 0700 dir, 0600 file, nlink==1,
+// O_CREAT|O_EXCL|O_NOFOLLOW staging + renameat + dir fsync).
+pub fn secure_token_read(
+    base_dir: str,
+    sub_dir: str,
+    file_name: str,
+) -> Option<str> needs { DesktopShim } fails { PortalError } {
+    let b = str_bytes(base_dir)
+    let s = str_bytes(sub_dir)
+    let f = str_bytes(file_name)
+    let out = alloc_zero_vec(4096u64)
+    let out_len = std.ffi.CSize.from_u64(0u64)
+    let err = alloc_zero_vec(256u64)
+    let rc = DesktopShim.secure_token_read(
+        b.view_of(), s.view_of(), f.view_of(),
+        mut out.slice_mut(0u64, 4096u64), mut out_len,
+        mut err.slice_mut(0u64, 256u64),
+    )
+    if rc == 1 {
+        return .None
+    }
+    if rc < 0 {
+        fail .TokenIo(cbuf_to_str(err.view_of()))
+    }
+    let text = bytes_to_str_lossy(out.view_of(), out_len.to_u64()).trim()
+    if text.is_empty() { .None } else { .Some(text) }
+}
+
+pub fn secure_token_write(
+    base_dir: str,
+    sub_dir: str,
+    file_name: str,
+    token: str,
+) needs { DesktopShim } fails { PortalError } {
+    let b = str_bytes(base_dir)
+    let s = str_bytes(sub_dir)
+    let f = str_bytes(file_name)
+    let d = str_bytes(token)
+    let err = alloc_zero_vec(256u64)
+    let rc = DesktopShim.secure_token_write(
+        b.view_of(), s.view_of(), f.view_of(), d.view_of(),
+        mut err.slice_mut(0u64, 256u64),
+    )
+    if rc < 0 {
+        fail .TokenIo(cbuf_to_str(err.view_of()))
+    }
+}
+
+pub fn secure_token_remove(
+    base_dir: str,
+    sub_dir: str,
+    file_name: str,
+) needs { DesktopShim } fails { PortalError } {
+    let b = str_bytes(base_dir)
+    let s = str_bytes(sub_dir)
+    let f = str_bytes(file_name)
+    let err = alloc_zero_vec(256u64)
+    let rc = DesktopShim.secure_token_remove(
+        b.view_of(), s.view_of(), f.view_of(),
+        mut err.slice_mut(0u64, 256u64),
+    )
+    if rc < 0 {
+        fail .TokenIo(cbuf_to_str(err.view_of()))
+    }
+}
+
+// Renew token ONLY if the session was fully right (controls + clipboard + Choice.check);
+// otherwise delete so an incomplete grant never overwrites a good saved token.
+pub fn secure_token_renew(
+    base_dir: str,
+    sub_dir: str,
+    choice: SourceChoice,
+    base_name: str,
+    new_token: Option<str>,
+    is_complete: bool,
+) needs { DesktopShim } fails { PortalError } {
+    match choice_token_name(choice, base_name) {
+        .None => {},
+        .Some(fname) => {
+            if is_complete {
+                match new_token {
+                    .Some(tok) => secure_token_write(base_dir, sub_dir, fname, tok)?,
+                    .None => secure_token_remove(base_dir, sub_dir, fname)?,
+                }
+            } else {
+                secure_token_remove(base_dir, sub_dir, fname)?
+            }
+        },
+    }
+}
+
+pub struct LivePortalSession {
+    pub session_path: str,
+    pub eis_fd: i32,
+    pub pw_fd: i32,
+    pub clipboard_enabled: bool,
+    pub token_used: Option<str>,
+    pub streams: Vec<SharedStream>,
+}
+
+// Every failed setup after CreateSession converges here. Cleanup errors take
+// precedence over the original error; no partial LivePortalSession is returned.
+priv fn portal_cleanup_error(
+    sp_b: [u8],
+    eis_fd: i32,
+    pw_fd: i32,
+    state_base_dir: str,
+    state_sub_dir: str,
+    choice: SourceChoice,
+    base_name: str,
+    move original: PortalError,
+) -> PortalError needs { DesktopShim } {
+    let token_result = try secure_token_renew(
+        state_base_dir, state_sub_dir, choice, base_name, .None, false,
+    )
+    let cleanup_failed = false
+    if eis_fd >= 0i32 && DesktopShim.fd_close(eis_fd) != 0i32 {
+        cleanup_failed = true
+    }
+    if pw_fd >= 0i32 && DesktopShim.fd_close(pw_fd) != 0i32 {
+        cleanup_failed = true
+    }
+    if DesktopShim.portal_close_session(sp_b) != 0i32 {
+        cleanup_failed = true
+    }
+    if cleanup_failed {
+        return .Protocol("portal session/FD cleanup failed")
+    }
+    match token_result {
+        .Err(e) => e,
+        .Ok(_) => original,
+    }
+}
+
+// Opens a live GNOME RemoteDesktop/ScreenCast session following the exact §1.1 sequence:
+// 1. Register host app ID
+// 2. For Monitor(n): query Mutter DisplayConfig BEFORE opening any portal dialog
+// 3. CreateSession
+// 4. SelectDevices (with persist_mode + restore_token)
+// 5. SelectSources (if capture; NO persist_mode/restore_token in mixed RemoteDesktop mode!)
+// 6. RequestClipboard BEFORE Start
+// 7. Start -> verify KEYBOARD|POINTER -> Choice.check -> renew token ONLY if complete
+// 8. ConnectToEIS + OpenPipeWireRemote
+pub fn portal_open_live(
+    want_capture: bool,
+    want_input: bool,
+    choice: SourceChoice,
+    state_base_dir: str,
+    state_sub_dir: str,
+    timeout_ms: i32,
+) -> LivePortalSession needs { DesktopShim } fails { PortalError } {
+    let app_b = str_bytes(DAEMON_APP_ID)
+    let reg_err = alloc_zero_vec(256u64)
+    let _ = DesktopShim.portal_register_app(app_b.view_of(), mut reg_err.slice_mut(0u64, 256u64))
+
+    let wanted_origin: Option<MonitorOrigin> = match choice {
+        .Monitor(n) => {
+            let mbuf = alloc_zero_vec(16384u64)
+            let mlen = std.ffi.CSize.from_u64(0u64)
+            let mrc = DesktopShim.mutter_monitors(mut mbuf.slice_mut(0u64, 16384u64), mut mlen)
+            if mrc < 0 {
+                fail .Protocol("GNOME does not say which monitors there are: ${cbuf_to_str(mbuf.view_of())}")
+            }
+            let origins = parse_mutter_monitors_json(bytes_to_str_lossy(mbuf.view_of(), mlen.to_u64()))?
+            let idx = (n - 1u32).to_u64()
+            if idx >= origins.len() {
+                fail .BadChoice("There is no monitor $n")
+            }
+            .Some(origins[idx])
+        },
+        .Any | .All | .Window => .None,
+    }
+
+    let base_name = if want_input && want_capture {
+        "control"
+    } else if want_input {
+        "input"
+    } else {
+        "capture"
+    }
+    let token_file = choice_token_name(choice, base_name)
+    let saved_token: Option<str> = match token_file {
+        .Some(fname) => secure_token_read(state_base_dir, state_sub_dir, fname)?,
+        .None => .None,
+    }
+    let token_str = match saved_token {
+        .Some(t) => t.clone(),
+        .None => "",
+    }
+    let token_bytes = str_bytes(token_str)
+
+    let iface = if want_input { IFACE_REMOTEDESKTOP } else { IFACE_SCREENCAST }
+    let iface_b = str_bytes(iface)
+    let sp_buf = alloc_zero_vec(512u64)
+    let sp_len = std.ffi.CSize.from_u64(0u64)
+    let crc = DesktopShim.portal_create_session(
+        iface_b.view_of(), timeout_ms, mut sp_buf.slice_mut(0u64, 512u64), mut sp_len,
+    )
+    if crc == 1 { fail .Denied }
+    if crc < 0 { fail .Protocol(cbuf_to_str(sp_buf.view_of())) }
+    let sp = bytes_to_str_lossy(sp_buf.view_of(), sp_len.to_u64())
+    let sp_b = str_bytes(sp)
+    let err_buf = alloc_zero_vec(256u64)
+    let eis_fd: i32 = -1
+    let pw_fd: i32 = -1
+
+    if want_input {
+        let drc = DesktopShim.portal_select_devices(
+            sp_b.view_of(),
+            DEVICE_KEYBOARD | DEVICE_POINTER,
+            choice_persist_mode(choice),
+            token_bytes.view_of(),
+            timeout_ms,
+            mut err_buf.slice_mut(0u64, 256u64),
+        )
+        if drc != 0 {
+            let original: PortalError = if drc == 1 {
+                .Denied
+            } else {
+                .Protocol(cbuf_to_str(err_buf.view_of()))
+            }
+            fail portal_cleanup_error(
+                sp_b.view_of(), eis_fd, pw_fd, state_base_dir, state_sub_dir,
+                choice, base_name, move original,
+            )
+        }
+    }
+
+    if want_capture {
+        // In mixed RemoteDesktop+ScreenCast sessions, persist_mode/restore_token MUST NOT be set
+        // on SelectSources (portal rejects it; token belongs to SelectDevices).
+        let has_persist: i32 = if want_input { 0 } else { 1 }
+        let empty_token: Vec<u8> = []
+        let src_rc = DesktopShim.portal_select_sources(
+            sp_b.view_of(),
+            choice_source_types(choice),
+            if choice_multiple(choice) { 1 } else { 0 },
+            CURSOR_EMBEDDED,
+            has_persist,
+            choice_persist_mode(choice),
+            if want_input { empty_token.view_of() } else { token_bytes.view_of() },
+            timeout_ms,
+            mut err_buf.slice_mut(0u64, 256u64),
+        )
+        if src_rc != 0 {
+            let original: PortalError = if src_rc == 1 {
+                .Denied
+            } else {
+                .Protocol(cbuf_to_str(err_buf.view_of()))
+            }
+            fail portal_cleanup_error(
+                sp_b.view_of(), eis_fd, pw_fd, state_base_dir, state_sub_dir,
+                choice, base_name, move original,
+            )
+        }
+    }
+
+    if want_input {
+        // RequestClipboard MUST run before Start and every failure is fatal.
+        let clip_rc = DesktopShim.portal_request_clipboard(sp_b.view_of(), mut err_buf.slice_mut(0u64, 256u64))
+        if clip_rc != 0i32 {
+            fail portal_cleanup_error(
+                sp_b.view_of(), eis_fd, pw_fd, state_base_dir, state_sub_dir,
+                choice, base_name, .Protocol(cbuf_to_str(err_buf.view_of())),
+            )
+        }
+    }
+
+    let start_buf = alloc_zero_vec(32768u64)
+    let start_len = std.ffi.CSize.from_u64(0u64)
+    let st_rc = DesktopShim.portal_start(
+        iface_b.view_of(),
+        sp_b.view_of(),
+        timeout_ms,
+        mut start_buf.slice_mut(0u64, 32768u64),
+        mut start_len,
+    )
+    if st_rc != 0 {
+        let original: PortalError = if st_rc == 1 {
+            .Denied
+        } else {
+            .Protocol(cbuf_to_str(start_buf.view_of()))
+        }
+        fail portal_cleanup_error(
+            sp_b.view_of(), eis_fd, pw_fd, state_base_dir, state_sub_dir,
+            choice, base_name, move original,
+        )
+    }
+    let started = parse_portal_start_json(bytes_to_str_lossy(start_buf.view_of(), start_len.to_u64())) catch {
+        e => fail portal_cleanup_error(
+            sp_b.view_of(), eis_fd, pw_fd, state_base_dir, state_sub_dir,
+            choice, base_name, move e,
+        ),
+    }
+
+    let controls_ok = !want_input || ((started.devices & (DEVICE_KEYBOARD | DEVICE_POINTER)) == (DEVICE_KEYBOARD | DEVICE_POINTER))
+    if !controls_ok {
+        fail portal_cleanup_error(
+            sp_b.view_of(), eis_fd, pw_fd, state_base_dir, state_sub_dir,
+            choice, base_name, .Protocol("Mouse and keyboard were not allowed in the GNOME dialog"),
+        )
+    }
+
+    let checked_streams: Vec<SharedStream> = if want_capture {
+        choice_check(choice, wanted_origin, started.streams.view_of()) catch {
+            e => fail portal_cleanup_error(
+                sp_b.view_of(), eis_fd, pw_fd, state_base_dir, state_sub_dir,
+                choice, base_name, move e,
+            ),
+        }
+    } else {
+        []
+    }
+
+    if want_input {
+        eis_fd = DesktopShim.portal_connect_to_eis(sp_b.view_of(), mut err_buf.slice_mut(0u64, 256u64))
+        if eis_fd < 0 {
+            fail portal_cleanup_error(
+                sp_b.view_of(), eis_fd, pw_fd, state_base_dir, state_sub_dir,
+                choice, base_name, .Protocol(cbuf_to_str(err_buf.view_of())),
+            )
+        }
+    }
+
+    if want_capture {
+        pw_fd = DesktopShim.portal_open_pipewire_remote(sp_b.view_of(), mut err_buf.slice_mut(0u64, 256u64))
+        if pw_fd < 0 {
+            fail portal_cleanup_error(
+                sp_b.view_of(), eis_fd, pw_fd, state_base_dir, state_sub_dir,
+                choice, base_name, .Protocol(cbuf_to_str(err_buf.view_of())),
+            )
+        }
+    }
+
+    let is_complete = controls_ok && (!want_input || started.clipboard_enabled)
+    secure_token_renew(
+        state_base_dir, state_sub_dir, choice, base_name, started.restore_token, is_complete,
+    ) catch {
+        e => fail portal_cleanup_error(
+            sp_b.view_of(), eis_fd, pw_fd, state_base_dir, state_sub_dir,
+            choice, base_name, move e,
+        ),
+    }
+
+    LivePortalSession {
+        session_path: move sp,
+        eis_fd: eis_fd,
+        pw_fd: pw_fd,
+        clipboard_enabled: started.clipboard_enabled,
+        token_used: if saved_token is .Some(_) { token_file } else { .None },
+        streams: move checked_streams,
+    }
+}

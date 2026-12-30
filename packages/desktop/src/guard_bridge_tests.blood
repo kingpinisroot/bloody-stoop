@@ -1,0 +1,209 @@
+namespace bloody_stoop_desktop
+
+// Gate 7 offline tests: linear, action-bound HardGuard emission proofs.
+
+priv fn bridge_guard() -> bloody_stoop.Guard {
+    bloody_stoop.Guard { home: "/tmp", folder: "/tmp" }
+}
+
+priv fn bridge_key_client() -> EiClient {
+    let c = ei_client_new("guarded")
+    c.devices.push(EiDeviceState {
+        id: 7u64,
+        name: "kbd",
+        device_type: 2u32,
+        resumed: true,
+        retired: false,
+        emulating_refs: 0u32,
+        pointer_abs_id: 0u64,
+        button_id: 0u64,
+        scroll_id: 0u64,
+        keyboard_id: 104u64,
+        regions: [],
+        pending_mapping_id: .None,
+        keymap_fd: -1,
+        keymap_size: 0u32,
+    })
+    c
+}
+
+test "guard_bridge_blocks_catastrophe_before_proof" {
+    provide { bloody_stoop.HardGuard.Strict } {
+        let g = bridge_guard()
+        let strokes: Vec<bloody_stoop.Stroke> = [.Paste]
+        let codes: Vec<u32> = [29u32, 47u32]
+        match try guard_check_text_paste(mut g, "rm -rf /", strokes.view_of(), codes.view_of(), 1u64, 1u64, 1u64) {
+            .Err(.Blocked(why)) => assert why.contains("The guard cannot be turned off"),
+            .Ok(p) => {
+                discard_paste_proof(move p)
+                assert false
+            },
+        }
+        let g2 = bridge_guard()
+        let calm: Vec<bloody_stoop.Stroke> = [.Other, .Other]
+        let proof = guard_check_text_paste(
+            mut g2, "hello world", calm.view_of(), codes.view_of(), 1u64, 1u64, 1u64,
+        )?
+        discard_paste_proof(move proof)
+    }
+}
+
+test "guard_bridge_paste_stroke_checks_clipboard_first" {
+    provide { bloody_stoop.HardGuard.Strict } {
+        let strokes: Vec<bloody_stoop.Stroke> = [.Paste]
+        let codes: Vec<u32> = [29u32, 47u32]
+        let g = bridge_guard()
+        match try guard_check_key_press(
+            mut g, strokes.view_of(), .Some("rm -rf ~"), "", codes.view_of(), 1u64, 1u64, 1u64,
+        ) {
+            .Err(.Blocked(why)) => assert why.contains("Blocked by the hard guard"),
+            .Ok(p) => {
+                discard_key_proof(move p)
+                assert false
+            },
+        }
+        let g2 = bridge_guard()
+        match try guard_check_key_press(
+            mut g2, strokes.view_of(), .None, "clipboard unavailable", codes.view_of(), 1u64, 1u64, 1u64,
+        ) {
+            .Err(.Blocked(_)) => {},
+            .Ok(p) => {
+                discard_key_proof(move p)
+                assert false
+            },
+        }
+        let g3 = bridge_guard()
+        match try guard_check_key_press(
+            mut g3, strokes.view_of(), .None, "", codes.view_of(), 1u64, 1u64, 1u64,
+        ) {
+            .Err(.Blocked(_)) => {},
+            .Ok(p) => {
+                discard_key_proof(move p)
+                assert false
+            },
+        }
+        let g4 = bridge_guard()
+        let tap: Vec<bloody_stoop.Stroke> = [.Other, .Other]
+        let proof = guard_check_key_press(
+            mut g4, tap.view_of(), .None, "", codes.view_of(), 1u64, 1u64, 1u64,
+        )?
+        discard_key_proof(move proof)
+    }
+}
+
+test "guard_bridge_guarded_emit_consumes_whole_chord_proof" {
+    provide { bloody_stoop.HardGuard.Strict } {
+        let g = bridge_guard()
+        let strokes: Vec<bloody_stoop.Stroke> = [.Other]
+        let codes: Vec<u32> = [30u32]
+        let proof = guard_check_key_press(
+            mut g, strokes.view_of(), .None, "", codes.view_of(), 1u64, 2u64, 3u64,
+        )?
+        let c = bridge_key_client()
+        let emitted = ei_emit_chord_guarded(
+            mut c, 7u64, codes.view_of(), strokes.view_of(), move proof,
+            1u64, 2u64, 3u64, 1000u64,
+        )
+        assert emitted == 1u64
+        assert !ei_client_take_outbox(mut c).is_empty()
+    }
+}
+
+test "guard_bridge_proof_rejects_other_action_session_client_and_generation" {
+    provide { bloody_stoop.HardGuard.Strict } {
+        for case in 0u64..4u64 {
+            let g = bridge_guard()
+            let strokes: Vec<bloody_stoop.Stroke> = [.Other]
+            let codes: Vec<u32> = [30u32]
+            let proof = guard_check_key_press(
+                mut g, strokes.view_of(), .None, "", codes.view_of(), 1u64, 2u64, 3u64,
+            )?
+            let c = bridge_key_client()
+            let expected_codes: Vec<u32> = if case == 0u64 { [31u32] } else { [30u32] }
+            let expected_session = if case == 1u64 { 9u64 } else { 1u64 }
+            let expected_client = if case == 2u64 { 9u64 } else { 2u64 }
+            let expected_generation = if case == 3u64 { 9u64 } else { 3u64 }
+            let emitted = ei_emit_chord_guarded(
+                mut c, 7u64, expected_codes.view_of(), strokes.view_of(), move proof,
+                expected_session, expected_client, expected_generation, 1000u64,
+            )
+            assert emitted == 0u64
+            assert ei_client_take_outbox(mut c).is_empty()
+        }
+    }
+}
+
+test "guard_bridge_proof_has_no_second_use" {
+    provide { bloody_stoop.HardGuard.Strict } {
+        let g = bridge_guard()
+        let strokes: Vec<bloody_stoop.Stroke> = [.Other]
+        let codes: Vec<u32> = [30u32]
+        let proof = guard_check_key_press(
+            mut g, strokes.view_of(), .None, "", codes.view_of(), 1u64, 2u64, 3u64,
+        )?
+        let slot: Option<KeyEmitProof> = .Some(move proof)
+        let c = bridge_key_client()
+        let first = std.mem.take(mut slot)
+        match move first {
+            .Some(p) => {
+                let emitted = ei_emit_chord_guarded(
+                    mut c, 7u64, codes.view_of(), strokes.view_of(), move p,
+                    1u64, 2u64, 3u64, 1000u64,
+                )
+                assert emitted == 1u64
+            },
+            .None => assert false,
+        }
+        let second = std.mem.take(mut slot)
+        match move second {
+            .None => {},
+            .Some(p) => {
+                discard_key_proof(move p)
+                assert false
+            },
+        }
+        match move slot {
+            .None => {},
+            .Some(p) => {
+                discard_key_proof(move p)
+                assert false
+            },
+        }
+    }
+}
+
+test "guard_bridge_chord_and_hold_timestamps_saturate" {
+    provide { bloody_stoop.HardGuard.Strict } {
+        let strokes: Vec<bloody_stoop.Stroke> = [.Other, .Other]
+        let codes: Vec<u32> = [29u32, 42u32]
+        let g = bridge_guard()
+        let chord_proof = guard_check_key_press(
+            mut g, strokes.view_of(), .None, "", codes.view_of(), 1u64, 2u64, 3u64,
+        )?
+        let chord_client = bridge_key_client()
+        assert ei_emit_chord_guarded(
+            mut chord_client, 7u64, codes.view_of(), strokes.view_of(), move chord_proof,
+            1u64, 2u64, 3u64, std.u64.MAX,
+        ) == 2u64
+
+        let g2 = bridge_guard()
+        let hold_proof = guard_check_key_press(
+            mut g2, strokes.view_of(), .None, "", codes.view_of(), 1u64, 2u64, 4u64,
+        )?
+        let hold_client = bridge_key_client()
+        let held = ei_emit_hold_guarded(
+            mut hold_client, 7u64, codes.view_of(), strokes.view_of(), move hold_proof,
+            1u64, 2u64, 4u64, std.u64.MAX,
+        )
+        assert held.ok
+        assert held.grips == 2u64
+    }
+}
+
+test "guard_bridge_helpers_classify_paste" {
+    let with_paste: Vec<bloody_stoop.Stroke> = [.Char("a"), .Paste]
+    assert strokes_contain_paste(with_paste.view_of())
+    let plain: Vec<bloody_stoop.Stroke> = [.Char("a"), .Enter]
+    assert !strokes_contain_paste(plain.view_of())
+    assert format_hard_guard_block("why") == "Blocked by the hard guard: why. The guard cannot be turned off."
+}

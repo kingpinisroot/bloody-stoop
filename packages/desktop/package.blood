@@ -1,0 +1,23 @@
+Package {
+    name: "bloody_stoop_desktop"
+    entry: "bloody_stoop_desktop.main"
+    ffi: Ffi {
+        symbols: ["bs_*"]
+        linux: Link {
+            c_sources: ["shim/portal.c", "shim/pipewire.c", "shim/xkb.c", "shim/x11.c"]
+            c_flags: [
+                "-I/usr/include/pipewire-0.3",
+                "-I/usr/include/spa-0.2",
+                "-I/usr/include/glib-2.0",
+                "-I/usr/lib/x86_64-linux-gnu/glib-2.0/include",
+            ]
+            libs: ["gio-2.0", "gobject-2.0", "glib-2.0", "pipewire-0.3", "xkbcommon", "X11", "Xext", "Xrandr"]
+        }
+    }
+    caps: [.Stdio, .Fs, .Env, .Clock, .Process, .Net]
+    deps: [
+        Dep { name: "bloody_stoop", source: .Path { path: "../.." }, caps: [.Stdio] }
+        Dep { name: "image", source: .Blood }
+    ]
+    test_caps: [.Stdio, .Fs, .Env, .Clock, .Process, .Net]
+}

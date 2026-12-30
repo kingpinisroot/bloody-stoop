@@ -1,0 +1,48 @@
+namespace bloody_stoop_desktop
+
+// CLI entry for bloody-stoop-desktop:
+//   bloody-stoop-desktop            (or `daemon`) — GNOME Wayland daemon on $XDG_RUNTIME_DIR/bloody-stoopd/daemon.sock
+//   bloody-stoop-desktop orb        — blood-red X11 floating orb + click marker subprocess
+//   bloody-stoop-desktop --help|-h
+//   bloody-stoop-desktop --version|-V
+
+priv fn print_usage() -> bool needs { std.sys.Stdio } {
+    let written = try std.sys.Stdio.write_out(str_bytes(
+        "bloody-stoop-desktop $DAEMON_VERSION\nUsage: bloody-stoop-desktop [daemon | orb | --help | --version]\n",
+    ).view_of())
+    written is .Ok
+}
+
+pub fn main() -> u8 needs {
+    std.sys.Stdio,
+    std.sys.Env,
+    std.sys.Signals,
+    bloody_stoop.HardGuard,
+} {
+    let args = std.os.args()
+    let mode = if args.is_empty() { "daemon" } else { args[0] }
+
+    if mode == "-h" || mode == "--help" {
+        return if print_usage() { 0u8 } else { 1u8 }
+    }
+    if mode == "-V" || mode == "--version" {
+        let written = try std.sys.Stdio.write_out(str_bytes("bloody-stoop-desktop $DAEMON_VERSION\n").view_of())
+        return if written is .Ok { 0u8 } else { 1u8 }
+    }
+
+    provide { DesktopShim } {
+        provide { DesktopBackend.Live } {
+            if mode == "orb" {
+                return run_orb_subprocess()
+            }
+            if mode == "daemon" {
+                let runtime_dir = std.sys.Env.var_non_empty("XDG_RUNTIME_DIR") ?? "/tmp"
+                let home = std.sys.Env.var_non_empty("HOME") ?? "/tmp"
+                return run_daemon_server(runtime_dir, home)
+            }
+        }
+    }
+
+    let _ = std.sys.Stdio.eprintln("Unknown command: $mode. Run \"bloody-stoop-desktop --help\" for all options.")
+    1u8
+}

@@ -1,0 +1,443 @@
+namespace bloody_stoop_desktop
+
+// Pointer/drag/scroll/keyboard timings, Holding tracker with reverse-order release,
+// 30 s monotonic generation failsafe, sealed close, lift/press_again, and cutoff cleanup.
+
+pub const INPUT_HOLD_MS: u64 = 20u64
+pub const DOUBLE_CLICK_GAP_MS: u64 = 60u64
+pub const DRAG_STEP_MS: u64 = 8u64
+pub const DRAG_MIN_STEPS: u32 = 12u32
+pub const DRAG_MAX_STEPS: u32 = 40u32
+pub const DRAG_DWELL_MS: u64 = 80u64
+pub const CHORD_GAP_MS: u64 = 8u64
+pub const SCROLL_GAP_MS: u64 = 12u64
+pub const SCROLL_NOTCH: i32 = 120
+pub const MAX_SCROLL_CLICKS: i32 = 50
+pub const LONGEST_HOLD_MS: u64 = 30_000u64
+
+pub const BTN_LEFT: u32 = 0x110u32
+pub const BTN_RIGHT: u32 = 0x111u32
+pub const BTN_MIDDLE: u32 = 0x112u32
+
+@derive(Copy, Eq, Show)
+pub enum MouseButton {
+    Left,
+    Right,
+    Middle,
+}
+
+pub fn button_evdev_code(b: MouseButton) -> u32 {
+    match b {
+        .Left => BTN_LEFT,
+        .Right => BTN_RIGHT,
+        .Middle => BTN_MIDDLE,
+    }
+}
+
+pub fn button_display_name(b: MouseButton) -> str {
+    match b {
+        .Left => "left button",
+        .Right => "right button",
+        .Middle => "middle button",
+    }
+}
+
+pub fn parse_mouse_button(s: str) -> Option<MouseButton> {
+    if s == "left" { return .Some(.Left) }
+    if s == "right" { return .Some(.Right) }
+    if s == "middle" { return .Some(.Middle) }
+    .None
+}
+
+pub fn drag_step_count(dx: f64, dy: f64) -> u32 {
+    let dist = std.f64.hypot(dx, dy)
+    let raw = dist / 20.0
+    let clamped = if raw < 12.0 { 12.0 } else if raw > 40.0 { 40.0 } else { raw }
+    std.f64.round(clamped).to_u32()
+}
+
+// Clamps fractional spot [0, 1) into area pixel [0, size - 1] (Mutter drops exact right/bottom edge).
+pub fn spot_to_area_coords(area: EiRegion, fx: f64, fy: f64) -> (f32, f32) {
+    let w = if area.width > 0u32 { area.width.to_f64() } else { 1.0 }
+    let h = if area.height > 0u32 { area.height.to_f64() } else { 1.0 }
+    let max_x = if w >= 1.0 { w - 1.0 } else { 0.0 }
+    let max_y = if h >= 1.0 { h - 1.0 } else { 0.0 }
+    let lx = fx * w
+    let ly = fy * h
+    let cx = if lx < 0.0 { 0.0 } else if lx > max_x { max_x } else { lx }
+    let cy = if ly < 0.0 { 0.0 } else if ly > max_y { max_y } else { ly }
+    ((area.x.to_f64() + cx).to_f32(), (area.y.to_f64() + cy).to_f32())
+}
+
+@derive(Eq, Show)
+pub enum InputError {
+    BadParam(str),
+    SessionClosing,
+    AlreadyHeld(str),
+    NotHoldable(str),
+    HeldButtonBlocksLift(str),
+    Cancelled,
+    DeviceMissing(str),
+}
+
+@derive(Copy, Eq, Show)
+pub enum HeldKind {
+    Key,
+    Button,
+}
+
+pub struct HeldEntry {
+    pub kind: HeldKind,
+    pub code: u32,
+    pub name: str,
+    pub dev_id: u64,
+    pub grip_acquired: bool = false,
+}
+
+pub fn clone_held_entry(entry: HeldEntry) -> HeldEntry {
+    HeldEntry {
+        kind: entry.kind,
+        code: entry.code,
+        name: entry.name.clone(),
+        dev_id: entry.dev_id,
+        grip_acquired: entry.grip_acquired,
+    }
+}
+
+pub struct Holding {
+    pub entries: Vec<HeldEntry>,
+    pub closed: bool,
+    pub generation: u64,
+    pub deadline_ms: u64,
+}
+
+pub fn holding_new() -> Holding {
+    Holding {
+        entries: [],
+        closed: false,
+        generation: 0u64,
+        deadline_ms: 0u64,
+    }
+}
+
+pub fn holding_is_empty(h: Holding) -> bool {
+    h.entries.is_empty()
+}
+
+pub fn holding_names(h: Holding) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0u64..h.entries.len() {
+        out.push(h.entries[i].name.clone())
+    }
+    out
+}
+
+pub fn holding_key_codes(h: Holding) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in 0u64..h.entries.len() {
+        if h.entries[i].kind is .Key {
+            out.push(h.entries[i].code)
+        }
+    }
+    out
+}
+
+pub fn holding_mark_grips(mut h: Holding, dev_id: u64, acquired: bool) {
+    for i in 0u64..h.entries.len() {
+        if h.entries[i].dev_id == dev_id {
+            h.entries[i].grip_acquired = acquired
+        }
+    }
+}
+
+pub fn holding_has_button(h: Holding, button_code: u32) -> bool {
+    for i in 0u64..h.entries.len() {
+        if h.entries[i].kind is .Button && h.entries[i].code == button_code {
+            return true
+        }
+    }
+    false
+}
+
+pub fn holding_has_any_button(h: Holding) -> bool {
+    for i in 0u64..h.entries.len() {
+        if h.entries[i].kind is .Button {
+            return true
+        }
+    }
+    false
+}
+
+// Inserts before emission so a half-failed press is still tracked and released.
+pub fn holding_record_hold(
+    mut h: Holding,
+    kind: HeldKind,
+    code: u32,
+    name: str,
+    dev_id: u64,
+    now_ms: u64,
+) -> u64 fails { InputError } {
+    if h.closed {
+        fail .SessionClosing
+    }
+    for i in 0u64..h.entries.len() {
+        if h.entries[i].kind == kind && h.entries[i].code == code {
+            if kind is .Button {
+                fail .AlreadyHeld("$name is already held; release it first")
+            }
+            // Key already held: refresh failsafe deadline without duplicating entry.
+            h.generation += 1u64
+            h.deadline_ms = sat_add_u64(now_ms, LONGEST_HOLD_MS)
+            return h.generation
+        }
+    }
+    h.entries.push(HeldEntry { kind: kind, code: code, name: name.clone(), dev_id: dev_id })
+    h.generation += 1u64
+    h.deadline_ms = sat_add_u64(now_ms, LONGEST_HOLD_MS)
+    h.generation
+}
+
+// Removes a specific held item; returns it if present.
+pub fn holding_take_item(mut h: Holding, kind: HeldKind, code: u32) -> Option<HeldEntry> {
+    let found: Option<u64> = .None
+    for i in 0u64..h.entries.len() {
+        if h.entries[i].kind == kind && h.entries[i].code == code {
+            found = .Some(i)
+            break
+        }
+    }
+    match found {
+        .None => .None,
+        .Some(idx) => {
+            let item = HeldEntry {
+                kind: h.entries[idx].kind,
+                code: h.entries[idx].code,
+                name: h.entries[idx].name.clone(),
+                dev_id: h.entries[idx].dev_id,
+                grip_acquired: h.entries[idx].grip_acquired,
+            }
+            let next: Vec<HeldEntry> = []
+            for i in 0u64..h.entries.len() {
+                if i != idx {
+                    next.push(HeldEntry {
+                        kind: h.entries[i].kind,
+                        code: h.entries[i].code,
+                        name: h.entries[i].name.clone(),
+                        dev_id: h.entries[i].dev_id,
+                        grip_acquired: h.entries[i].grip_acquired,
+                    })
+                }
+            }
+            h.entries = move next
+            .Some(item)
+        },
+    }
+}
+
+// Pops all held entries in REVERSE press order (like fingers lifting).
+pub fn holding_take_all_reverse(mut h: Holding) -> Vec<HeldEntry> {
+    let out: Vec<HeldEntry> = []
+    let i = h.entries.len()
+    while i > 0u64 {
+        i -= 1u64
+        out.push(HeldEntry {
+            kind: h.entries[i].kind,
+            code: h.entries[i].code,
+            name: h.entries[i].name.clone(),
+            dev_id: h.entries[i].dev_id,
+            grip_acquired: h.entries[i].grip_acquired,
+        })
+    }
+    h.entries = []
+    out
+}
+
+// 30 s failsafe check: only expires if expected_gen matches current generation AND now_ms >= deadline_ms.
+// A newer hold bumps generation so an older timer can never release a newer hold.
+pub fn holding_check_failsafe(mut h: Holding, now_ms: u64, expected_gen: u64) -> Vec<HeldEntry> {
+    if h.entries.is_empty() {
+        return []
+    }
+    if expected_gen != h.generation || now_ms < h.deadline_ms {
+        return []
+    }
+    holding_take_all_reverse(mut h)
+}
+
+// Seals the tracker (session closing) and returns everything held in reverse order for immediate release.
+pub fn holding_close_and_drain(mut h: Holding) -> Vec<HeldEntry> {
+    h.closed = true
+    holding_take_all_reverse(mut h)
+}
+
+// Approval lift: releases all keys in reverse order and returns them in ORIGINAL order for press_again.
+// If any mouse button is held, releases everything and fails (a button cannot be re-pressed safely).
+pub fn holding_lift(mut h: Holding) -> (Vec<HeldEntry>, Vec<HeldEntry>) fails { InputError } {
+    if holding_has_any_button(h) {
+        let _ = holding_take_all_reverse(mut h)
+        fail .HeldButtonBlocksLift("a mouse button is held; everything that was held is released")
+    }
+    let original: Vec<HeldEntry> = []
+    for i in 0u64..h.entries.len() {
+        original.push(HeldEntry {
+            kind: h.entries[i].kind,
+            code: h.entries[i].code,
+            name: h.entries[i].name.clone(),
+            dev_id: h.entries[i].dev_id,
+            grip_acquired: h.entries[i].grip_acquired,
+        })
+    }
+    let reverse_release = holding_take_all_reverse(mut h)
+    (reverse_release, original)
+}
+
+// Re-presses keys lifted for approval; refuses if tracker was closed during the question.
+pub fn holding_press_again(
+    mut h: Holding,
+    saved: [HeldEntry],
+    now_ms: u64,
+) fails { InputError } {
+    if h.closed {
+        fail .SessionClosing
+    }
+    for i in 0u64..saved.len() {
+        if saved[i].kind is .Button {
+            fail .HeldButtonBlocksLift("cannot re-press a mouse button")
+        }
+        let _ = holding_record_hold(mut h, .Key, saved[i].code, saved[i].name.clone(), saved[i].dev_id, now_ms)?
+    }
+}
+
+// Step-traceable action events for deterministic cutoff testing + EI emission.
+@derive(Copy, Eq, Show)
+pub enum InputActionEvent {
+    Move(f32, f32),
+    ButtonDown(u32),
+    ButtonUp(u32),
+    KeyDown(u32),
+    KeyUp(u32),
+    Scroll(i32, i32),
+}
+
+// Returns false when the release could not be emitted; grip cleanup still runs.
+pub fn ei_release_entry(mut ei: EiClient, entry: HeldEntry, now_us: u64) -> bool {
+    let emitted = match entry.kind {
+        .Button => ei_emit_button(mut ei, entry.dev_id, entry.code, false, now_us),
+        .Key => ei_emit_key_release(mut ei, entry.dev_id, entry.code, now_us),
+    }
+    if entry.grip_acquired {
+        ei_grip_release(mut ei, entry.dev_id)
+    }
+    emitted
+}
+
+pub fn ei_release_entries(mut ei: EiClient, entries: [HeldEntry], now_us: u64) -> u64 {
+    let failures: u64 = 0
+    for i in 0u64..entries.len() {
+        if !ei_release_entry(mut ei, HeldEntry {
+            kind: entries[i].kind,
+            code: entries[i].code,
+            name: entries[i].name.clone(),
+            dev_id: entries[i].dev_id,
+            grip_acquired: entries[i].grip_acquired,
+        }, now_us) {
+            failures += 1u64
+        }
+    }
+    failures
+}
+
+// Simulates a timed drag from (x0, y0) to (x1, y1) with optional cutoff at cutoff_ms.
+// Guarantees that on cutoff at ANY millisecond, every pressed button/modifier is released in reverse order.
+// Test-only simulator: private by design, visible to input_tests.blood.
+priv fn run_drag_with_cutoff(
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+    button: MouseButton,
+    mod_codes: [u32],
+    cutoff_ms: Option<u64>,
+) -> (Vec<InputActionEvent>, bool) {
+    let events: Vec<InputActionEvent> = []
+    let elapsed: u64 = 0
+    let pressed_mods: Vec<u32> = []
+    let button_down = false
+    let bcode = button_evdev_code(button)
+
+    let cut = match cutoff_ms {
+        .Some(c) => c,
+        .None => std.u64.MAX,
+    }
+
+    let cancelled = false
+
+    // Step 1: move to start
+    if elapsed >= cut {
+        cancelled = true
+    } else {
+        events.push(.Move(x0.to_f32(), y0.to_f32()))
+        elapsed += INPUT_HOLD_MS
+    }
+
+    // Step 2: press modifiers (8ms apart)
+    if !cancelled {
+        for i in 0u64..mod_codes.len() {
+            if elapsed >= cut {
+                cancelled = true
+                break
+            }
+            events.push(.KeyDown(mod_codes[i]))
+            pressed_mods.push(mod_codes[i])
+            elapsed += CHORD_GAP_MS
+        }
+    }
+
+    // Step 3: button down + 40ms (HOLD*2)
+    if !cancelled {
+        if elapsed >= cut {
+            cancelled = true
+        } else {
+            events.push(.ButtonDown(bcode))
+            button_down = true
+            elapsed += INPUT_HOLD_MS * 2u64
+        }
+    }
+
+    // Step 4: glide in clamp(dist/20, 12..=40) steps of 8ms
+    if !cancelled {
+        let steps = drag_step_count(x1 - x0, y1 - y0)
+        for s in 1u32..=steps {
+            if elapsed >= cut {
+                cancelled = true
+                break
+            }
+            let t = s.to_f64() / steps.to_f64()
+            let gx = x0 + (x1 - x0) * t
+            let gy = y0 + (y1 - y0) * t
+            events.push(.Move(gx.to_f32(), gy.to_f32()))
+            elapsed += DRAG_STEP_MS
+        }
+    }
+
+    // Step 5: dwell 80ms at target
+    if !cancelled {
+        if elapsed >= cut {
+            cancelled = true
+        } else {
+            elapsed += DRAG_DWELL_MS
+        }
+    }
+
+    // Always unwind button then modifiers in reverse order (drop semantics!).
+    if button_down {
+        events.push(.ButtonUp(bcode))
+    }
+    let m = pressed_mods.len()
+    while m > 0u64 {
+        m -= 1u64
+        events.push(.KeyUp(pressed_mods[m]))
+    }
+
+    (events, cancelled)
+}

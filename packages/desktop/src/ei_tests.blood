@@ -1,0 +1,724 @@
+namespace bloody_stoop_desktop
+
+// Gate 7 offline tests: EI wire framing (ETAPPE2_DESKTOP_TABLES.md §1),
+// sender handshake sequence, seat/device bring-up, region binding,
+// emulation refcount, and monotonic frame timestamps. No GNOME required.
+
+priv fn drain_outbox(mut c: EiClient) -> Vec<EiRawMsg> fails { EiError } {
+    let out = ei_client_take_outbox(mut c)
+    let dec = ei_decoder_new()
+    ei_decoder_feed(mut dec, out.view_of())
+    let msgs: Vec<EiRawMsg> = []
+    while true {
+        let nxt = ei_decoder_next(mut dec)?
+        match move nxt {
+            .None => break,
+            .Some(m) => msgs.push(move m),
+        }
+    }
+    msgs
+}
+
+priv fn payload_u32(msg: EiRawMsg) -> u32 fails { EiError } {
+    let pos: u64 = 0
+    let v = ei_read_u32(msg.payload.view_of(), mut pos)?
+    if pos != msg.payload.len() {
+        fail .MessageLength
+    }
+    v
+}
+
+priv fn payload_u64(msg: EiRawMsg) -> u64 fails { EiError } {
+    let pos: u64 = 0
+    let v = ei_read_u64(msg.payload.view_of(), mut pos)?
+    if pos != msg.payload.len() {
+        fail .MessageLength
+    }
+    v
+}
+
+priv fn fixture_device(id: u64) -> EiDeviceState {
+    EiDeviceState {
+        id: id,
+        name: "test",
+        device_type: 2u32,
+        resumed: true,
+        retired: false,
+        emulating_refs: 0u32,
+        pointer_abs_id: 101u64,
+        button_id: 102u64,
+        scroll_id: 103u64,
+        keyboard_id: 104u64,
+        regions: [],
+        pending_mapping_id: .None,
+        keymap_fd: -1,
+        keymap_size: 0u32,
+    }
+}
+
+priv fn fixture_region(mid: Option<str>) -> EiRegion {
+    EiRegion {
+        x: 0u32,
+        y: 0u32,
+        width: 1920u32,
+        height: 1080u32,
+        scale: 1.0f32,
+        mapping_id: mid.clone(),
+    }
+}
+
+test "ei_header_is_16_bytes_native_endian" {
+    let payload: Vec<u8> = [9u8, 8u8]
+    let msg = ei_encode_msg(0x0102030405060708u64, 0x0a0b0c0du32, payload.view_of())
+    assert msg.len() == 18u64
+    assert msg[0] == 0x08u8
+    assert msg[7] == 0x01u8
+    // length = 18 total including header
+    assert msg[8] == 18u8
+    assert msg[9] == 0u8
+    assert msg[10] == 0u8
+    assert msg[11] == 0u8
+    // opcode little-endian
+    assert msg[12] == 0x0du8
+    assert msg[13] == 0x0cu8
+    assert msg[14] == 0x0bu8
+    assert msg[15] == 0x0au8
+    assert msg[16] == 9u8
+    assert msg[17] == 8u8
+}
+
+test "ei_string_arg_padding_roundtrip" {
+    // "ab": len field 3 (incl NUL), bytes, then 1 pad byte to 4.
+    let out: Vec<u8> = []
+    ei_push_str(mut out, .Some("ab"))
+    assert out.len() == 8u64
+    assert out[0] == 3u8
+    assert out[4] == 97u8
+    assert out[5] == 98u8
+    assert out[6] == 0u8
+    assert out[7] == 0u8
+    let pos: u64 = 0
+    let back = ei_read_opt_str(out.view_of(), mut pos)?
+    assert pos == 8u64
+    match back {
+        .Some(s) => assert s == "ab",
+        .None => assert false,
+    }
+
+    // Null string is a single zero u32.
+    let nul: Vec<u8> = []
+    ei_push_str(mut nul, .None)
+    assert nul.len() == 4u64
+    let p2: u64 = 0
+    assert (ei_read_opt_str(nul.view_of(), mut p2)?) is .None
+
+    // Empty string round-trips as Some("").
+    let emp: Vec<u8> = []
+    ei_push_str(mut emp, .Some(""))
+    let p3: u64 = 0
+    match ei_read_opt_str(emp.view_of(), mut p3)? {
+        .Some(s) => assert s == "",
+        .None => assert false,
+    }
+
+    // Non-nullable read over null fails closed.
+    let p4: u64 = 0
+    match try ei_read_str(nul.view_of(), mut p4) {
+        .Err(.InvalidNull) => {},
+        _ => assert false,
+    }
+}
+
+test "ei_string_rejects_missing_nul_bad_utf8_and_short_buffer" {
+    // Missing NUL terminator.
+    let bad: Vec<u8> = [2u8, 0u8, 0u8, 0u8, 65u8, 66u8, 0u8, 0u8]
+    let p0: u64 = 0
+    let r0 = try ei_read_opt_str(bad.view_of(), mut p0)
+    assert r0 is .Err(.Protocol(_))
+
+    // Invalid UTF-8 payload.
+    let badu: Vec<u8> = [2u8, 0u8, 0u8, 0u8, 0xffu8, 0u8, 0u8, 0u8]
+    let p1: u64 = 0
+    let r1 = try ei_read_opt_str(badu.view_of(), mut p1)
+    assert r1 is .Err(.BadUtf8)
+
+    // Truncated mid-string.
+    let short: Vec<u8> = [9u8, 0u8, 0u8, 0u8, 65u8]
+    let p2: u64 = 0
+    let r2 = try ei_read_opt_str(short.view_of(), mut p2)
+    assert r2 is .Err(.EndOfMessage)
+}
+
+test "ei_scalar_roundtrips_cover_signed_and_float" {
+    let out: Vec<u8> = []
+    ei_push_u32(mut out, 0xdeadbeefu32)
+    ei_push_i32(mut out, -120)
+    ei_push_u64(mut out, 0xff00_0000_0000_0001u64)
+    ei_push_f32(mut out, 1920.0f32)
+    let pos: u64 = 0
+    assert ei_read_u32(out.view_of(), mut pos)? == 0xdeadbeefu32
+    assert ei_read_i32(out.view_of(), mut pos)? == -120
+    assert ei_read_u64(out.view_of(), mut pos)? == 0xff00_0000_0000_0001u64
+    assert ei_read_f32(out.view_of(), mut pos)? == 1920.0f32
+    assert pos == out.len()
+}
+
+test "ei_decoder_handles_partial_and_pipelined_delivery" {
+    let p: Vec<u8> = []
+    ei_push_u32(mut p, 7u32)
+    let m1 = ei_encode_msg(3u64, 9u32, p.view_of())
+    let m2 = ei_encode_msg(4u64, 10u32, p.view_of())
+
+    // Short header: no message, no error.
+    let dec = ei_decoder_new()
+    ei_decoder_feed(mut dec, m1.view_of()[0u64..10u64])
+    assert (ei_decoder_next(mut dec)?) is .None
+
+    // Rest of m1 plus all of m2 pipelined.
+    ei_decoder_feed(mut dec, m1.view_of()[10u64..m1.len()])
+    ei_decoder_feed(mut dec, m2.view_of())
+    let first = ei_decoder_next(mut dec)?
+    match first {
+        .Some(m) => {
+            assert m.object_id == 3u64
+            assert m.opcode == 9u32
+            assert payload_u32(m)? == 7u32
+        },
+        .None => assert false,
+    }
+    let second = ei_decoder_next(mut dec)?
+    match second {
+        .Some(m) => assert m.object_id == 4u64,
+        .None => assert false,
+    }
+    assert (ei_decoder_next(mut dec)?) is .None
+}
+
+test "ei_decoder_rejects_bad_lengths_fail_closed" {
+    // length < 16.
+    let short: Vec<u8> = []
+    ei_push_u64(mut short, 1u64)
+    ei_push_u32(mut short, 8u32)
+    ei_push_u32(mut short, 0u32)
+    let d0 = ei_decoder_new()
+    ei_decoder_feed(mut d0, short.view_of())
+    let r0 = try ei_decoder_next(mut d0)
+    assert r0 is .Err(.HeaderLength(n)) && n == 8u32
+
+    // length > 1 MiB rejected from header alone.
+    let big: Vec<u8> = []
+    ei_push_u64(mut big, 1u64)
+    ei_push_u32(mut big, 2_000_000u32)
+    ei_push_u32(mut big, 0u32)
+    let d1 = ei_decoder_new()
+    ei_decoder_feed(mut d1, big.view_of())
+    let r1 = try ei_decoder_next(mut d1)
+    assert r1 is .Err(.HeaderLength(_))
+}
+
+test "ei_fd_queue_is_fifo_and_empty_fails_closed" {
+    provide { DesktopShim } {
+    let dec = ei_decoder_new()
+    match try ei_decoder_pop_fd(mut dec) {
+        .Err(.NoFd) => {},
+        _ => assert false,
+    }
+    ei_decoder_feed_fd(mut dec, 11)?
+    ei_decoder_feed_fd(mut dec, 22)?
+    assert ei_decoder_pop_fd(mut dec)? == 11
+    assert ei_decoder_pop_fd(mut dec)? == 22
+    match try ei_decoder_pop_fd(mut dec) {
+        .Err(.NoFd) => {},
+        _ => assert false,
+    }
+    }
+}
+
+test "ei_handshake_sender_completes_and_binds_caps" {
+    provide { DesktopShim } {
+    let c = ei_client_new("bloody-test")
+    // Server announces handshake version 1 on object 0.
+    let p: Vec<u8> = []
+    ei_push_u32(mut p, 1u32)
+    let ev = ei_encode_msg(EI_HANDSHAKE_ID, EI_HS_EV_VERSION, p.view_of())
+    assert ei_client_feed(mut c, ev.view_of())? == 1u64
+
+    let msgs = drain_outbox(mut c)?
+    // version, name, context_type, 12x interface_version, finish.
+    assert msgs.len() == 16u64
+    let want_ops: Vec<u32> = [0u32, 3u32, 2u32, 4u32, 4u32, 4u32, 4u32, 4u32, 4u32, 4u32, 4u32, 4u32, 4u32, 4u32, 4u32, 1u32]
+    for i in 0u64..16u64 {
+        assert msgs[i].object_id == EI_HANDSHAKE_ID
+        assert msgs[i].opcode == want_ops[i]
+    }
+    assert payload_u32(msgs[0])? == 1u32
+    let np: u64 = 0
+    assert ei_read_str(msgs[1].payload.view_of(), mut np)? == "bloody-test"
+    // Sender context type = 2 (never Receiver = 1).
+    assert payload_u32(msgs[2])? == EI_CONTEXT_SENDER
+
+    let want_names: Vec<str> = [
+        "ei_connection", "ei_callback", "ei_pingpong", "ei_seat",
+        "ei_device", "ei_pointer", "ei_pointer_absolute", "ei_scroll",
+        "ei_button", "ei_keyboard", "ei_touchscreen", "ei_text",
+    ]
+    let want_vers: Vec<u32> = [1u32, 1u32, 1u32, 2u32, 3u32, 1u32, 1u32, 1u32, 1u32, 1u32, 2u32, 1u32]
+    for i in 0u64..12u64 {
+        let ip: u64 = 0
+        let iname = ei_read_str(msgs[3u64 + i].payload.view_of(), mut ip)?
+        let iver = ei_read_u32(msgs[3u64 + i].payload.view_of(), mut ip)?
+        assert iname == want_names[i]
+        assert iver == want_vers[i]
+    }
+    assert msgs[15].payload.is_empty()
+
+    // Connection event completes the handshake.
+    let cp: Vec<u8> = []
+    ei_push_u32(mut cp, 42u32)
+    ei_push_u64(mut cp, EI_PEER_ID_START)
+    ei_push_u32(mut cp, 1u32)
+    let cev = ei_encode_msg(EI_HANDSHAKE_ID, EI_HS_EV_CONNECTION, cp.view_of())
+    assert ei_client_feed(mut c, cev.view_of())? == 1u64
+    assert c.handshake_done
+    assert c.connection_id == EI_PEER_ID_START
+    assert c.serial == 42u32
+    }
+}
+
+test "ei_handshake_survives_byte_at_a_time_delivery" {
+    provide { DesktopShim } {
+    // Regression for the oracle stall note (input.rs:672-673): partial packets
+    // must never wedge the handshake.
+    let c = ei_client_new("bytewise")
+    let p: Vec<u8> = []
+    ei_push_u32(mut p, 1u32)
+    let ev = ei_encode_msg(EI_HANDSHAKE_ID, EI_HS_EV_VERSION, p.view_of())
+    let total: u64 = 0
+    for i in 0u64..ev.len() {
+        total += ei_client_feed(mut c, ev.view_of()[i..i + 1u64])?
+    }
+    assert total == 1u64
+    let msgs = drain_outbox(mut c)?
+    assert msgs.len() == 16u64
+    }
+}
+
+test "ei_trailing_bytes_after_event_fail_closed" {
+    provide { DesktopShim } {
+    let c = ei_client_new("trailing")
+    let p: Vec<u8> = []
+    ei_push_u32(mut p, 1u32)
+    ei_push_u32(mut p, 0xdeadbeefu32)
+    let ev = ei_encode_msg(EI_HANDSHAKE_ID, EI_HS_EV_VERSION, p.view_of())
+    let fed = try ei_client_feed(mut c, ev.view_of())
+    assert fed is .Err(.MessageLength)
+    }
+}
+
+test "ei_seat_done_binds_exactly_wanted_caps" {
+    provide { DesktopShim } {
+    let c = ei_client_new("seatcaps")
+    let cp: Vec<u8> = []
+    ei_push_u32(mut cp, 1u32)
+    ei_push_u64(mut cp, EI_PEER_ID_START)
+    ei_push_u32(mut cp, 1u32)
+    let _ = ei_client_feed(mut c, ei_encode_msg(EI_HANDSHAKE_ID, EI_HS_EV_CONNECTION, cp.view_of()).view_of())?
+    let _ = ei_client_take_outbox(mut c)
+
+    // Server sends seat on the connection object.
+    let seat_id = EI_PEER_ID_START + 1u64
+    let sp: Vec<u8> = []
+    ei_push_u64(mut sp, seat_id)
+    ei_push_u32(mut sp, 2u32)
+    let _ = ei_client_feed(mut c, ei_encode_msg(EI_PEER_ID_START, EI_CONN_EV_SEAT, sp.view_of()).view_of())?
+    assert c.seat_id == seat_id
+
+    // Capability events with peer-chosen masks, incl. one unwanted (touch).
+    let ifaces: Vec<str> = ["ei_pointer_absolute", "ei_button", "ei_scroll", "ei_keyboard", "ei_touchscreen"]
+    let masks: Vec<u64> = [16u64, 32u64, 64u64, 128u64, 256u64]
+    for i in 0u64..5u64 {
+        let cap: Vec<u8> = []
+        ei_push_u64(mut cap, masks[i])
+        ei_push_str(mut cap, .Some(ifaces[i].clone()))
+        let _ = ei_client_feed(mut c, ei_encode_msg(seat_id, EI_SEAT_EV_CAPABILITY, cap.view_of()).view_of())?
+    }
+    // done -> bind request with OR of wanted peer masks only.
+    let empty: Vec<u8> = []
+    let _ = ei_client_feed(mut c, ei_encode_msg(seat_id, EI_SEAT_EV_DONE, empty.view_of()).view_of())?
+    assert c.bound_logical_caps == EI_WANTED_CAPS
+    assert c.bound_cap_mask == (16u64 | 32u64 | 64u64 | 128u64)
+    let msgs = drain_outbox(mut c)?
+    assert msgs.len() == 1u64
+    assert msgs[0].object_id == seat_id
+    assert msgs[0].opcode == EI_SEAT_REQ_BIND
+    assert payload_u64(msgs[0])? == (16u64 | 32u64 | 64u64 | 128u64)
+    }
+}
+
+test "ei_device_bringup_sets_active_and_retires_replaced" {
+    provide { DesktopShim } {
+    let c = ei_client_new("devbringup")
+    let cp: Vec<u8> = []
+    ei_push_u32(mut cp, 1u32)
+    ei_push_u64(mut cp, EI_PEER_ID_START)
+    ei_push_u32(mut cp, 1u32)
+    let _ = ei_client_feed(mut c, ei_encode_msg(EI_HANDSHAKE_ID, EI_HS_EV_CONNECTION, cp.view_of()).view_of())?
+    let seat_id = EI_PEER_ID_START + 1u64
+    let sp: Vec<u8> = []
+    ei_push_u64(mut sp, seat_id)
+    ei_push_u32(mut sp, 2u32)
+    let _ = ei_client_feed(mut c, ei_encode_msg(EI_PEER_ID_START, EI_CONN_EV_SEAT, sp.view_of()).view_of())?
+
+    // Device 10 with pointer-absolute interface + region, then resumed.
+    let dev10 = EI_PEER_ID_START + 10u64
+    let dp: Vec<u8> = []
+    ei_push_u64(mut dp, dev10)
+    ei_push_u32(mut dp, 3u32)
+    let _ = ei_client_feed(mut c, ei_encode_msg(seat_id, EI_SEAT_EV_DEVICE, dp.view_of()).view_of())?
+    let ip: Vec<u8> = []
+    ei_push_u64(mut ip, dev10 + 100u64)
+    ei_push_str(mut ip, .Some("ei_pointer_absolute"))
+    ei_push_u32(mut ip, 1u32)
+    let _ = ei_client_feed(mut c, ei_encode_msg(dev10, EI_DEV_EV_INTERFACE, ip.view_of()).view_of())?
+    let mp: Vec<u8> = []
+    ei_push_str(mut mp, .Some("WL-1"))
+    let _ = ei_client_feed(mut c, ei_encode_msg(dev10, EI_DEV_EV_REGION_MAPPING_ID, mp.view_of()).view_of())?
+    let rp: Vec<u8> = []
+    ei_push_u32(mut rp, 0u32)
+    ei_push_u32(mut rp, 0u32)
+    ei_push_u32(mut rp, 1920u32)
+    ei_push_u32(mut rp, 1080u32)
+    ei_push_f32(mut rp, 1.0f32)
+    let _ = ei_client_feed(mut c, ei_encode_msg(dev10, EI_DEV_EV_REGION, rp.view_of()).view_of())?
+    let resumed: Vec<u8> = []
+    ei_push_u32(mut resumed, 9u32)
+    let _ = ei_client_feed(mut c, ei_encode_msg(dev10, EI_DEV_EV_RESUMED, resumed.view_of()).view_of())?
+    assert c.active_pointer_dev == dev10
+    assert c.devices.len() == 1u64
+    assert c.devices[0].regions.len() == 1u64
+    assert c.devices[0].regions[0].width == 1920u32
+    match c.devices[0].regions[0].mapping_id {
+        .Some(m) => assert m == "WL-1",
+        .None => assert false,
+    }
+
+    // A second pointer device retires the first (layout-switch semantics).
+    let dev11 = EI_PEER_ID_START + 11u64
+    let dp2: Vec<u8> = []
+    ei_push_u64(mut dp2, dev11)
+    ei_push_u32(mut dp2, 3u32)
+    let _ = ei_client_feed(mut c, ei_encode_msg(seat_id, EI_SEAT_EV_DEVICE, dp2.view_of()).view_of())?
+    let ip2: Vec<u8> = []
+    ei_push_u64(mut ip2, dev11 + 100u64)
+    ei_push_str(mut ip2, .Some("ei_pointer_absolute"))
+    ei_push_u32(mut ip2, 1u32)
+    let _ = ei_client_feed(mut c, ei_encode_msg(dev11, EI_DEV_EV_INTERFACE, ip2.view_of()).view_of())?
+    let resumed2: Vec<u8> = []
+    ei_push_u32(mut resumed2, 10u32)
+    let _ = ei_client_feed(mut c, ei_encode_msg(dev11, EI_DEV_EV_RESUMED, resumed2.view_of()).view_of())?
+    assert c.active_pointer_dev == dev11
+    assert c.devices[0].retired
+    assert !c.devices[1].retired
+    // Pausing the active device clears it.
+    let paused: Vec<u8> = []
+    ei_push_u32(mut paused, 11u32)
+    let _ = ei_client_feed(mut c, ei_encode_msg(dev11, EI_DEV_EV_PAUSED, paused.view_of()).view_of())?
+    assert c.active_pointer_dev == 0u64
+    assert ei_device_is_retired(c, dev11)
+    }
+}
+
+test "ei_keyboard_modifiers_track_layout_group" {
+    provide { DesktopShim } {
+    let c = ei_client_new("kbdgroup")
+    let cp: Vec<u8> = []
+    ei_push_u32(mut cp, 1u32)
+    ei_push_u64(mut cp, EI_PEER_ID_START)
+    ei_push_u32(mut cp, 1u32)
+    let _ = ei_client_feed(mut c, ei_encode_msg(EI_HANDSHAKE_ID, EI_HS_EV_CONNECTION, cp.view_of()).view_of())?
+    let seat_id = EI_PEER_ID_START + 1u64
+    let sp: Vec<u8> = []
+    ei_push_u64(mut sp, seat_id)
+    ei_push_u32(mut sp, 2u32)
+    let _ = ei_client_feed(mut c, ei_encode_msg(EI_PEER_ID_START, EI_CONN_EV_SEAT, sp.view_of()).view_of())?
+    let dev = EI_PEER_ID_START + 20u64
+    let dp: Vec<u8> = []
+    ei_push_u64(mut dp, dev)
+    ei_push_u32(mut dp, 3u32)
+    let _ = ei_client_feed(mut c, ei_encode_msg(seat_id, EI_SEAT_EV_DEVICE, dp.view_of()).view_of())?
+    let kbd = dev + 100u64
+    let ip: Vec<u8> = []
+    ei_push_u64(mut ip, kbd)
+    ei_push_str(mut ip, .Some("ei_keyboard"))
+    ei_push_u32(mut ip, 1u32)
+    let _ = ei_client_feed(mut c, ei_encode_msg(dev, EI_DEV_EV_INTERFACE, ip.view_of()).view_of())?
+
+    // Keymap event consumes one queued FD.
+    ei_client_feed_fd(mut c, 99)?
+    let kp: Vec<u8> = []
+    ei_push_u32(mut kp, 1u32)
+    ei_push_u32(mut kp, 4096u32)
+    let _ = ei_client_feed(mut c, ei_encode_msg(kbd, EI_KBD_EV_KEYMAP, kp.view_of()).view_of())?
+    assert c.devices[0].keymap_fd == 99
+    assert c.devices[0].keymap_size == 4096u32
+
+    // Modifiers event sets the layout group.
+    let mp: Vec<u8> = []
+    ei_push_u32(mut mp, 5u32)
+    ei_push_u32(mut mp, 0u32)
+    ei_push_u32(mut mp, 0u32)
+    ei_push_u32(mut mp, 0u32)
+    ei_push_u32(mut mp, 2u32)
+    let _ = ei_client_feed(mut c, ei_encode_msg(kbd, EI_KBD_EV_MODIFIERS, mp.view_of()).view_of())?
+    assert c.layout_group == 2u32
+    }
+}
+
+test "ei_regions_bind_strict_or_fail" {
+    let streams: Vec<EiStreamSpec> = [
+        EiStreamSpec { node: 1u32, mapping_id: .Some("WL-1") },
+    ]
+    let regions: Vec<EiRegion> = [
+        EiRegion {
+            x: 5u32, y: 6u32, width: 800u32, height: 600u32,
+            scale: 1.0f32, mapping_id: .Some("WL-1"),
+        },
+    ]
+    let bound = ei_bind_regions(streams.view_of(), regions.view_of(), true)?
+    assert bound.len() == 1u64
+    assert bound[0].x == 5u32
+    assert bound[0].width == 800u32
+
+    // Strict fails when the stream carries no mapping id.
+    let nostream: Vec<EiStreamSpec> = [EiStreamSpec { node: 1u32, mapping_id: .None }]
+    match try ei_bind_regions(nostream.view_of(), regions.view_of(), true) {
+        .Err(.RegionBind(_)) => {},
+        _ => assert false,
+    }
+
+    // Strict fails when no region matches.
+    let other: Vec<EiRegion> = [fixture_region(.Some("WL-9"))]
+    match try ei_bind_regions(streams.view_of(), other.view_of(), true) {
+        .Err(.RegionBind(_)) => {},
+        _ => assert false,
+    }
+
+    // Non-strict single<->single with missing ids is tolerated (older GNOME).
+    let nonemap: Vec<EiRegion> = [fixture_region(.None)]
+    let loose = ei_bind_regions(nostream.view_of(), nonemap.view_of(), false)?
+    assert loose.len() == 1u64
+    assert loose[0].width == 1920u32
+
+    // Non-strict multi-region without ids still fails.
+    let two: Vec<EiRegion> = [fixture_region(.None), fixture_region(.None)]
+    match try ei_bind_regions(nostream.view_of(), two.view_of(), false) {
+        .Err(.RegionBind(_)) => {},
+        _ => assert false,
+    }
+
+    // Empty streams bind to nothing.
+    let none_s: Vec<EiStreamSpec> = []
+    assert ei_bind_regions(none_s.view_of(), regions.view_of(), true)?.is_empty()
+}
+
+test "ei_frame_timestamps_monotonic_and_emulation_refcount" {
+    let c = ei_client_new("grip")
+    c.devices.push(fixture_device(7u64))
+
+    // Monotonic timestamps never go backwards.
+    assert ei_next_frame_timestamp(mut c, 100u64) == 100u64
+    assert ei_next_frame_timestamp(mut c, 50u64) == 100u64
+    assert ei_next_frame_timestamp(mut c, 200u64) == 200u64
+
+    // Unknown device acquires nothing.
+    assert !ei_grip_acquire(mut c, 999u64)
+    assert ei_client_take_outbox(mut c).is_empty()
+
+    // Two acquires -> one start_emulating; sequence bumps once.
+    assert ei_grip_acquire(mut c, 7u64)
+    assert ei_grip_acquire(mut c, 7u64)
+    assert c.sequence == 1u32
+    let m1 = drain_outbox(mut c)?
+    assert m1.len() == 1u64
+    assert m1[0].object_id == 7u64
+    assert m1[0].opcode == EI_DEV_REQ_START_EMULATING
+
+    // First release keeps emulation; second emits stop_emulating.
+    ei_grip_release(mut c, 7u64)
+    assert ei_client_take_outbox(mut c).is_empty()
+    ei_grip_release(mut c, 7u64)
+    let m2 = drain_outbox(mut c)?
+    assert m2.len() == 1u64
+    assert m2[0].opcode == EI_DEV_REQ_STOP_EMULATING
+
+    // Retired devices refuse grips and emissions.
+    c.devices[0].retired = true
+    assert !ei_grip_acquire(mut c, 7u64)
+    assert !ei_emit_motion_abs(mut c, 7u64, 1.0f32, 2.0f32, 300u64)
+    assert ei_client_take_outbox(mut c).is_empty()
+}
+
+test "ei_pointer_emissions_carry_motion_plus_frame" {
+    let c = ei_client_new("emit")
+    assert !ei_emit_motion_abs(mut c, 77u64, 0.0f32, 0.0f32, 0u64)
+    c.devices.push(fixture_device(7u64))
+
+    assert ei_emit_motion_abs(mut c, 7u64, 10.0f32, 20.0f32, 1000u64)
+    assert ei_emit_button(mut c, 7u64, BTN_LEFT, true, 2000u64)
+    assert ei_emit_scroll_discrete(mut c, 7u64, 0, -120, 3000u64)
+    assert ei_emit_key_release(mut c, 7u64, 30u32, 4000u64)
+    let msgs = drain_outbox(mut c)?
+    // Each emission is its event plus a frame with non-decreasing timestamp.
+    assert msgs.len() == 8u64
+    assert msgs[0].object_id == 101u64
+    assert msgs[0].opcode == EI_PTR_ABS_REQ_MOTION
+    assert msgs[1].opcode == EI_DEV_REQ_FRAME
+    assert msgs[2].object_id == 102u64
+    assert msgs[2].opcode == EI_BUTTON_REQ_BUTTON
+    assert msgs[4].object_id == 103u64
+    assert msgs[4].opcode == EI_SCROLL_REQ_DISCRETE
+    assert msgs[6].object_id == 104u64
+    assert msgs[6].opcode == EI_KBD_REQ_KEY
+    let pos: u64 = 0
+    let t0 = ei_read_u64(msgs[1].payload.view_of()[4u64..12u64], mut pos)?
+    let pos2: u64 = 0
+    let t1 = ei_read_u64(msgs[3].payload.view_of()[4u64..12u64], mut pos2)?
+    assert t0 == 1000u64
+    assert t1 == 2000u64
+}
+
+priv fn assert_fd_open(fd: i32) -> bool needs { DesktopShim } {
+    let duped = DesktopShim.fd_dup_cloexec(fd)
+    if duped >= 0i32 {
+        let _ = DesktopShim.fd_close(duped)
+    }
+    duped >= 0i32
+}
+
+priv fn assert_fd_closed(fd: i32) -> bool needs { DesktopShim } {
+    DesktopShim.fd_dup_cloexec(fd) < 0i32
+}
+
+priv fn keymap_message(size: u32) -> Vec<u8> {
+    let payload: Vec<u8> = []
+    ei_push_u32(mut payload, 1u32)
+    ei_push_u32(mut payload, size)
+    ei_encode_msg(104u64, EI_KBD_EV_KEYMAP, payload.view_of())
+}
+
+test "ei_fd_queue_cap_closes_excess_and_drain_closes_every_fd" {
+    provide { DesktopShim } {
+        let base: i32 = -1
+        let peer: i32 = -1
+        assert DesktopShim.unix_socketpair(1, mut base, mut peer) == 0i32
+        let dec = ei_decoder_new()
+        let fds: Vec<i32> = []
+        for _ in 0u64..EI_MAX_PENDING_FDS {
+            let fd = DesktopShim.fd_dup_cloexec(base)
+            assert fd >= 0i32
+            fds.push(fd)
+            ei_decoder_feed_fd(mut dec, fd)?
+        }
+        let excess = DesktopShim.fd_dup_cloexec(base)
+        assert excess >= 0i32
+        match try ei_decoder_feed_fd(mut dec, excess) {
+            .Err(.Protocol(_)) => {},
+            _ => assert false,
+        }
+        assert assert_fd_closed(excess)
+        assert dec.rx_fds.len() == EI_MAX_PENDING_FDS
+        ei_decoder_close_all_fds(mut dec)
+        for i in 0u64..fds.len() {
+            assert assert_fd_closed(fds[i])
+        }
+        let _ = DesktopShim.fd_close(base)
+        let _ = DesktopShim.fd_close(peer)
+    }
+}
+
+test "ei_unknown_object_and_oversized_keymap_close_pending_fds" {
+    provide { DesktopShim } {
+        let base: i32 = -1
+        let peer: i32 = -1
+        assert DesktopShim.unix_socketpair(1, mut base, mut peer) == 0i32
+
+        let unknown = ei_client_new("unknown")
+        let fd1 = DesktopShim.fd_dup_cloexec(base)
+        assert fd1 >= 0i32
+        ei_client_feed_fd(mut unknown, fd1)?
+        let empty: Vec<u8> = []
+        let bad = ei_encode_msg(999u64, 0u32, empty.view_of())
+        match try ei_client_feed(mut unknown, bad.view_of()) {
+            .Err(.InvalidId(999u64)) => {},
+            _ => assert false,
+        }
+        assert assert_fd_closed(fd1)
+
+        let c = ei_client_new("keymap-bound")
+        c.devices.push(fixture_device(7u64))
+        c.objects.push(EiObjEntry { id: 104u64, kind: .Keyboard, parent_device_id: 7u64 })
+        let fd2 = DesktopShim.fd_dup_cloexec(base)
+        assert fd2 >= 0i32
+        ei_client_feed_fd(mut c, fd2)?
+        let oversized = keymap_message(EI_MAX_KEYMAP_BYTES + 1u32)
+        match try ei_client_feed(mut c, oversized.view_of()) {
+            .Err(.Protocol(_)) => {},
+            _ => assert false,
+        }
+        assert assert_fd_closed(fd2)
+        assert c.dec.rx_fds.is_empty()
+        let _ = DesktopShim.fd_close(base)
+        let _ = DesktopShim.fd_close(peer)
+    }
+}
+
+test "ei_replaced_keymap_fd_is_closed_and_client_close_drains" {
+    provide { DesktopShim } {
+        let base: i32 = -1
+        let peer: i32 = -1
+        assert DesktopShim.unix_socketpair(1, mut base, mut peer) == 0i32
+        let c = ei_client_new("keymap-replace")
+        c.devices.push(fixture_device(7u64))
+        c.objects.push(EiObjEntry { id: 104u64, kind: .Keyboard, parent_device_id: 7u64 })
+
+        let first = DesktopShim.fd_dup_cloexec(base)
+        let second = DesktopShim.fd_dup_cloexec(base)
+        assert first >= 0i32 && second >= 0i32
+        ei_client_feed_fd(mut c, first)?
+        let msg1 = keymap_message(4096u32)
+        let _ = ei_client_feed(mut c, msg1.view_of())?
+        assert c.devices[0].keymap_fd == first
+        ei_client_feed_fd(mut c, second)?
+        let msg2 = keymap_message(4096u32)
+        let _ = ei_client_feed(mut c, msg2.view_of())?
+        assert c.devices[0].keymap_fd == second
+        assert assert_fd_closed(first)
+        assert assert_fd_open(second)
+        ei_client_close_fds(mut c)
+        assert assert_fd_closed(second)
+        assert c.devices[0].keymap_fd == -1i32
+        let _ = DesktopShim.fd_close(base)
+        let _ = DesktopShim.fd_close(peer)
+    }
+}
+
+test "ei_socket_flush_propagates_write_failures" {
+    provide { DesktopShim } {
+        let fd: i32 = -1
+        let peer: i32 = -1
+        assert DesktopShim.unix_socketpair(1, mut fd, mut peer) == 0i32
+        let c = ei_client_new("flush")
+        c.outbox = [1u8, 2u8, 3u8]
+        ei_socket_flush(mut c, fd)?
+        let buf = alloc_zero_vec(3u64)
+        assert DesktopShim.fd_read(peer, mut buf.slice_mut(0u64, 3u64)) == 3i64
+        assert buf[0] == 1u8 && buf[1] == 2u8 && buf[2] == 3u8
+        let _ = DesktopShim.fd_close(peer)
+        c.outbox = [4u8]
+        match try ei_socket_flush(mut c, fd) {
+            .Err(.Io(_)) => {},
+            _ => assert false,
+        }
+        let _ = DesktopShim.fd_close(fd)
+    }
+}

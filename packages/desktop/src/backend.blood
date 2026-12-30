@@ -1,0 +1,33 @@
+namespace bloody_stoop_desktop
+
+// DesktopBackend algebraic effect service & Live layer.
+// Clean effect boundary isolating GNOME portal / PipeWire / EI / X11 operations from core callers.
+
+pub service DesktopBackend default DesktopBackend.Live {
+    fn status_json(d: DaemonState) -> str;
+    fn dispatch_rpc(mut d: DaemonState, client_id: u64, line: str, now_ms: u64) -> Option<str>;
+    fn monotonic_ms() -> u64;
+    fn self_test_ping() -> bool;
+}
+
+pub layer DesktopBackend.Live: DesktopBackend needs { DesktopShim, bloody_stoop.HardGuard } {
+    fn status_json(d: DaemonState) -> str {
+        build_status_json(d, .None)
+    }
+
+    fn dispatch_rpc(mut d: DaemonState, client_id: u64, line: str, now_ms: u64) -> Option<str> {
+        handle_rpc_line(mut d, client_id, line, now_ms)
+    }
+
+    fn monotonic_ms() -> u64 {
+        DesktopShim.clock_monotonic_us() / 1000u64
+    }
+
+    fn self_test_ping() -> bool {
+        let p = DesktopShim.portal_ping()
+        let pw = DesktopShim.pw_ping()
+        let xkb = DesktopShim.xkb_ping()
+        let x11 = DesktopShim.x11_ping()
+        p > 0 && pw > 0 && xkb == XKB_RETURN && x11 > 0
+    }
+}

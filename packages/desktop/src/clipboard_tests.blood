@@ -1,0 +1,153 @@
+namespace bloody_stoop_desktop
+
+// Gate 7 offline tests: clipboard save/offer/paste/restore state machine
+// against scripted signals (no portal needed).
+
+test "clipboard_finish_wait_enforces_quiet_window" {
+    let st = clipboard_state_new(true)
+    assert clipboard_finish_wait_ms(st, 99999u64) == 0u64
+    st.restore_pending = true
+    st.paste_ended_ms = 10000u64
+    st.last_read_ms = 12000u64
+    // Quiet 500 ms after last read, capped 5 s after paste end.
+    assert clipboard_finish_wait_ms(st, 12000u64) == 500u64
+    assert clipboard_finish_wait_ms(st, 12499u64) == 1u64
+    assert clipboard_finish_wait_ms(st, 12500u64) == 0u64
+    // Cap wins when reads keep arriving.
+    st.last_read_ms = 20000u64
+    assert clipboard_finish_wait_ms(st, 14999u64) == 1u64
+    assert clipboard_finish_wait_ms(st, 15000u64) == 0u64
+}
+
+test "clipboard_save_snapshot_refuses_lost_content" {
+    let st = clipboard_state_new(true)
+    let mimes: Vec<str> = ["text/plain", "text/html"]
+    let items: Vec<SavedMime> = [
+        SavedMime { mime: "text/plain", data: [1u8, 2u8] },
+        SavedMime { mime: "text/html", data: [3u8] },
+    ]
+    let lost = clipboard_save_snapshot(mut st, mimes.view_of(), items.view_of(), false)?
+    assert !lost
+    assert st.has_saved
+    assert !st.saved_was_empty
+    assert st.saved_items.len() == 2u64
+    assert !st.clipboard_lost
+
+    // Nothing saved + something lost -> refuse the whole paste.
+    let st2 = clipboard_state_new(true)
+    let mimes2: Vec<str> = ["text/plain"]
+    let empty_items: Vec<SavedMime> = []
+    match try clipboard_save_snapshot(mut st2, mimes2.view_of(), empty_items.view_of(), true) {
+        .Err(.LostAllContent(_)) => {},
+        _ => assert false,
+    }
+    assert !st2.has_saved
+
+    // Disabled clipboard refuses immediately.
+    let st3 = clipboard_state_new(false)
+    match try clipboard_save_snapshot(mut st3, mimes.view_of(), items.view_of(), false) {
+        .Err(.NotEnabled) => {},
+        _ => assert false,
+    }
+}
+
+test "clipboard_transfer_marks_mutter_copy_then_delivered" {
+    let st = clipboard_state_new(true)
+    st.offered_text = .Some([9u8, 9u8])
+    // First transfer is Mutter's eager backup copy.
+    let first = clipboard_on_transfer(mut st, "text/plain", 1000u64)
+    match first {
+        .Some(b) => assert b.len() == 2u64,
+        .None => assert false,
+    }
+    assert st.offer_mutter_copied
+    assert !st.non_copy_read_seen
+    // Second read is a real delivery.
+    let _ = clipboard_on_transfer(mut st, "TEXT", 1100u64)
+    assert st.non_copy_read_seen
+    assert st.last_read_ms == 1100u64
+    // Non-text mime serves nothing while offering text.
+    assert (clipboard_on_transfer(mut st, "image/png", 1200u64)) is .None
+
+    let outcome = clipboard_mark_paste_ended(mut st, 1300u64)
+    assert outcome.delivered
+    assert !outcome.clipboard_lost
+    assert st.restore_pending
+}
+
+test "clipboard_restore_waits_quiet_then_gives_back" {
+    let st = clipboard_state_new(true)
+    st.restore_pending = true
+    st.session_is_owner = true
+    st.has_saved = true
+    st.saved_items = [SavedMime { mime: "text/plain", data: [7u8] }]
+    st.paste_ended_ms = 10000u64
+    st.last_read_ms = 10000u64
+    // 3 s quiet window still open.
+    match clipboard_evaluate_restore(mut st, 12999u64) {
+        .WaitUntil(t) => assert t == 13000u64,
+        _ => assert false,
+    }
+    assert st.restore_pending
+    // Window elapsed: saved content is offered back.
+    match clipboard_evaluate_restore(mut st, 13000u64) {
+        .RestoreSaved => {},
+        _ => assert false,
+    }
+    assert st.selection_history.len() == 1u64
+    assert st.selection_history[0].len() == 1u64
+    assert st.selection_history[0][0] == "text/plain"
+
+    // A new user copy during the wait wins over the restore.
+    let st2 = clipboard_state_new(true)
+    st2.restore_pending = true
+    st2.session_is_owner = true
+    st2.has_saved = true
+    let nm: Vec<str> = ["text/plain"]
+    clipboard_on_owner_changed(mut st2, false, nm.view_of())
+    assert !st2.restore_pending
+    assert !st2.has_saved
+    match clipboard_evaluate_restore(mut st2, 99999u64) {
+        .NoOp => {},
+        _ => assert false,
+    }
+}
+
+test "clipboard_empty_restore_uses_sacrificial_offer" {
+    let st = clipboard_state_new(true)
+    st.restore_pending = true
+    st.session_is_owner = true
+    st.has_saved = true
+    st.saved_was_empty = true
+    match clipboard_execute_restore_now(mut st) {
+        .RestoreEmptySacrificial => {},
+        _ => assert false,
+    }
+    // Sacrificial sentinel first, then the clearing empty offer.
+    assert st.selection_history.len() == 2u64
+    assert st.selection_history[0].len() == 1u64
+    assert st.selection_history[0][0] == CLIP_EMPTY_SENTINEL_MIME
+    assert st.selection_history[1].is_empty()
+
+    // Nothing saved at all is a quiet no-op.
+    let st2 = clipboard_state_new(true)
+    match clipboard_execute_restore_now(mut st2) {
+        .NoOp => {},
+        _ => assert false,
+    }
+}
+
+test "clipboard_checked_bytes_validate_size_and_utf8" {
+    let ok: Vec<u8> = [104u8, 105u8]
+    assert clipboard_validate_checked_bytes(ok.view_of())? == "hi"
+    let bad: Vec<u8> = [0xffu8, 0xffu8]
+    match try clipboard_validate_checked_bytes(bad.view_of()) {
+        .Err(.ReadFailed(_)) => {},
+        _ => assert false,
+    }
+    assert clip_is_text_mime("UTF8_STRING")
+    assert !clip_is_text_mime("image/png")
+    assert clip_is_saveable_mime("text/html")
+    assert clip_is_saveable_mime("TEXT")
+    assert !clip_is_saveable_mime("nope")
+}

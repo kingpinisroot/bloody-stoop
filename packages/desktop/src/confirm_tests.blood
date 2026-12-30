@@ -1,0 +1,327 @@
+namespace bloody_stoop_desktop
+
+// Gate 7 offline tests: notification escaping plus the pure approval policy
+// (lift discipline, timeout, changed triple-check, kill precedence).
+// Approval NEVER feeds the HardGuard: Allow only lifts the ask gate.
+
+priv fn confirm_holding() -> Holding fails { InputError } {
+    let h = holding_new()
+    let _ = holding_record_hold(mut h, .Key, 29u32, "ctrl", 7u64, 0u64)?
+    let _ = holding_record_hold(mut h, .Key, 42u32, "shift", 7u64, 0u64)?
+    h
+}
+
+test "confirm_xml_escapes_notification_text" {
+    assert xml_escape_notify("a&b<c>d") == "a&amp;b&lt;c&gt;d"
+    assert xml_escape_notify("plain") == "plain"
+    assert xml_escape_notify("") == ""
+}
+
+test "confirm_notification_policy_is_owned_by_blood" {
+    assert NOTIFY_APP_NAME == "bloody-stoop"
+    assert NOTIFY_ACTIONS_NL == "allow\nAllow\ndeny\nDeny"
+    assert NOTIFY_ALLOW_ACTION == "allow"
+    assert NOTIFY_URGENCY_CRITICAL == 2u8
+    assert NOTIFY_EXPIRE_NEVER == 0i32
+    assert NOTIFY_SHOW_EXPIRE_DEFAULT == -1i32
+    assert NOTIFY_CLOSE_ON_TIMEOUT
+}
+
+test "confirm_allow_represses_only_when_unchanged" {
+    // Allow + identical re-snapshot: keys come back, nothing changed.
+    let h = confirm_holding()?
+    let k = KillLatch.new()
+    let before: Vec<u8> = [1u8, 2u8, 3u8, 4u8]
+    let after: Vec<Vec<u8>> = [[1u8, 2u8, 3u8, 4u8]]
+    let empty: Vec<Vec<u8>> = []
+    let res = confirm_execute_policy(
+        mut h, k, 1u64,
+        before.view_of(), before.view_of(), .Allowed, false,
+        after.view_of(), after.view_of(), 9000u64,
+    )?
+    assert res.allowed
+    assert !res.changed
+    assert !res.closed_notification
+    assert res.resnapshots_taken == 1u64
+    assert holding_names(h).len() == 2u64
+
+    // Allow + changed target: keys stay up.
+    let h2 = confirm_holding()?
+    let k2 = KillLatch.new()
+    let after2: Vec<Vec<u8>> = [[9u8, 9u8, 9u8, 9u8], [9u8, 9u8, 9u8, 9u8], [9u8, 9u8, 9u8, 9u8]]
+    let res2 = confirm_execute_policy(
+        mut h2, k2, 1u64,
+        before.view_of(), before.view_of(), .Allowed, false,
+        after2.view_of(), empty.view_of(), 9000u64,
+    )?
+    assert res2.allowed
+    assert res2.changed
+    assert res2.resnapshots_taken == 3u64
+    assert holding_is_empty(h2)
+}
+
+test "confirm_allow_without_real_snapshots_fails_closed" {
+    let h = confirm_holding()?
+    let k = KillLatch.new()
+    let before: Vec<u8> = [1u8, 2u8, 3u8, 4u8]
+    let empty: Vec<Vec<u8>> = []
+    let res = confirm_execute_policy(
+        mut h, k, 1u64,
+        before.view_of(), before.view_of(), .Allowed, false,
+        empty.view_of(), empty.view_of(), 9000u64,
+    )?
+    assert res.allowed
+    assert res.changed
+    assert holding_is_empty(h)
+}
+
+test "confirm_deny_and_timeout_keep_keys_up" {
+    let h = confirm_holding()?
+    let k = KillLatch.new()
+    let before: Vec<u8> = [1u8, 2u8]
+    let empty: Vec<Vec<u8>> = []
+    let res = confirm_execute_policy(
+        mut h, k, 1u64,
+        before.view_of(), before.view_of(), .Denied, false,
+        empty.view_of(), empty.view_of(), 9000u64,
+    )?
+    assert !res.allowed
+    assert !res.changed
+    assert !res.closed_notification
+    assert res.held.is_empty()
+    assert holding_is_empty(h)
+
+    // Timeout closes the notification and denies.
+    let ht = confirm_holding()?
+    let kt = KillLatch.new()
+    let rest = confirm_execute_policy(
+        mut ht, kt, 1u64,
+        before.view_of(), before.view_of(), .TimedOut, false,
+        empty.view_of(), empty.view_of(), 9000u64,
+    )?
+    assert !rest.allowed
+    assert rest.closed_notification
+    assert holding_is_empty(ht)
+}
+
+test "confirm_kill_and_cancel_take_precedence" {
+    // Latched kill before the question refuses immediately.
+    let h = confirm_holding()?
+    let k = KillLatch.new()
+    let _ = KillLatch.trigger(mut k, "safety.kill", 1000u64)
+    let before: Vec<u8> = [1u8]
+    let empty: Vec<Vec<u8>> = []
+    match try confirm_execute_policy(
+        mut h, k, 1u64,
+        before.view_of(), before.view_of(), .Allowed, false,
+        empty.view_of(), empty.view_of(), 2000u64,
+    ) {
+        .Err(.Revoked(_)) => {},
+        _ => assert false,
+    }
+
+    // Revocation during the question overrules an Allow; keys never return.
+    let h2 = confirm_holding()?
+    let k2 = KillLatch.new()
+    match try confirm_execute_policy(
+        mut h2, k2, 1u64,
+        before.view_of(), before.view_of(), .Allowed, true,
+        empty.view_of(), empty.view_of(), 2000u64,
+    ) {
+        .Err(.Revoked(_)) => {},
+        _ => assert false,
+    }
+    assert holding_is_empty(h2)
+
+    // Cancelled clients are revoked even with a live latch-free daemon.
+    let h3 = confirm_holding()?
+    let k3 = KillLatch.new()
+    KillLatch.cancel_before(mut k3, 9u64)
+    match try confirm_execute_policy(
+        mut h3, k3, 4u64,
+        before.view_of(), before.view_of(), .Allowed, false,
+        empty.view_of(), empty.view_of(), 2000u64,
+    ) {
+        .Err(.Revoked(_)) => {},
+        _ => assert false,
+    }
+}
+
+test "confirm_both_empty_snapshots_fail_closed" {
+    // No real before OR after snapshot exists: changed=true, keys stay up.
+    let h = confirm_holding()?
+    let k = KillLatch.new()
+    let before: Vec<u8> = []
+    let attempts: Vec<Vec<u8>> = []
+    let res = confirm_execute_policy(
+        mut h, k, 1u64,
+        before.view_of(), before.view_of(), .Allowed, false,
+        attempts.view_of(), attempts.view_of(), 9000u64,
+    )?
+    assert res.allowed
+    assert res.changed
+    assert res.resnapshots_taken == 0u64
+    assert holding_is_empty(h)
+}
+
+test "confirm_missing_before_patch_fails_closed" {
+    // Only one required before patch is missing: still changed=true.
+    let h = confirm_holding()?
+    let k = KillLatch.new()
+    let empty: Vec<u8> = []
+    let before_to: Vec<u8> = [1u8, 2u8, 3u8, 4u8]
+    let after_at: Vec<Vec<u8>> = [[1u8, 2u8, 3u8, 4u8]]
+    let after_to: Vec<Vec<u8>> = [[1u8, 2u8, 3u8, 4u8]]
+    let res = confirm_execute_policy(
+        mut h, k, 1u64,
+        empty.view_of(), before_to.view_of(), .Allowed, false,
+        after_at.view_of(), after_to.view_of(), 9000u64,
+    )?
+    assert res.allowed
+    assert res.changed
+    assert holding_is_empty(h)
+}
+
+test "confirm_missing_after_patch_fails_closed" {
+    // Required after patch empty: changed=true even though before is present.
+    let h = confirm_holding()?
+    let k = KillLatch.new()
+    let before: Vec<u8> = [1u8, 2u8, 3u8, 4u8]
+    let after_empty: Vec<Vec<u8>> = [[]]
+    let after_full: Vec<Vec<u8>> = [[1u8, 2u8, 3u8, 4u8]]
+    let res = confirm_execute_policy(
+        mut h, k, 1u64,
+        before.view_of(), before.view_of(), .Allowed, false,
+        after_empty.view_of(), after_full.view_of(), 9000u64,
+    )?
+    assert res.allowed
+    assert res.changed
+    assert holding_is_empty(h)
+
+    // Short after list (missing attempt index) also fails closed.
+    let h2 = confirm_holding()?
+    let k2 = KillLatch.new()
+    let after_none: Vec<Vec<u8>> = []
+    let res2 = confirm_execute_policy(
+        mut h2, k2, 1u64,
+        before.view_of(), before.view_of(), .Allowed, false,
+        after_full.view_of(), after_none.view_of(), 9000u64,
+    )?
+    assert res2.allowed
+    assert res2.changed
+    assert holding_is_empty(h2)
+}
+
+test "confirm_differing_snapshots_fail_closed" {
+    // Fully evidenced but differing: changed=true, keys stay up.
+    let h = confirm_holding()?
+    let k = KillLatch.new()
+    let before: Vec<u8> = [1u8, 2u8, 3u8, 4u8]
+    let after: Vec<Vec<u8>> = [[9u8, 9u8, 9u8, 9u8], [9u8, 9u8, 9u8, 9u8], [9u8, 9u8, 9u8, 9u8]]
+    let res = confirm_execute_policy(
+        mut h, k, 1u64,
+        before.view_of(), before.view_of(), .Allowed, false,
+        after.view_of(), after.view_of(), 9000u64,
+    )?
+    assert res.allowed
+    assert res.changed
+    assert res.resnapshots_taken == 3u64
+    assert holding_is_empty(h)
+}
+
+test "confirm_identical_snapshots_restore_is_the_only_restore_case" {
+    // Fully evidenced and equal on both patches: the ONLY case that re-presses.
+    let h = holding_new()
+    let _ = holding_record_hold(mut h, .Key, 29u32, "ctrl", 7u64, 0u64)?
+    let k = KillLatch.new()
+    let before: Vec<u8> = [5u8, 6u8, 7u8, 8u8]
+    let after: Vec<Vec<u8>> = [[5u8, 6u8, 7u8, 8u8]]
+    let res = confirm_execute_policy(
+        mut h, k, 1u64,
+        before.view_of(), before.view_of(), .Allowed, false,
+        after.view_of(), after.view_of(), 9000u64,
+    )?
+    assert res.allowed
+    assert !res.changed
+    assert res.resnapshots_taken == 1u64
+    let names = holding_names(h)
+    assert names.len() == 1u64
+    assert names[0] == "ctrl"
+}
+
+test "confirm_held_button_refuses_question" {
+    let h = confirm_holding()?
+    let _ = holding_record_hold(mut h, .Button, BTN_LEFT, "left button", 7u64, 0u64)?
+    let k = KillLatch.new()
+    let before: Vec<u8> = [1u8]
+    let empty: Vec<Vec<u8>> = []
+    match try confirm_execute_policy(
+        mut h, k, 1u64,
+        before.view_of(), before.view_of(), .Allowed, false,
+        empty.view_of(), empty.view_of(), 2000u64,
+    ) {
+        .Err(.ButtonHeld(_)) => {},
+        _ => assert false,
+    }
+    // Everything was released as part of the failed lift.
+    assert holding_is_empty(h)
+}
+
+test "confirm_non_drag_optional_to_restores_and_missing_to_fails_closed" {
+    let before_at: Vec<u8> = [1u8, 2u8, 3u8, 4u8]
+    let empty_patch: Vec<u8> = []
+    let after_at: Vec<Vec<u8>> = [[1u8, 2u8, 3u8, 4u8]]
+    let empty_attempts: Vec<Vec<u8>> = []
+
+    // Case 1: non-drag AtOnly, equal non-empty before_at/after_at, empty before_to and after_to_attempts.
+    let h1 = confirm_holding()?
+    let k1 = KillLatch.new()
+    let res1 = confirm_execute_policy(
+        mut h1, k1, 1u64,
+        before_at.view_of(), empty_patch.view_of(), .Allowed, false,
+        after_at.view_of(), empty_attempts.view_of(), 9000u64,
+    )?
+    assert res1.allowed
+    assert !res1.changed
+    assert res1.resnapshots_taken == 1u64
+    assert holding_names(h1).len() == 2u64
+
+    // Case 2: non-drag AtOnly, missing/empty after_at fails closed.
+    let h2 = confirm_holding()?
+    let k2 = KillLatch.new()
+    let after_at_empty: Vec<Vec<u8>> = [[]]
+    let res2 = confirm_execute_policy(
+        mut h2, k2, 1u64,
+        before_at.view_of(), empty_patch.view_of(), .Allowed, false,
+        after_at_empty.view_of(), empty_attempts.view_of(), 9000u64,
+    )?
+    assert res2.allowed
+    assert res2.changed
+    assert holding_is_empty(h2)
+
+    let h2b = confirm_holding()?
+    let k2b = KillLatch.new()
+    let res2b = confirm_execute_policy(
+        mut h2b, k2b, 1u64,
+        before_at.view_of(), empty_patch.view_of(), .Allowed, false,
+        empty_attempts.view_of(), empty_attempts.view_of(), 9000u64,
+    )?
+    assert res2b.allowed
+    assert res2b.changed
+    assert res2b.resnapshots_taken == 0u64
+    assert holding_is_empty(h2b)
+
+    // Case 3: drag with non-empty after_to_attempts supplied, missing/empty before_to fails closed.
+    let h3 = confirm_holding()?
+    let k3 = KillLatch.new()
+    let after_to: Vec<Vec<u8>> = [[5u8, 6u8, 7u8, 8u8]]
+    let res3 = confirm_execute_policy(
+        mut h3, k3, 1u64,
+        before_at.view_of(), empty_patch.view_of(), .Allowed, false,
+        after_at.view_of(), after_to.view_of(), 9000u64,
+    )?
+    assert res3.allowed
+    assert res3.changed
+    assert res3.resnapshots_taken == 0u64
+    assert holding_is_empty(h3)
+}

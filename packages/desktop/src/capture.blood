@@ -1,0 +1,699 @@
+namespace bloody_stoop_desktop
+
+// Multi-stream capture view, calm/settle state machine, click-marker exclusion,
+// exact integer box-average shrink (oracle capture.rs:222-260) + image.jpeg_encode,
+// and 120x60 approval patch differs() check.
+
+pub const CALM_PIXELS: u64 = 600u64
+pub const GRACE_MS: u64 = 40u64
+pub const DEFAULT_CALM_MS: u64 = 120u64
+pub const DEFAULT_REACT_MS: u64 = 400u64
+pub const DEFAULT_TIMEOUT_MS: u64 = 2_000u64
+pub const LAG_MS: u64 = 700u64
+pub const MIN_MAX_PIXELS: u32 = 10_000u32
+pub const DEFAULT_QUALITY: u8 = 85u8
+
+pub const MARKER_R: u8 = 0xB0u8
+pub const MARKER_G: u8 = 0x5Cu8
+pub const MARKER_B: u8 = 0xF0u8
+pub const MARKER_OFF: i32 = 6
+pub const MARKER_MARKED: u64 = 20u64
+pub const MARKER_REACH: i32 = 60
+
+pub const PATCH_HALF_W: i32 = 60
+pub const PATCH_HALF_H: i32 = 30
+
+@derive(Eq, Show)
+pub enum CaptureError {
+    BadParams(str),
+    EncodeFailed(str),
+    NoFrame(str),
+}
+
+@derive(Copy, Eq, Show)
+pub struct CropRect {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+    pub of_w: u32,
+    pub of_h: u32,
+}
+
+@derive(Copy, Eq, Show)
+pub struct Spot {
+    pub stream: u64,
+    pub fx: f64,
+    pub fy: f64,
+}
+
+@derive(Copy, Eq, Show)
+pub struct MarkPoint {
+    pub x: f64,
+    pub y: f64,
+}
+
+@derive(Copy, Eq, Show)
+pub struct Acted {
+    pub started_ms: u64,
+    pub finished_ms: u64,
+}
+
+@derive(Copy, Eq, Show)
+pub struct SettleOpts {
+    pub calm_ms: u64,
+    pub react_ms: u64,
+    pub timeout_ms: u64,
+}
+
+pub fn default_settle_opts() -> SettleOpts {
+    SettleOpts {
+        calm_ms: DEFAULT_CALM_MS,
+        react_ms: DEFAULT_REACT_MS,
+        timeout_ms: DEFAULT_TIMEOUT_MS,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct SettleStep {
+    pub ready_now: bool,
+    pub settled: bool,
+    pub should_early_encode: bool,
+    pub next_wake_ms: u64,
+    pub deadline_ms: u64,
+}
+
+pub struct StreamFrame {
+    pub width: u32,
+    pub height: u32,
+    // Always RGBA8 (4 bytes per pixel, tightly packed).
+    pub pixels: Vec<u8>,
+    pub crop: Option<CropRect>,
+    pub seq: u64,
+    pub calm_since_ms: u64,
+}
+
+pub struct CaptureView {
+    pub frames: Vec<StreamFrame>,
+}
+
+pub struct EncodedShot {
+    pub jpeg: Vec<u8>,
+    pub base64: str,
+    pub width: u32,
+    pub height: u32,
+    pub image_width: u32,
+    pub image_height: u32,
+}
+
+// Clamp a window crop rectangle to stream dimensions; returns .None if empty.
+pub fn clamp_crop(x: i64, y: i64, w: u32, h: u32, stream_w: u32, stream_h: u32) -> Option<CropRect> {
+    if stream_w == 0u32 || stream_h == 0u32 || w == 0u32 || h == 0u32 || x < 0i64 || y < 0i64 {
+        return .None
+    }
+    let x0 = x.to_u32()
+    let y0 = y.to_u32()
+    if x0 >= stream_w || y0 >= stream_h {
+        return .None
+    }
+    let max_w = stream_w - x0
+    let max_h = stream_h - y0
+    let cw = if w < max_w { w } else { max_w }
+    let ch = if h < max_h { h } else { max_h }
+    if cw == 0u32 || ch == 0u32 {
+        return .None
+    }
+    .Some(CropRect { x: x0, y: y0, width: cw, height: ch, of_w: stream_w, of_h: stream_h })
+}
+
+priv fn frame_crop_canonical(f: StreamFrame) -> bool {
+    let pixels = std.u64.saturating_mul(f.width.to_u64(), f.height.to_u64())
+    let needed = std.u64.saturating_mul(pixels, 4u64)
+    if f.pixels.len() < needed {
+        return false
+    }
+    match f.crop {
+        .None => true,
+        .Some(c) => {
+            if c.of_w != f.width || c.of_h != f.height {
+                return false
+            }
+            match clamp_crop(c.x.to_i64(), c.y.to_i64(), c.width, c.height, f.width, f.height) {
+                .Some(clamped) => clamped == c,
+                .None => false,
+            }
+        },
+    }
+}
+
+// Convert BGRA/BGRx raw frame bytes to tightly packed RGBA8.
+pub fn bgra_to_rgba(bgra: [u8]) -> Vec<u8> {
+    let n = bgra.len() - (bgra.len() % 4u64)
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < n {
+        out.push(bgra[i + 2u64])
+        out.push(bgra[i + 1u64])
+        out.push(bgra[i + 0u64])
+        out.push(bgra[i + 3u64])
+        i += 4u64
+    }
+    out
+}
+
+pub fn count_changed_pixels(a: [u8], b: [u8]) -> u64 {
+    if a.len() != b.len() {
+        let max_len = if a.len() > b.len() { a.len() } else { b.len() }
+        return max_len / 4u64 + 1u64
+    }
+    let changed: u64 = 0
+    let i: u64 = 0
+    let n = a.len() - (a.len() % 4u64)
+    while i < n {
+        if a[i] != b[i] || a[i + 1u64] != b[i + 1u64] || a[i + 2u64] != b[i + 2u64] || a[i + 3u64] != b[i + 3u64] {
+            changed += 1u64
+        }
+        i += 4u64
+    }
+    changed
+}
+
+// Calm threshold: <= 600 changed pixels AND same byte length (oracle capture.rs:614-626).
+pub fn is_calm_diff(prev: [u8], next: [u8]) -> bool {
+    if prev.len() != next.len() {
+        return false
+    }
+    count_changed_pixels(prev, next) <= CALM_PIXELS
+}
+
+// Approval before/after patch diff: >1% changed pixels or differing lengths (oracle capture.rs:265-267).
+pub fn patch_differs(before: [u8], now: [u8]) -> bool {
+    if before.len() != now.len() {
+        return true
+    }
+    let pixels = before.len() / 4u64
+    if pixels == 0u64 {
+        return false
+    }
+    let changed = count_changed_pixels(before, now)
+    changed * 100u64 > pixels
+}
+
+pub fn frame_visible_size(f: StreamFrame) -> (u32, u32) {
+    match f.crop {
+        .Some(c) => (c.width, c.height),
+        .None => (f.width, f.height),
+    }
+}
+
+pub fn view_size(v: CaptureView) -> (u32, u32) {
+    let total_w: u32 = 0
+    let max_h: u32 = 0
+    for i in 0u64..v.frames.len() {
+        let (fw, fh) = frame_visible_size(v.frames[i])
+        total_w = std.u32.saturating_add(total_w, fw)
+        if fh > max_h {
+            max_h = fh
+        }
+    }
+    (total_w, max_h)
+}
+
+// Maps screenshot pixel (x, y) to (stream_index, fx, fy) in [0, 1), including +0.5 center offset
+// and window crop adjustment; rejects alpha < 128 on cropped windows (oracle capture.rs:60-94).
+pub fn view_spot(v: CaptureView, x: f64, y: f64) -> Option<Spot> {
+    if std.f64.is_nan(x) || std.f64.is_nan(y) || x < 0.0 || y < 0.0 {
+        return .None
+    }
+    let left: u32 = 0
+    for i in 0u64..v.frames.len() {
+        if !frame_crop_canonical(v.frames[i]) {
+            return .None
+        }
+        let (fw, fh) = frame_visible_size(v.frames[i])
+        let right = std.u32.saturating_add(left, fw)
+        let lf = left.to_f64()
+        let rf = right.to_f64()
+        if x >= lf && x < rf && y < fh.to_f64() {
+            let local_x = x - lf
+            match v.frames[i].crop {
+                .Some(c) => {
+                    let px = std.f64.floor(local_x).to_u32()
+                    let py = std.f64.floor(y).to_u32()
+                    let src_x = c.x + px
+                    let src_y = c.y + py
+                    let idx = (src_y.to_u64() * v.frames[i].width.to_u64() + src_x.to_u64()) * 4u64
+                    if idx + 3u64 < v.frames[i].pixels.len() && v.frames[i].pixels[idx + 3u64] < 128u8 {
+                        return .None
+                    }
+                    let fx = (c.x.to_f64() + local_x + 0.5) / c.of_w.to_f64()
+                    let fy = (c.y.to_f64() + y + 0.5) / c.of_h.to_f64()
+                    return .Some(Spot { stream: i, fx: fx, fy: fy })
+                },
+                .None => {
+                    let fx = (local_x + 0.5) / fw.to_f64()
+                    let fy = (y + 0.5) / fh.to_f64()
+                    return .Some(Spot { stream: i, fx: fx, fy: fy })
+                },
+            }
+        }
+        left = right
+    }
+    .None
+}
+
+// Composites multi-stream view left->right into RGBA8; single uncropped stream returns direct copy.
+pub fn view_composite_rgba(v: CaptureView) -> (u32, u32, Vec<u8>) fails { CaptureError } {
+    for i in 0u64..v.frames.len() {
+        if !frame_crop_canonical(v.frames[i]) {
+            fail .NoFrame("non-canonical crop or truncated frame")
+        }
+    }
+    let (w, h) = view_size(v)
+    if w == 0u32 || h == 0u32 {
+        return (0u32, 0u32, [])
+    }
+    if v.frames.len() == 1u64 && v.frames[0].crop is .None {
+        return (w, h, v.frames[0].pixels.clone())
+    }
+    let out_pixels = std.u64.saturating_mul(w.to_u64(), h.to_u64())
+    let out = alloc_zero_vec(std.u64.saturating_mul(out_pixels, 4u64))
+    let left: u32 = 0
+    for i in 0u64..v.frames.len() {
+        let f = v.frames[i]
+        let (sx0, sy0, fw, fh) = match f.crop {
+            .Some(c) => (c.x, c.y, c.width, c.height),
+            .None => (0u32, 0u32, f.width, f.height),
+        }
+        for row in 0u32..fh {
+            let src_row_off = ((sy0 + row).to_u64() * f.width.to_u64() + sx0.to_u64()) * 4u64
+            let dst_row_off = (row.to_u64() * w.to_u64() + left.to_u64()) * 4u64
+            let row_bytes = fw.to_u64() * 4u64
+            if src_row_off + row_bytes <= f.pixels.len() && dst_row_off + row_bytes <= out.len() {
+                for b in 0u64..row_bytes {
+                    out[dst_row_off + b] = f.pixels[src_row_off + b]
+                }
+            }
+        }
+        left = std.u32.saturating_add(left, fw)
+    }
+    (w, h, out)
+}
+
+// Extracts 120x60 patch centered around (x, y) clamped to image bounds (oracle capture.rs:204-209).
+pub fn extract_around_patch(rgba: [u8], w: u32, h: u32, x: f64, y: f64) -> Vec<u8> {
+    if w == 0u32 || h == 0u32 {
+        return []
+    }
+    let cx = std.f64.round(x).to_i32()
+    let cy = std.f64.round(y).to_i32()
+    let x0 = if cx - PATCH_HALF_W < 0 { 0 } else { cx - PATCH_HALF_W }
+    let y0 = if cy - PATCH_HALF_H < 0 { 0 } else { cy - PATCH_HALF_H }
+    let x1 = if cx + PATCH_HALF_W > w.to_i32() { w.to_i32() } else { cx + PATCH_HALF_W }
+    let y1 = if cy + PATCH_HALF_H > h.to_i32() { h.to_i32() } else { cy + PATCH_HALF_H }
+    if x1 <= x0 || y1 <= y0 {
+        return []
+    }
+    let out: Vec<u8> = []
+    let py = y0
+    while py < y1 {
+        let px = x0
+        while px < x1 {
+            let idx = (py.to_u64() * w.to_u64() + px.to_u64()) * 4u64
+            if idx + 3u64 < rgba.len() {
+                out.push(rgba[idx])
+                out.push(rgba[idx + 1u64])
+                out.push(rgba[idx + 2u64])
+                out.push(rgba[idx + 3u64])
+            }
+            px += 1
+        }
+        py += 1
+    }
+    out
+}
+
+priv fn abs_diff_u8(a: u8, b: u8) -> i32 {
+    let ai = a.to_i32()
+    let bi = b.to_i32()
+    if ai >= bi { ai - bi } else { bi - ai }
+}
+
+// Checks whether the click marker (0xB05CF0 ±6, >=20 matching pixels within 60px) is still visible.
+pub fn has_marker_in_frame(rgba: [u8], w: u32, h: u32, marks: [MarkPoint]) -> bool {
+    if marks.is_empty() || w == 0u32 || h == 0u32 {
+        return false
+    }
+    let wi = w.to_i32()
+    let hi = h.to_i32()
+    for m in 0u64..marks.len() {
+        let cx = std.f64.round(marks[m].x).to_i32()
+        let cy = std.f64.round(marks[m].y).to_i32()
+        let x0 = if cx - MARKER_REACH < 0 { 0 } else { cx - MARKER_REACH }
+        let y0 = if cy - MARKER_REACH < 0 { 0 } else { cy - MARKER_REACH }
+        let x1 = if cx + MARKER_REACH + 1 > wi { wi } else { cx + MARKER_REACH + 1 }
+        let y1 = if cy + MARKER_REACH + 1 > hi { hi } else { cy + MARKER_REACH + 1 }
+        let hits: u64 = 0
+        let py = y0
+        while py < y1 {
+            let px = x0
+            while px < x1 {
+                let idx = (py.to_u64() * w.to_u64() + px.to_u64()) * 4u64
+                if idx + 2u64 < rgba.len() {
+                    if abs_diff_u8(rgba[idx], MARKER_R) <= MARKER_OFF &&
+                       abs_diff_u8(rgba[idx + 1u64], MARKER_G) <= MARKER_OFF &&
+                       abs_diff_u8(rgba[idx + 2u64], MARKER_B) <= MARKER_OFF {
+                        hits += 1u64
+                        if hits >= MARKER_MARKED {
+                            return true
+                        }
+                    }
+                }
+                px += 1
+            }
+            py += 1
+        }
+    }
+    false
+}
+
+// Exact settle timing state machine (oracle capture.rs:434-473).
+pub fn settle_evaluate(
+    now_ms: u64,
+    start_ms: u64,
+    calm_since_ms: u64,
+    acted: Option<Acted>,
+    opts: SettleOpts,
+    has_marker: bool,
+) -> SettleStep {
+    let deadline = sat_add_u64(start_ms, opts.timeout_ms)
+    let calm_at: u64 = 0
+    let has_react = false
+    let react_at_ms: u64 = 0
+
+    match acted {
+        .None => {
+            let calm_ready = sat_add_u64(calm_since_ms, opts.calm_ms)
+            let grace = if GRACE_MS < opts.calm_ms { GRACE_MS } else { opts.calm_ms }
+            let grace_ready = sat_add_u64(start_ms, grace)
+            calm_at = if calm_ready > grace_ready { calm_ready } else { grace_ready }
+        },
+        .Some(a) => {
+            let base_calm = if calm_since_ms > start_ms { calm_since_ms } else { start_ms }
+            calm_at = sat_add_u64(base_calm, opts.calm_ms)
+            // Oracle react_at = input.filter(|at| calm_since < at.started).map(|at| finished + react).
+            if calm_since_ms < a.started_ms {
+                has_react = true
+                react_at_ms = sat_add_u64(a.finished_ms, opts.react_ms)
+            }
+        },
+    }
+
+    let ready_core = if has_react && react_at_ms > calm_at { react_at_ms } else { calm_at }
+    let clean_at = sat_add_u64(start_ms, LAG_MS)
+    let ready_at = if has_marker && clean_at > ready_core { clean_at } else { ready_core }
+    let eff_deadline = if has_marker && clean_at > deadline { clean_at } else { deadline }
+
+    if now_ms >= ready_at {
+        return SettleStep {
+            ready_now: true,
+            settled: true,
+            should_early_encode: false,
+            next_wake_ms: now_ms,
+            deadline_ms: eff_deadline,
+        }
+    }
+
+    if now_ms >= eff_deadline {
+        return SettleStep {
+            ready_now: true,
+            settled: false,
+            should_early_encode: false,
+            next_wake_ms: now_ms,
+            deadline_ms: eff_deadline,
+        }
+    }
+
+    // Oracle likely_at = calm_at - calm/2, extended to clean_at when a marker is visible.
+    let half_calm = opts.calm_ms / 2u64
+    let likely_base = if calm_at >= half_calm { calm_at - half_calm } else { 0u64 }
+    let likely_at = if has_marker && clean_at > likely_base { clean_at } else { likely_base }
+    let should_early = !has_react && now_ms >= likely_at
+    // A pending reaction suppresses the early encode; otherwise wake at likely_at
+    // until it fires once, then at ready_at, never past the hard deadline.
+    let wake_target = if !has_react && now_ms < likely_at { likely_at } else { ready_at }
+    let next_wake = if wake_target < eff_deadline { wake_target } else { eff_deadline }
+
+    SettleStep {
+        ready_now: false,
+        settled: false,
+        should_early_encode: should_early,
+        next_wake_ms: next_wake,
+        deadline_ms: eff_deadline,
+    }
+}
+
+// Early-encode cache: encodes at calm_at - calm/2, reuses if final frame seq matches.
+pub struct EarlyEncodeCache {
+    pub has_entry: bool,
+    pub frame_seq: u64,
+    pub encode_count: u64,
+    pub reuse_count: u64,
+    pub cached_jpeg: Vec<u8>,
+    pub cached_source: Vec<u8>,
+    pub cached_w: u32,
+    pub cached_h: u32,
+    pub cached_src_w: u32,
+    pub cached_src_h: u32,
+    pub cached_max_pixels: u32,
+    pub cached_quality: u8,
+}
+
+pub fn early_cache_new() -> EarlyEncodeCache {
+    EarlyEncodeCache {
+        has_entry: false,
+        frame_seq: 0u64,
+        encode_count: 0u64,
+        reuse_count: 0u64,
+        cached_jpeg: [],
+        cached_source: [],
+        cached_w: 0u32,
+        cached_h: 0u32,
+        cached_src_w: 0u32,
+        cached_src_h: 0u32,
+        cached_max_pixels: 0u32,
+        cached_quality: 0u8,
+    }
+}
+
+// fit(w, h, max_pixels): never enlarges, preserves aspect, each side >= 1 (oracle capture.rs:213-220).
+pub fn capture_fit(w: u32, h: u32, max_pixels: u32) -> (u32, u32) {
+    if w == 0u32 || h == 0u32 {
+        return (1u32, 1u32)
+    }
+    let pixels = w.to_u64() * h.to_u64()
+    if pixels <= max_pixels.to_u64() {
+        return (w, h)
+    }
+    let scale = std.f64.sqrt(max_pixels.to_f64() / pixels.to_f64())
+    let nw = std.f64.round(w.to_f64() * scale).to_u32()
+    let nh = std.f64.round(h.to_f64() * scale).to_u32()
+    let fw = if nw < 1u32 { 1u32 } else { nw }
+    let fh = if nh < 1u32 { 1u32 } else { nh }
+    (fw, fh)
+}
+
+priv struct SpanShare {
+    pub start: u32,
+    pub weights: Vec<u32>,
+}
+
+priv fn share_covered(until: u64, start: u64, end: u64, to: u64, from: u64) -> u64 {
+    let scaled = until * to
+    let clamped = if scaled < start {
+        start
+    } else if scaled > end {
+        end
+    } else {
+        scaled
+    }
+    ((clamped - start) * 256u64) / from
+}
+
+// Integer area-average weights summing to exactly 256 per output pixel (oracle capture.rs:250-260).
+priv fn compute_shares(from: u32, to: u32) -> Vec<SpanShare> {
+    let out: Vec<SpanShare> = []
+    let from64 = from.to_u64()
+    let to64 = to.to_u64()
+    for i in 0u32..to {
+        let start = i.to_u64() * from64
+        let end = (i.to_u64() + 1u64) * from64
+        let first = (start / to64).to_u32()
+        let last = ((end + to64 - 1u64) / to64).to_u32()
+        let weights: Vec<u32> = []
+        for s in first..last {
+            let before = share_covered(s.to_u64(), start, end, to64, from64)
+            let after = share_covered(s.to_u64() + 1u64, start, end, to64, from64)
+            weights.push((after - before).to_u32())
+        }
+        out.push(SpanShare { start: first, weights: move weights })
+    }
+    out
+}
+
+// Exact integer box-average shrink (oracle capture.rs:222-260): solid colors survive identically.
+pub fn capture_shrink(rgba: [u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Vec<u8> {
+    if src_w == dst_w && src_h == dst_h {
+        let wanted = std.u64.saturating_mul(std.u64.saturating_mul(dst_w.to_u64(), dst_h.to_u64()), 4u64)
+        let take = if rgba.len() < wanted { rgba.len() } else { wanted }
+        let copy: Vec<u8> = []
+        for i in 0u64..take {
+            copy.push(rgba[i])
+        }
+        return copy
+    }
+    let xs = compute_shares(src_w, dst_w)
+    let ys = compute_shares(src_h, dst_h)
+    let out = alloc_zero_vec(std.u64.saturating_mul(std.u64.saturating_mul(dst_w.to_u64(), dst_h.to_u64()), 4u64))
+
+    for dy in 0u32..dst_h {
+        let yspan = ys[dy.to_u64()]
+        for dx in 0u32..dst_w {
+            let xspan = xs[dx.to_u64()]
+            let acc_r: u64 = 0
+            let acc_g: u64 = 0
+            let acc_b: u64 = 0
+            let acc_a: u64 = 0
+            for ky in 0u64..yspan.weights.len() {
+                let wy = yspan.weights[ky].to_u64()
+                let sy = (yspan.start.to_u64() + ky) * src_w.to_u64()
+                for kx in 0u64..xspan.weights.len() {
+                    let w = wy * xspan.weights[kx].to_u64()
+                    let idx = (sy + xspan.start.to_u64() + kx) * 4u64
+                    if idx + 3u64 < rgba.len() {
+                        acc_r += rgba[idx].to_u64() * w
+                        acc_g += rgba[idx + 1u64].to_u64() * w
+                        acc_b += rgba[idx + 2u64].to_u64() * w
+                        acc_a += rgba[idx + 3u64].to_u64() * w
+                    }
+                }
+            }
+            let oidx = (dy.to_u64() * dst_w.to_u64() + dx.to_u64()) * 4u64
+            out[oidx] = ((acc_r + 32768u64) >> 16u64).to_u8()
+            out[oidx + 1u64] = ((acc_g + 32768u64) >> 16u64).to_u8()
+            out[oidx + 2u64] = ((acc_b + 32768u64) >> 16u64).to_u8()
+            out[oidx + 3u64] = ((acc_a + 32768u64) >> 16u64).to_u8()
+        }
+    }
+    out
+}
+
+pub fn validate_screenshot_params(max_pixels: u32, quality: u8) fails { CaptureError } {
+    if max_pixels < MIN_MAX_PIXELS || quality < 1u8 || quality > 100u8 {
+        fail .BadParams("max_pixels must be at least 10000 and quality 1 to 100")
+    }
+}
+
+pub fn encode_rgba_shot(
+    rgba: [u8],
+    w: u32,
+    h: u32,
+    max_pixels: u32,
+    quality: u8,
+) -> EncodedShot fails { CaptureError } {
+    validate_screenshot_params(max_pixels, quality)?
+    if w == 0u32 || h == 0u32 || rgba.len() < w.to_u64() * h.to_u64() * 4u64 {
+        fail .NoFrame("empty or truncated frame")
+    }
+    let (iw, ih) = capture_fit(w, h, max_pixels)
+    let pixels = capture_shrink(rgba, w, h, iw, ih)
+    let img = image.Image { w: iw, h: ih, pixels: move pixels }
+    let jpeg = image.jpeg_encode(img, quality.to_u32()) catch {
+        image.Error.Malformed => fail .EncodeFailed("JPEG encoding failed"),
+        image.Error.Unsupported => fail .EncodeFailed("JPEG encoding failed"),
+        image.Error.PixelLimit { .. } => fail .EncodeFailed("JPEG encoding failed"),
+    }
+    let b64 = std.enc.base64_str(jpeg.view_of(), std.enc.Base64.Standard)
+    EncodedShot {
+        jpeg: move jpeg,
+        base64: move b64,
+        width: w,
+        height: h,
+        image_width: iw,
+        image_height: ih,
+    }
+}
+
+priv fn early_cache_key_matches(
+    cache: EarlyEncodeCache,
+    frame_seq: u64,
+    w: u32,
+    h: u32,
+    max_pixels: u32,
+    quality: u8,
+) -> bool {
+    cache.has_entry
+        && cache.frame_seq == frame_seq
+        && cache.cached_src_w == w
+        && cache.cached_src_h == h
+        && cache.cached_max_pixels == max_pixels
+        && cache.cached_quality == quality
+}
+
+pub fn early_cache_prepare(
+    mut cache: EarlyEncodeCache,
+    frame_seq: u64,
+    rgba: [u8],
+    w: u32,
+    h: u32,
+    max_pixels: u32,
+    quality: u8,
+) fails { CaptureError } {
+    if early_cache_key_matches(cache, frame_seq, w, h, max_pixels, quality)
+        && cache.cached_source.view_of() == rgba {
+        return
+    }
+    let shot = encode_rgba_shot(rgba, w, h, max_pixels, quality)?
+    cache.has_entry = true
+    cache.frame_seq = frame_seq
+    cache.encode_count += 1u64
+    cache.cached_jpeg = move shot.jpeg
+    let source: Vec<u8> = []
+    for i in 0u64..rgba.len() {
+        source.push(rgba[i])
+    }
+    cache.cached_source = move source
+    cache.cached_w = shot.image_width
+    cache.cached_h = shot.image_height
+    cache.cached_src_w = w
+    cache.cached_src_h = h
+    cache.cached_max_pixels = max_pixels
+    cache.cached_quality = quality
+}
+
+pub fn early_cache_finish(
+    mut cache: EarlyEncodeCache,
+    frame_seq: u64,
+    rgba: [u8],
+    w: u32,
+    h: u32,
+    max_pixels: u32,
+    quality: u8,
+) -> EncodedShot fails { CaptureError } {
+    if early_cache_key_matches(cache, frame_seq, w, h, max_pixels, quality)
+        && cache.cached_source.view_of() == rgba {
+        cache.reuse_count += 1u64
+        let jpeg = cache.cached_jpeg.clone()
+        let b64 = std.enc.base64_str(jpeg.view_of(), std.enc.Base64.Standard)
+        return EncodedShot {
+            jpeg: move jpeg,
+            base64: move b64,
+            width: w,
+            height: h,
+            image_width: cache.cached_w,
+            image_height: cache.cached_h,
+        }
+    }
+    cache.encode_count += 1u64
+    encode_rgba_shot(rgba, w, h, max_pixels, quality)?
+}

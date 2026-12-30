@@ -1,0 +1,206 @@
+namespace bloody_stoop_desktop
+
+// Non-bypassable HardGuard bridge. Proofs are linear, single-use, and bound to
+// the exact action fingerprint plus session, client, and guard generation.
+
+@derive(Eq, Show)
+pub enum GuardBridgeError {
+    Blocked(str),
+}
+
+pub linear struct KeyEmitProof {
+    priv sealed: u8,
+    priv session_id: u64,
+    priv client_id: u64,
+    priv guard_generation: u64,
+    priv fingerprint: Vec<u8>,
+}
+
+pub linear struct PasteEmitProof {
+    priv sealed: u8,
+    priv session_id: u64,
+    priv client_id: u64,
+    priv guard_generation: u64,
+    priv fingerprint: Vec<u8>,
+}
+
+pub fn format_hard_guard_block(why: str) -> str {
+    "Blocked by the hard guard: $why. The guard cannot be turned off."
+}
+
+priv fn push_stroke_fingerprint(mut out: std.bytes.Bytes, stroke: bloody_stoop.Stroke) {
+    match stroke {
+        .Char(text) => {
+            out.push_byte(1u8)
+            out.push_u64(text.len())
+            out.push_str(text)
+        },
+        .Enter => out.push_byte(2u8),
+        .Back => out.push_byte(3u8),
+        .Word => out.push_byte(4u8),
+        .Delete => out.push_byte(5u8),
+        .Tab => out.push_byte(6u8),
+        .Paste => out.push_byte(7u8),
+        .Hidden => out.push_byte(8u8),
+        .Other => out.push_byte(9u8),
+    }
+}
+
+priv fn push_action_fingerprint(mut out: std.bytes.Bytes, codes: [u32], strokes: [bloody_stoop.Stroke]) {
+    out.push_u64(codes.len())
+    for i in 0u64..codes.len() {
+        out.push_u64(codes[i].to_u64())
+    }
+    out.push_u64(strokes.len())
+    for i in 0u64..strokes.len() {
+        push_stroke_fingerprint(mut out, strokes[i])
+    }
+}
+
+pub fn key_proof_fingerprint(codes: [u32], strokes: [bloody_stoop.Stroke]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(0x4bu8)
+    push_action_fingerprint(mut out, codes, strokes)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn paste_proof_fingerprint(text: str, codes: [u32], strokes: [bloody_stoop.Stroke]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(0x50u8)
+    out.push_u64(text.len())
+    out.push_str(text)
+    push_action_fingerprint(mut out, codes, strokes)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn fingerprint_equal(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+// Consumes the proof even when validation fails, so a mismatch cannot be retried.
+pub fn key_proof_allows(
+    move proof: KeyEmitProof,
+    expected_session_id: u64,
+    expected_client_id: u64,
+    expected_guard_generation: u64,
+    expected_fingerprint: [u8],
+) -> bool {
+    let KeyEmitProof { sealed, session_id, client_id, guard_generation, fingerprint } = move proof
+    sealed == 1u8 &&
+    session_id == expected_session_id &&
+    client_id == expected_client_id &&
+    guard_generation == expected_guard_generation &&
+    fingerprint_equal(fingerprint.view_of(), expected_fingerprint)
+}
+
+pub fn paste_proof_allows(
+    move proof: PasteEmitProof,
+    expected_session_id: u64,
+    expected_client_id: u64,
+    expected_guard_generation: u64,
+    expected_fingerprint: [u8],
+) -> bool {
+    let PasteEmitProof { sealed, session_id, client_id, guard_generation, fingerprint } = move proof
+    sealed == 1u8 &&
+    session_id == expected_session_id &&
+    client_id == expected_client_id &&
+    guard_generation == expected_guard_generation &&
+    fingerprint_equal(fingerprint.view_of(), expected_fingerprint)
+}
+
+// Explicit consumption for an offline-disabled path or a test that does not emit.
+pub fn discard_key_proof(move proof: KeyEmitProof) {
+    let KeyEmitProof { sealed, .. } = move proof
+    let _ = sealed
+}
+
+pub fn discard_paste_proof(move proof: PasteEmitProof) {
+    let PasteEmitProof { sealed, .. } = move proof
+    let _ = sealed
+}
+
+pub fn strokes_contain_paste(strokes: [bloody_stoop.Stroke]) -> bool {
+    for i in 0u64..strokes.len() {
+        if strokes[i] is .Paste {
+            return true
+        }
+    }
+    false
+}
+
+// Checks the complete chord in held-key context before constructing one proof
+// for the whole action. Clipboard text is checked first for every Paste stroke.
+pub fn guard_check_key_press(
+    mut guard: bloody_stoop.Guard,
+    strokes: [bloody_stoop.Stroke],
+    clipboard_text: Option<str>,
+    clipboard_read_err: str,
+    codes: [u32],
+    session_id: u64,
+    client_id: u64,
+    guard_generation: u64,
+) -> KeyEmitProof needs { bloody_stoop.HardGuard } fails { GuardBridgeError } {
+    if strokes_contain_paste(strokes) {
+        if !clipboard_read_err.is_empty() {
+            fail .Blocked(format_hard_guard_block(clipboard_read_err))
+        }
+        match clipboard_text {
+            .None => fail .Blocked(format_hard_guard_block("could not read clipboard for paste check")),
+            .Some(text) => {
+                let why = bloody_stoop.HardGuard.check_text(mut guard, text)
+                if !why.is_empty() {
+                    fail .Blocked(format_hard_guard_block(why))
+                }
+            },
+        }
+    }
+    for i in 0u64..strokes.len() {
+        let why = bloody_stoop.HardGuard.check_stroke(mut guard, strokes[i])
+        if !why.is_empty() {
+            fail .Blocked(format_hard_guard_block(why))
+        }
+    }
+    KeyEmitProof {
+        sealed: 1u8,
+        session_id: session_id,
+        client_id: client_id,
+        guard_generation: guard_generation,
+        fingerprint: key_proof_fingerprint(codes, strokes),
+    }
+}
+
+pub fn guard_check_text_paste(
+    mut guard: bloody_stoop.Guard,
+    text: str,
+    paste_strokes: [bloody_stoop.Stroke],
+    paste_codes: [u32],
+    session_id: u64,
+    client_id: u64,
+    guard_generation: u64,
+) -> PasteEmitProof needs { bloody_stoop.HardGuard } fails { GuardBridgeError } {
+    let why_text = bloody_stoop.HardGuard.check_text(mut guard, text)
+    if !why_text.is_empty() {
+        fail .Blocked(format_hard_guard_block(why_text))
+    }
+    for i in 0u64..paste_strokes.len() {
+        let why = bloody_stoop.HardGuard.check_stroke(mut guard, paste_strokes[i])
+        if !why.is_empty() {
+            fail .Blocked(format_hard_guard_block(why))
+        }
+    }
+    PasteEmitProof {
+        sealed: 1u8,
+        session_id: session_id,
+        client_id: client_id,
+        guard_generation: guard_generation,
+        fingerprint: paste_proof_fingerprint(text, paste_codes, paste_strokes),
+    }
+}

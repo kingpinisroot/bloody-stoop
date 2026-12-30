@@ -1,0 +1,263 @@
+namespace bloody_stoop_desktop
+
+// Gate 7 offline tests: saturating arithmetic, Holding tracker semantics
+// (reverse-order release, 30 s generation failsafe, sealed close, approval
+// lift), spot mapping, drag steps, and cutoff-at-every-step balance.
+
+test "sat_add_u64_never_wraps" {
+    assert sat_add_u64(5u64, 7u64) == 12u64
+    assert sat_add_u64(0u64, 0u64) == 0u64
+    assert sat_add_u64(std.u64.MAX, 1u64) == std.u64.MAX
+    assert sat_add_u64(std.u64.MAX, std.u64.MAX) == std.u64.MAX
+    assert sat_add_u64(std.u64.MAX - 10u64, 9u64) == std.u64.MAX - 1u64
+    assert sat_add_u64(std.u64.MAX - 10u64, 10u64) == std.u64.MAX
+    assert sat_add_u64(std.u64.MAX - 1500u64, 1500u64) == std.u64.MAX
+    assert sat_mul_u64(std.u64.MAX, 1000u64) == std.u64.MAX
+    assert sat_mul_u64(1000u64, 1000u64) == 1_000_000u64
+    assert ms_to_us(std.u64.MAX) == std.u64.MAX
+    assert ms_to_us(1000u64) == 1_000_000u64
+
+    let h = holding_new()
+    let _ = holding_record_hold(mut h, .Key, 29u32, "ctrl", 7u64, std.u64.MAX)?
+    assert h.deadline_ms == std.u64.MAX
+}
+
+test "holding_records_and_releases_reverse_order" {
+    let h = holding_new()
+    assert holding_is_empty(h)
+    let g0 = holding_record_hold(mut h, .Key, 29u32, "ctrl", 7u64, 1000u64)?
+    assert g0 == 1u64
+    let g1 = holding_record_hold(mut h, .Key, 42u32, "shift", 7u64, 1000u64)?
+    assert g1 == 2u64
+    assert !holding_is_empty(h)
+    assert h.entries.len() == 2u64
+
+    let names = holding_names(h)
+    assert names.len() == 2u64
+    assert names[0] == "ctrl"
+    assert names[1] == "shift"
+
+    // Reverse press order, like fingers lifting.
+    let rel = holding_take_all_reverse(mut h)
+    assert rel.len() == 2u64
+    assert rel[0].name == "shift"
+    assert rel[1].name == "ctrl"
+    assert holding_is_empty(h)
+}
+
+test "holding_rejects_double_button_but_refreshes_key" {
+    let h = holding_new()
+    let _ = holding_record_hold(mut h, .Button, BTN_LEFT, "left button", 7u64, 0u64)?
+    assert holding_has_button(h, BTN_LEFT)
+    assert holding_has_any_button(h)
+    assert !holding_has_button(h, BTN_RIGHT)
+    match try holding_record_hold(mut h, .Button, BTN_LEFT, "left button", 7u64, 0u64) {
+        .Err(.AlreadyHeld(_)) => {},
+        _ => assert false,
+    }
+
+    // Same key twice refreshes the failsafe deadline without duplicating.
+    let _ = holding_record_hold(mut h, .Key, 29u32, "ctrl", 7u64, 1000u64)?
+    let g = holding_record_hold(mut h, .Key, 29u32, "ctrl", 7u64, 2000u64)?
+    assert h.entries.len() == 2u64
+    assert h.deadline_ms == 32000u64
+    assert g == h.generation
+}
+
+test "holding_take_item_removes_exact_entry" {
+    let h = holding_new()
+    let _ = holding_record_hold(mut h, .Key, 29u32, "ctrl", 7u64, 0u64)?
+    let _ = holding_record_hold(mut h, .Key, 42u32, "shift", 7u64, 0u64)?
+    let got = holding_take_item(mut h, .Key, 29u32)
+    match got {
+        .Some(e) => assert e.name == "ctrl",
+        .None => assert false,
+    }
+    assert h.entries.len() == 1u64
+    assert (holding_take_item(mut h, .Key, 29u32)) is .None
+}
+
+test "held_failsafe_30s_counter" {
+    // Port of the oracle failsafe segment: an older deadline can never
+    // release a newer hold (monotonic generation gate).
+    let h = holding_new()
+    let g1 = holding_record_hold(mut h, .Key, 29u32, "ctrl", 7u64, 1000u64)?
+    assert h.deadline_ms == 31000u64
+    // Still held just before the deadline.
+    assert holding_check_failsafe(mut h, 30999u64, g1).is_empty()
+    // A second hold bumps the generation and extends the deadline.
+    let g2 = holding_record_hold(mut h, .Key, 42u32, "shift", 7u64, 2000u64)?
+    assert g2 != g1
+    // Stale generation at the old deadline releases nothing.
+    assert holding_check_failsafe(mut h, 31000u64, g1).is_empty()
+    assert h.entries.len() == 2u64
+    // Current generation before its deadline releases nothing.
+    assert holding_check_failsafe(mut h, 31999u64, g2).is_empty()
+    // At the newest deadline everything releases in reverse order.
+    let rel = holding_check_failsafe(mut h, 32000u64, g2)
+    assert rel.len() == 2u64
+    assert rel[0].name == "shift"
+    assert rel[1].name == "ctrl"
+    assert holding_is_empty(h)
+}
+
+test "holding_close_seals_tracker" {
+    let h = holding_new()
+    let _ = holding_record_hold(mut h, .Key, 29u32, "ctrl", 7u64, 0u64)?
+    let drained = holding_close_and_drain(mut h)
+    assert drained.len() == 1u64
+    assert h.closed
+    match try holding_record_hold(mut h, .Key, 42u32, "shift", 7u64, 0u64) {
+        .Err(.SessionClosing) => {},
+        _ => assert false,
+    }
+}
+
+test "held_lift_for_approval" {
+    let h = holding_new()
+    let _ = holding_record_hold(mut h, .Key, 29u32, "ctrl", 7u64, 0u64)?
+    let _ = holding_record_hold(mut h, .Key, 42u32, "shift", 7u64, 0u64)?
+    let (release_order, original) = holding_lift(mut h)?
+    assert release_order.len() == 2u64
+    assert release_order[0].name == "shift"
+    assert release_order[1].name == "ctrl"
+    assert original.len() == 2u64
+    assert original[0].name == "ctrl"
+    assert original[1].name == "shift"
+    assert holding_is_empty(h)
+
+    // press_again restores the lifted keys in original order.
+    holding_press_again(mut h, original.view_of(), 5000u64)?
+    let names = holding_names(h)
+    assert names.len() == 2u64
+    assert names[0] == "ctrl"
+    assert names[1] == "shift"
+
+    // A held mouse button fails the lift AFTER releasing everything.
+    let _ = holding_record_hold(mut h, .Button, BTN_LEFT, "left button", 7u64, 5000u64)?
+    match try holding_lift(mut h) {
+        .Err(.HeldButtonBlocksLift(_)) => {},
+        _ => assert false,
+    }
+    assert holding_is_empty(h)
+
+    // Close during lift makes press_again fail with nothing held.
+    let h2 = holding_new()
+    let _ = holding_record_hold(mut h2, .Key, 29u32, "ctrl", 7u64, 0u64)?
+    let (_, saved) = holding_lift(mut h2)?
+    let _ = holding_close_and_drain(mut h2)
+    match try holding_press_again(mut h2, saved.view_of(), 0u64) {
+        .Err(.SessionClosing) => {},
+        _ => assert false,
+    }
+    assert holding_is_empty(h2)
+}
+
+test "spot_to_area_coords_clamps_mutter_edges" {
+    let r = EiRegion {
+        x: 100u32, y: 50u32, width: 800u32, height: 600u32,
+        scale: 1.0f32, mapping_id: .None,
+    }
+    let (x0, y0) = spot_to_area_coords(r, 0.0, 0.0)
+    assert x0 == 100.0f32
+    assert y0 == 50.0f32
+    // Exact right/bottom edge clamps to size-1 (Mutter drops the edge).
+    let (x1, y1) = spot_to_area_coords(r, 1.0, 1.0)
+    assert x1 == 899.0f32
+    assert y1 == 649.0f32
+    // Out-of-range fractions clamp instead of wrapping.
+    let (x2, y2) = spot_to_area_coords(r, -0.5, 2.0)
+    assert x2 == 100.0f32
+    assert y2 == 649.0f32
+    // Midpoint maps linearly.
+    let (x3, y3) = spot_to_area_coords(r, 0.5, 0.5)
+    assert x3 == 500.0f32
+    assert y3 == 350.0f32
+    // Degenerate zero-size region cannot divide or trap.
+    let z = EiRegion {
+        x: 0u32, y: 0u32, width: 0u32, height: 0u32,
+        scale: 1.0f32, mapping_id: .None,
+    }
+    let (zx, zy) = spot_to_area_coords(z, 0.5, 0.5)
+    assert zx == 0.0f32
+    assert zy == 0.0f32
+}
+
+test "mouse_button_codes_and_names" {
+    assert button_evdev_code(.Left) == 0x110u32
+    assert button_evdev_code(.Right) == 0x111u32
+    assert button_evdev_code(.Middle) == 0x112u32
+    assert button_display_name(.Left) == "left button"
+    assert button_display_name(.Middle) == "middle button"
+    assert (parse_mouse_button("left")) == .Some(.Left)
+    assert (parse_mouse_button("nope")) is .None
+}
+
+test "drag_step_count_clamps_12_to_40" {
+    assert drag_step_count(0.0, 0.0) == 12u32
+    assert drag_step_count(60.0, 80.0) == 12u32
+    assert drag_step_count(400.0, 0.0) == 20u32
+    assert drag_step_count(2000.0, 0.0) == 40u32
+}
+
+priv fn assert_drag_events_balanced(events: [InputActionEvent]) {
+    // Every press has exactly one matching release, button-up first.
+    let downs_btn: Vec<u32> = []
+    let downs_key: Vec<u32> = []
+    let ups_btn: Vec<u32> = []
+    let ups_key: Vec<u32> = []
+    for i in 0u64..events.len() {
+        match events[i] {
+            .ButtonDown(c) => downs_btn.push(c),
+            .ButtonUp(c) => ups_btn.push(c),
+            .KeyDown(c) => downs_key.push(c),
+            .KeyUp(c) => ups_key.push(c),
+            _ => {},
+        }
+    }
+    assert downs_btn.len() == ups_btn.len()
+    assert downs_key.len() == ups_key.len()
+    // Button-up precedes all key-ups (reverse-order unwind).
+    let first_key_up: Option<u64> = .None
+    let last_btn_up: Option<u64> = .None
+    for i in 0u64..events.len() {
+        match events[i] {
+            .KeyUp(_) => if first_key_up is .None { first_key_up = .Some(i) },
+            .ButtonUp(_) => last_btn_up = .Some(i),
+            _ => {},
+        }
+    }
+    match (last_btn_up, first_key_up) {
+        (.Some(b), .Some(k)) => assert b < k,
+        _ => {},
+    }
+}
+
+test "held_releases_on_error_cutoff_everywhere" {
+    // Port of oracle `an_action_cut_off_anywhere_leaves_nothing_down`:
+    // cancel a drag with modifiers at every 5 ms step -> nothing stays down.
+    let mods: Vec<u32> = [29u32, 42u32]
+    let cut: u64 = 0
+    while cut <= 600u64 {
+        let (events, cancelled) = run_drag_with_cutoff(
+            0.0, 0.0, 300.0, 200.0, .Left, mods.view_of(), .Some(cut),
+        )
+        assert_drag_events_balanced(events.view_of())
+        if cut == 0u64 {
+            assert cancelled
+            assert events.is_empty()
+        }
+        cut += 5u64
+    }
+    // Uncut drag completes with the button pressed exactly once.
+    let (full, cancelled_full) = run_drag_with_cutoff(
+        0.0, 0.0, 300.0, 200.0, .Left, mods.view_of(), .None,
+    )
+    assert !cancelled_full
+    assert_drag_events_balanced(full.view_of())
+    let downs: u64 = 0
+    for i in 0u64..full.len() {
+        if full[i] is .ButtonDown(_) { downs += 1u64 }
+    }
+    assert downs == 1u64
+}

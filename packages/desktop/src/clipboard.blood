@@ -1,0 +1,329 @@
+namespace bloody_stoop_desktop
+
+// Clipboard portal save / offer / paste / restore state machine (oracle clipboard.rs parity).
+// Never logs clipboard contents.
+
+pub const QUIET_BEFORE_NEXT_MS: u64 = 500u64
+pub const QUIET_BEFORE_RESTORE_MS: u64 = 3_000u64
+pub const MAX_QUIET_MS: u64 = 5_000u64
+pub const CLIP_READ_TIMEOUT_MS: u64 = 2_000u64
+pub const CLIP_OFFER_TIMEOUT_MS: u64 = 5_000u64
+pub const CLIP_DELIVER_TIMEOUT_MS: u64 = 1_000u64
+pub const CLIP_CLOSE_RESTORE_MS: u64 = 500u64
+pub const CLIP_MAX_BYTES: u64 = 67_108_864u64
+pub const CLIP_MAX_CHECKED: u64 = 1_048_576u64
+
+pub const CLIP_EMPTY_SENTINEL_MIME: str = "application/x-bloody-stoop-empty"
+
+pub fn clip_text_aliases() -> Vec<str> {
+    [
+        "text/plain;charset=utf-8",
+        "UTF8_STRING",
+        "text/plain",
+        "STRING",
+        "TEXT",
+    ]
+}
+
+pub fn clip_is_text_mime(mime: str) -> bool {
+    mime == "text/plain;charset=utf-8" ||
+    mime == "UTF8_STRING" ||
+    mime == "text/plain" ||
+    mime == "STRING" ||
+    mime == "TEXT"
+}
+
+pub fn clip_is_saveable_mime(mime: str) -> bool {
+    mime.contains("/") || clip_is_text_mime(mime)
+}
+
+@derive(Eq, Show)
+pub enum ClipboardError {
+    NotEnabled,
+    LostAllContent(str),
+    ReadFailed(str),
+    TooLarge,
+    OfferFailed(str),
+}
+
+pub struct SavedMime {
+    pub mime: str,
+    pub data: Vec<u8>,
+}
+
+@derive(Copy, Eq, Show)
+pub enum RestoreDecision {
+    NoOp,
+    WaitUntil(u64),
+    AbandonedUserCopied,
+    RestoreSaved,
+    RestoreEmptySacrificial,
+}
+
+@derive(Copy, Eq, Show)
+pub struct PasteOutcome {
+    pub delivered: bool,
+    pub clipboard_lost: bool,
+}
+
+pub struct ClipboardState {
+    pub enabled: bool,
+    pub session_is_owner: bool,
+    pub owner_seq: u64,
+    pub current_mimes: Vec<str>,
+    // Offered text during active paste
+    pub offered_text: Option<Vec<u8>>,
+    pub offer_mutter_copied: bool,
+    pub non_copy_read_seen: bool,
+    // Saved user clipboard awaiting restore
+    pub has_saved: bool,
+    pub saved_items: Vec<SavedMime>,
+    pub saved_was_empty: bool,
+    pub clipboard_lost: bool,
+    // Quiet-window timestamps (monotonic ms)
+    pub paste_ended_ms: u64,
+    pub last_read_ms: u64,
+    pub restore_pending: bool,
+    pub turn_locked: bool,
+    // Audit log of SetSelection calls (MIME lists) for offline state-machine tests
+    pub selection_history: Vec<Vec<str>>,
+}
+
+pub fn clipboard_state_new(enabled: bool) -> ClipboardState {
+    ClipboardState {
+        enabled: enabled,
+        session_is_owner: false,
+        owner_seq: 0u64,
+        current_mimes: [],
+        offered_text: .None,
+        offer_mutter_copied: false,
+        non_copy_read_seen: false,
+        has_saved: false,
+        saved_items: [],
+        saved_was_empty: false,
+        clipboard_lost: false,
+        paste_ended_ms: 0u64,
+        last_read_ms: 0u64,
+        restore_pending: false,
+        turn_locked: false,
+        selection_history: [],
+    }
+}
+
+// Compute remaining wait before the next paste may start (QUIET_BEFORE_NEXT=500ms after last read,
+// capped at MAX_QUIET=5000ms after paste end).
+pub fn clipboard_finish_wait_ms(st: ClipboardState, now_ms: u64) -> u64 {
+    if !st.restore_pending {
+        return 0u64
+    }
+    let quiet_end = sat_add_u64(st.last_read_ms, QUIET_BEFORE_NEXT_MS)
+    let hard_cap = sat_add_u64(st.paste_ended_ms, MAX_QUIET_MS)
+    let target = if quiet_end < hard_cap { quiet_end } else { hard_cap }
+    if now_ms >= target {
+        0u64
+    } else {
+        target - now_ms
+    }
+}
+
+// Save user's clipboard items from a reader callback map.
+// Refuses the paste entirely if nothing was saved AND at least one advertised type was lost!
+pub fn clipboard_save_snapshot(
+    mut st: ClipboardState,
+    available_mimes: [str],
+    readable_items: [SavedMime],
+    any_read_failed: bool,
+) -> bool fails { ClipboardError } {
+    if !st.enabled {
+        fail .NotEnabled
+    }
+    let saved: Vec<SavedMime> = []
+    let total_bytes: u64 = 0
+    let lost = any_read_failed
+
+    for i in 0u64..readable_items.len() {
+        let item_len = readable_items[i].data.len()
+        if total_bytes + item_len > CLIP_MAX_BYTES {
+            lost = true
+            continue
+        }
+        total_bytes += item_len
+        saved.push(SavedMime {
+            mime: readable_items[i].mime.clone(),
+            data: readable_items[i].data.clone(),
+        })
+    }
+
+    // Check if any saveable advertised MIME is missing from readable_items.
+    let saveable_count: u64 = 0
+    for i in 0u64..available_mimes.len() {
+        if clip_is_saveable_mime(available_mimes[i]) {
+            saveable_count += 1u64
+            let found = false
+            for j in 0u64..saved.len() {
+                if saved[j].mime == available_mimes[i] {
+                    found = true
+                    break
+                }
+            }
+            if !found {
+                lost = true
+            }
+        }
+    }
+
+    if saved.is_empty() && lost && saveable_count > 0u64 {
+        fail .LostAllContent("could not save any clipboard content before pasting")
+    }
+
+    st.has_saved = true
+    st.saved_was_empty = saved.is_empty()
+    st.saved_items = move saved
+    st.clipboard_lost = lost
+    lost
+}
+
+// Offer text under all 5 text aliases (requires PasteEmitProof from guard_bridge.blood!).
+pub fn clipboard_begin_offer(
+    mut st: ClipboardState,
+    text: str,
+    paste_codes: [u32],
+    paste_strokes: [bloody_stoop.Stroke],
+    move proof: PasteEmitProof,
+    session_id: u64,
+    client_id: u64,
+    guard_generation: u64,
+) -> Vec<str> fails { ClipboardError } {
+    let expected = paste_proof_fingerprint(text, paste_codes, paste_strokes)
+    if !paste_proof_allows(
+        move proof, session_id, client_id, guard_generation, expected.view_of(),
+    ) {
+        fail .OfferFailed("clipboard proof does not match this offer")
+    }
+    if !st.enabled {
+        fail .NotEnabled
+    }
+    let mimes = clip_text_aliases()
+    st.offered_text = .Some(str_bytes(text))
+    st.offer_mutter_copied = false
+    st.non_copy_read_seen = false
+    st.selection_history.push(mimes.clone())
+    mimes
+}
+
+// Process SelectionOwnerChanged signal in stream order.
+pub fn clipboard_on_owner_changed(
+    mut st: ClipboardState,
+    session_is_owner: bool,
+    mimes: [str],
+) {
+    st.owner_seq += 1u64
+    st.session_is_owner = session_is_owner
+    let copy: Vec<str> = []
+    for i in 0u64..mimes.len() {
+        copy.push(mimes[i].clone())
+    }
+    st.current_mimes = move copy
+    if !session_is_owner && st.restore_pending {
+        // Something new was copied by the user/app -> new copy wins over restore!
+        st.restore_pending = false
+        st.has_saved = false
+        st.saved_items = []
+        st.offered_text = .None
+    }
+}
+
+// Process SelectionTransfer signal in stream order.
+// First transfer after a new offer is Mutter's eager backup copy; subsequent reads mark delivered.
+pub fn clipboard_on_transfer(
+    mut st: ClipboardState,
+    mime: str,
+    now_ms: u64,
+) -> Option<Vec<u8>> {
+    st.last_read_ms = now_ms
+    if st.offered_text is .Some(bytes) {
+        if !st.offer_mutter_copied {
+            st.offer_mutter_copied = true
+        } else {
+            st.non_copy_read_seen = true
+        }
+        if clip_is_text_mime(mime) {
+            return .Some(bytes.clone())
+        }
+        return .None
+    }
+    // Serving restored saved items
+    for i in 0u64..st.saved_items.len() {
+        if st.saved_items[i].mime == mime {
+            return .Some(st.saved_items[i].data.clone())
+        }
+    }
+    .None
+}
+
+// Mark paste chord finished and arm background restore timer.
+pub fn clipboard_mark_paste_ended(mut st: ClipboardState, now_ms: u64) -> PasteOutcome {
+    st.paste_ended_ms = now_ms
+    if st.last_read_ms < now_ms {
+        st.last_read_ms = now_ms
+    }
+    st.restore_pending = true
+    PasteOutcome {
+        delivered: st.non_copy_read_seen,
+        clipboard_lost: st.clipboard_lost,
+    }
+}
+
+// Evaluate background restore state machine (QUIET_BEFORE_RESTORE=3s, capped MAX_QUIET=5s).
+pub fn clipboard_evaluate_restore(mut st: ClipboardState, now_ms: u64) -> RestoreDecision {
+    if !st.restore_pending {
+        return .NoOp
+    }
+    if !st.session_is_owner {
+        st.restore_pending = false
+        st.has_saved = false
+        st.saved_items = []
+        st.offered_text = .None
+        return .AbandonedUserCopied
+    }
+    let quiet_target = sat_add_u64(st.last_read_ms, QUIET_BEFORE_RESTORE_MS)
+    let hard_cap = sat_add_u64(st.paste_ended_ms, MAX_QUIET_MS)
+    let target = if quiet_target < hard_cap { quiet_target } else { hard_cap }
+    if now_ms < target {
+        return .WaitUntil(target)
+    }
+    clipboard_execute_restore_now(mut st)
+}
+
+// Immediate restore (used when quiet window elapses OR on session end / kill).
+// Empty-saved case uses sacrificial application/x-bloody-stoop-empty offer first so Mutter
+// does not resurrect the last pasted text.
+pub fn clipboard_execute_restore_now(mut st: ClipboardState) -> RestoreDecision {
+    st.restore_pending = false
+    st.offered_text = .None
+    if !st.has_saved {
+        return .NoOp
+    }
+    if st.saved_was_empty || st.saved_items.is_empty() {
+        st.selection_history.push([CLIP_EMPTY_SENTINEL_MIME])
+        st.selection_history.push([])
+        st.has_saved = false
+        return .RestoreEmptySacrificial
+    }
+    let mimes: Vec<str> = []
+    for i in 0u64..st.saved_items.len() {
+        mimes.push(st.saved_items[i].mime.clone())
+    }
+    st.selection_history.push(move mimes)
+    .RestoreSaved
+}
+
+// Validates checked clipboard text read (<= 1 MiB, valid UTF-8) under clipboard turn lock.
+pub fn clipboard_validate_checked_bytes(bytes: [u8]) -> str fails { ClipboardError } {
+    if bytes.len() > CLIP_MAX_CHECKED {
+        fail .TooLarge
+    }
+    std.text.from_utf8_slice(bytes) catch {
+        std.Malformed { .. } => fail .ReadFailed("clipboard text is not valid UTF-8"),
+    }
+}
