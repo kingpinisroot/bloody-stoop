@@ -515,3 +515,17 @@ test "R3-02 letter boundaries differ from OTHERS and verb token boundaries" {
     assert is_question("What٣") && then_en("saved the٣.")
     assert !others("hat٣",tokens("hat٣")) && claims("I sent٣.")==""
 }
+
+test "THEN_EN ran continuation boundary" {
+    assert claims("I found and rané.")!=""
+    let s1=new_run("")
+    assert say(mut s1,"I found and rané.").contains("\"status\":\"question\"")
+    assert claims("I found and ran文.")!=""
+    let s2=new_run("")
+    assert say(mut s2,"I found and ran文.").contains("\"status\":\"question\"")
+    assert claims("I found and ran into a bug.")==""
+    assert claims("I found and ran out.")==""
+    assert claims("I found and ran the script.")!=""
+    assert claims("I found and ran Into.")!=""
+    assert claims("I rané.")==""
+}

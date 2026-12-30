@@ -1918,7 +1918,7 @@ priv fn then_en(part: str) -> bool {
     while end<part.len() && word_byte(part.byte(end)) { end+=1 }
     let verb: view str=part[start..end]
     if !member(verb,if base_verb { VERB_DO } else { VERB_DID }) { return false }
-    if verb=="ran" && !did(ws,j) { return false }
+    if verb=="ran" && (part[end..part.len()].starts_with(" into") || part[end..part.len()].starts_with(" out")) { return false }
     if scalar(part,end)==32 {
         if named(scalar(part,end+1)) { return true }
         let stop=end+1
