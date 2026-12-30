@@ -87,4 +87,4 @@ flock /tmp/bloody-stoop-build.lock bash -c '
 - **Evidence over claims:** Nothing counts as done without empirical compiler, test, oracle, and read-only audit output.
 - **Disjoint parallel scopes:** Parallel agents receive strictly non-overlapping file paths. Never overwrite another running agent's file.
 - **Secret hygiene:** Never read, print, log, cache, or commit `.env` files, API keys, tokens, or raw sensitive inputs. Stderr diagnostics must remain redacted/minimal.
-- **Git safety:** Work exclusively inside `/home/leon211/.t3/projects/bloody-stoop`. **Do not `git commit` until Gate 4 passes.** **Never run `git push`.**
+- **Git safety:** Work exclusively inside `/home/leon211/.t3/projects/bloody-stoop`. **Do not `git commit` until Gate 4 passes.** **Only run `git push` on explicit user request.**
