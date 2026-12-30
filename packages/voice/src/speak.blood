@@ -1,0 +1,361 @@
+namespace bloody_stoop_voice
+
+// Piper -> buffered player pipeline with next-player retry and spd-say fallback.
+// Zero idle processes: processes exist only during an active speak_utterance() call.
+
+pub const SPEAK_LONGEST_CHARS: u64 = 400u64
+pub const SPEAK_MOST_BYTES: u64 = 16_777_216u64
+pub const SPEAK_LOG_CAP: u64 = 8_192u64
+
+@derive(Eq, Show)
+pub enum SpeakError {
+    PiperFailed { detail: str },
+    NoSound,
+    PlayerFailed { detail: str },
+    SystemMissing,
+    SystemFailed { detail: str },
+}
+
+pub fn SpeakError.message(e: SpeakError) -> str {
+    match e {
+        .PiperFailed { detail } => "Piper failed: $detail",
+        .NoSound => "Piper made no sound",
+        .PlayerFailed { detail } => detail.clone(),
+        .SystemMissing => "There is no speech output, spd-say is missing",
+        .SystemFailed { detail } => detail.clone(),
+    }
+}
+
+pub fn normalize_speech_text(text: str) -> str {
+    let words_vec = text.split_whitespace()
+    if words_vec.is_empty() {
+        return ""
+    }
+    let joined = std.text.join(words_vec, " ")
+    let out = std.text.Builder.with_capacity(joined.len())
+    let count: u64 = 0u64
+    let at: u64 = 0u64
+    while at < joined.len() && count < SPEAK_LONGEST_CHARS {
+        let dec = std.text.decode_char(joined, at)
+        out.push_char(dec.c)
+        at += dec.len
+        count += 1u64
+    }
+    out.finish()
+}
+
+pub fn speech_timeout_ns(text: str) -> u64 {
+    (5_000u64 + 100u64 * text.char_count()) * 1_000_000u64
+}
+
+pub struct SpeakPlan {
+    language: Language,
+    voice: Option<VoicePin>,
+}
+
+pub struct SpeakerConfig {
+    piper_bin: Option<str> = .None,
+    models_dir: str = "",
+    system_bin: Option<str> = .None,
+    players: Vec<str> = [],
+    speech_engine: SpeechEngine = .Piper,
+    speech_language: Language = .Auto,
+    ui_language: Language = .Auto,
+    german_voice: str = "",
+    english_voice: str = "",
+}
+
+pub fn SpeakerConfig.has_system(cfg: SpeakerConfig) -> bool {
+    cfg.system_bin is .Some(_)
+}
+
+priv fn file_exists(path: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(path) catch {
+        std.sys.IoError { .. } => return false,
+    }
+    st.kind == .File
+}
+
+pub fn SpeakerConfig.voice_ready(cfg: SpeakerConfig, voice: VoicePin) -> bool needs { std.sys.Fs } {
+    if cfg.players.is_empty() || cfg.models_dir.is_empty() {
+        return false
+    }
+    let .Some(prog) = cfg.piper_bin else { return false }
+    if !file_exists(prog) {
+        return false
+    }
+    file_exists("${cfg.models_dir}/${voice.id}.onnx")
+        && file_exists("${cfg.models_dir}/${voice.id}.onnx.json")
+}
+
+pub fn SpeakerConfig.can_speak(cfg: SpeakerConfig) -> bool needs { std.sys.Fs } {
+    if cfg.has_system() {
+        return true
+    }
+    let de = pick_voice(.De, cfg.german_voice, cfg.english_voice)
+    let en = pick_voice(.En, cfg.german_voice, cfg.english_voice)
+    cfg.voice_ready(de) || cfg.voice_ready(en)
+}
+
+pub fn SpeakerConfig.plan(cfg: SpeakerConfig, text: str) -> SpeakPlan needs { std.sys.Fs } {
+    let lang = spoken_language(cfg.speech_language, cfg.ui_language, text)
+    let wanted = cfg.speech_engine == .Piper || !cfg.has_system()
+    let chosen = pick_voice(lang, cfg.german_voice, cfg.english_voice)
+    let voice_opt: Option<VoicePin> = if wanted && cfg.voice_ready(chosen) {
+        .Some(move chosen)
+    } else {
+        .None
+    }
+    SpeakPlan { language: lang, voice: move voice_opt }
+}
+
+pub service SpeechRunner {
+    fn run_piper(cmd: std.sys.Command, stdin_line: str, timeout_ns: u64) -> Vec<u8> fails { SpeakError };
+    fn run_player(cmd: std.sys.Command, pcm: [u8]) fails { SpeakError };
+    fn run_system(cmd: std.sys.Command) fails { SpeakError };
+    fn run_system_cancel(cmd: std.sys.Command);
+}
+
+priv fn last_non_empty_line(text: str) -> Option<str> {
+    let lines = text.lines()
+    let i = lines.len()
+    while i > 0u64 {
+        i -= 1u64
+        let t = lines[i].trim()
+        if !t.is_empty() {
+            return .Some(move t)
+        }
+    }
+    .None
+}
+
+pub layer SpeechRunner.Live: SpeechRunner needs { std.sys.Process } {
+    fn run_piper(cmd: std.sys.Command, stdin_line: str, timeout_ns: u64) -> Vec<u8> fails { SpeakError } {
+        let opts = std.sys.SpawnOptions {
+            stdin: .Pipe,
+            stdout: .Capture,
+            stderr: .Capture,
+            own_group: true,
+            reset_sigpipe: true,
+        }
+        let child = std.sys.spawn_io(cmd, opts) catch {
+            std.sys.IoError { .. } => fail .PiperFailed { detail: "Piper does not start" },
+        }
+        let in_bytes = std.bytes.Bytes.new()
+        in_bytes.push_str(stdin_line)
+        in_bytes.push_byte(10u8)
+        let _ = try child.write_all(in_bytes.view_of())
+        child.close_stdin()
+
+        let pcm = std.bytes.Bytes.new()
+        let err_log = std.bytes.Bytes.new()
+        let chunk = std.bytes.Bytes.with_capacity(65_536u64)
+        let start_ns = std.perf.now_ns()
+        let exit_opt: Option<std.sys.Exit> = .None
+        loop {
+            let elapsed = std.perf.now_ns() - start_ns
+            if elapsed >= timeout_ns {
+                child.abort()
+                fail .PiperFailed { detail: "Piper takes too long" }
+            }
+            let rem = timeout_ns - elapsed
+            let wait_ns = if rem < 100_000_000u64 { rem } else { 100_000_000u64 }
+            chunk.clear()
+            let got_out = child.read_stdout_within(mut chunk, wait_ns) catch {
+                std.sys.IoError { .. } => 0u64,
+            }
+            if got_out > 0u64 {
+                if pcm.len() + got_out > SPEAK_MOST_BYTES {
+                    child.abort()
+                    fail .PiperFailed { detail: "Piper does not come to an end" }
+                }
+                pcm.push_bytes(chunk.view_of())
+            }
+            chunk.clear()
+            let got_err = child.read_stderr_within(mut chunk, 10_000_000u64) catch {
+                std.sys.IoError { .. } => 0u64,
+            }
+            if got_err > 0u64 {
+                err_log.push_bytes(chunk.view_of())
+                if err_log.len() > SPEAK_LOG_CAP {
+                    let drop_n = err_log.len() - SPEAK_LOG_CAP
+                    err_log.consume(drop_n)
+                }
+            }
+            if got_out == 0u64 && got_err == 0u64 {
+                let st = child.try_wait() catch {
+                    std.sys.IoError { .. } => .Some(std.sys.Exit.Unknown),
+                }
+                if st is .Some(ex) {
+                    exit_opt = .Some(ex)
+                    break
+                }
+            }
+        }
+        let final_exit = match exit_opt {
+            .Some(ex) => {
+                child.abort()
+                ex
+            },
+            .None => child.wait() catch {
+                std.sys.IoError { .. } => std.sys.Exit.Unknown,
+            },
+        }
+        match final_exit {
+            .Code { code } => {
+                if code != 0u8 {
+                    let log_txt = std.text.from_utf8_lossy(err_log.view_of())
+                    let detail = last_non_empty_line(log_txt) ?? "exit status: $code"
+                    fail .PiperFailed { detail }
+                }
+            },
+            .Signal { number } => fail .PiperFailed { detail: "signal $number" },
+            .Unknown => fail .PiperFailed { detail: "unknown exit status" },
+        }
+        if pcm.is_empty() {
+            fail .NoSound
+        }
+        pcm.into_vec()
+    }
+
+    fn run_player(cmd: std.sys.Command, pcm: [u8]) fails { SpeakError } {
+        let opts = std.sys.SpawnOptions {
+            stdin: .Pipe,
+            stdout: .Null,
+            stderr: .Null,
+            own_group: true,
+            reset_sigpipe: true,
+        }
+        let child = std.sys.spawn_io(cmd, opts) catch {
+            std.sys.IoError { .. } => fail .PlayerFailed { detail: "player does not start" },
+        }
+        let wr_res = try child.write_all(pcm)
+        child.close_stdin()
+        if wr_res is .Err(_) {
+            child.abort()
+            fail .PlayerFailed { detail: "player closed stdin early" }
+        }
+        let ex = child.wait() catch {
+            std.sys.IoError { .. } => fail .PlayerFailed { detail: "player wait failed" },
+        }
+        match ex {
+            .Code { code } => {
+                if code != 0u8 {
+                    fail .PlayerFailed { detail: "player exited with status $code" }
+                }
+            },
+            .Signal { .. } | .Unknown => fail .PlayerFailed { detail: "player terminated abnormally" },
+        }
+    }
+
+    fn run_system(cmd: std.sys.Command) fails { SpeakError } {
+        let opts = std.sys.SpawnOptions {
+            stdin: .Null,
+            stdout: .Null,
+            stderr: .Null,
+            own_group: true,
+            reset_sigpipe: true,
+        }
+        let child = std.sys.spawn_io(cmd, opts) catch {
+            std.sys.IoError { .. } => fail .SystemFailed { detail: "spd-say does not start" },
+        }
+        let ex = child.wait() catch {
+            std.sys.IoError { .. } => fail .SystemFailed { detail: "spd-say failed" },
+        }
+        match ex {
+            .Code { code } => {
+                if code != 0u8 {
+                    fail .SystemFailed { detail: "spd-say failed with exit status: $code" }
+                }
+            },
+            .Signal { .. } | .Unknown => fail .SystemFailed { detail: "spd-say terminated" },
+        }
+    }
+
+    fn run_system_cancel(cmd: std.sys.Command) {
+        let opts = std.sys.SpawnOptions {
+            stdin: .Null,
+            stdout: .Null,
+            stderr: .Null,
+            own_group: true,
+            reset_sigpipe: true,
+        }
+        let child_res = try std.sys.spawn_io(cmd, opts)
+        match move child_res {
+            .Ok(child) => {
+                let c = move child
+                let _ = try c.wait_within(2_000_000_000u64)
+                c.abort()
+            },
+            .Err(_) => {},
+        }
+    }
+}
+
+priv fn play_buffered_pcm(players: [str], rate: u32, pcm: [u8]) needs { SpeechRunner } fails { SpeakError } {
+    if pcm.is_empty() {
+        fail .NoSound
+    }
+    for i in 0u64..players.len() {
+        let cmd = player_command(players[i], rate)
+        let res = try SpeechRunner.run_player(cmd, pcm)
+        if res is .Ok(_) {
+            return
+        }
+    }
+    fail .PlayerFailed { detail: "No program could play the sound" }
+}
+
+priv fn speak_via_piper(cfg: SpeakerConfig, voice: VoicePin, text: str)
+    needs { std.sys.Fs, SpeechRunner }
+    fails { SpeakError }
+{
+    let .Some(prog) = cfg.piper_bin else { fail .PiperFailed { detail: "Piper is not installed" } }
+    let cmd = piper_command(prog, cfg.models_dir, voice)
+    let rate = read_voice_sample_rate("${cfg.models_dir}/${voice.id}.onnx.json")
+    let pcm = SpeechRunner.run_piper(cmd, text, speech_timeout_ns(text))?
+    play_buffered_pcm(cfg.players.view_of(), rate, pcm.view_of())?
+}
+
+priv fn speak_via_system(cfg: SpeakerConfig, lang: Language, text: str)
+    needs { SpeechRunner }
+    fails { SpeakError }
+{
+    let .Some(prog) = cfg.system_bin else { fail .SystemMissing }
+    SpeechRunner.run_system_cancel(spd_say_cancel_command(prog))
+    let cmd = spd_say_command(prog, lang, text)
+    SpeechRunner.run_system(cmd)?
+}
+
+pub fn speak_utterance(cfg: SpeakerConfig, raw_text: str) -> Option<str>
+    needs { std.sys.Fs, SpeechRunner }
+{
+    let text = normalize_speech_text(raw_text)
+    if text.is_empty() {
+        return .None
+    }
+    let plan = cfg.plan(text)
+    let piper_problem: Option<str> = match plan.voice {
+        .Some(voice) => {
+            let res = try speak_via_piper(cfg, voice, text)
+            match res {
+                .Ok(_) => return .None,
+                .Err(e) => .Some(e.message()),
+            }
+        },
+        .None => .None,
+    }
+    let sys_res = try speak_via_system(cfg, plan.language, text)
+    match (piper_problem, sys_res) {
+        (.Some(why), .Ok(_)) => .Some("The system voice took over. $why."),
+        (.Some(why), .Err(_)) => .Some("$why."),
+        (.None, .Err(e)) => .Some("${e.message()}."),
+        (.None, .Ok(_)) => .None,
+    }
+}
+
+pub fn stop_system_speech(cfg: SpeakerConfig) needs { SpeechRunner } {
+    if cfg.system_bin is .Some(prog) {
+        SpeechRunner.run_system_cancel(spd_say_cancel_command(prog))
+    }
+}

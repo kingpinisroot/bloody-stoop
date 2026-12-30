@@ -1,0 +1,366 @@
+namespace bloody_stoop_voice
+
+// Pure argv-only Command builders for Piper TTS, audio players (pw-play/paplay/aplay),
+// spd-say fallback, mouse-tool rejection (gi.repository), and env-scrubbed --help probe.
+// Strictly argv-only Process spawning (no shell interpolation anywhere).
+
+pub const USUAL_RATE: u32 = 22_050u32
+pub const PROBE_PATIENCE_NS: u64 = 10_000_000_000u64
+pub const PROBE_MAX_HELP_BYTES: u64 = 65_536u64
+
+priv fn session_env_names() -> [str; 5] {
+    ["DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"]
+}
+
+pub fn path_basename(path: str) -> str {
+    let slash = path.rfind("/") ?? path.len()
+    if slash == path.len() {
+        path.clone()
+    } else {
+        path[slash + 1u64..path.len()].clone()
+    }
+}
+
+pub fn piper_command(program: str, models_dir: str, voice: VoicePin) -> std.sys.Command {
+    let model = "$models_dir/${voice.id}.onnx"
+    let config = "$models_dir/${voice.id}.onnx.json"
+    let cmd = std.sys.command(program)
+    std.sys.arg(mut cmd, "--model")
+    std.sys.arg(mut cmd, model)
+    std.sys.arg(mut cmd, "--config")
+    std.sys.arg(mut cmd, config)
+    std.sys.arg(mut cmd, "--output_raw")
+    cmd
+}
+
+pub fn read_voice_sample_rate(config_path: str) -> u32 needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_regular_bounded(config_path, 262_144u64) catch {
+        std.sys.IoError { .. } => return USUAL_RATE,
+    }
+    let doc = std.json.Doc.parse_bytes(raw.view_of()) catch {
+        std.json.Bad { .. } => return USUAL_RATE,
+    }
+    let root = doc.root()
+    let .Some(audio) = root.get("audio") else { return USUAL_RATE }
+    let .Some(rate_node) = audio.get("sample_rate") else { return USUAL_RATE }
+    let .Some(rate) = rate_node.as_u64() else { return USUAL_RATE }
+    if rate == 0u64 || rate > 384_000u64 {
+        return USUAL_RATE
+    }
+    rate.to_u32()
+}
+
+pub fn player_command(player: str, rate: u32) -> std.sys.Command {
+    let rate_str = "$rate"
+    let base = path_basename(player)
+    let cmd = std.sys.command(player)
+    if base == "paplay" {
+        std.sys.arg(mut cmd, "--raw")
+        std.sys.arg(mut cmd, "--format=s16le")
+        std.sys.arg(mut cmd, "--channels=1")
+        std.sys.arg(mut cmd, "--rate=$rate_str")
+    } else if base == "aplay" {
+        std.sys.arg(mut cmd, "-q")
+        std.sys.arg(mut cmd, "-t")
+        std.sys.arg(mut cmd, "raw")
+        std.sys.arg(mut cmd, "-f")
+        std.sys.arg(mut cmd, "S16_LE")
+        std.sys.arg(mut cmd, "-c")
+        std.sys.arg(mut cmd, "1")
+        std.sys.arg(mut cmd, "-r")
+        std.sys.arg(mut cmd, rate_str)
+        std.sys.arg(mut cmd, "-")
+    } else {
+        std.sys.arg(mut cmd, "--raw")
+        std.sys.arg(mut cmd, "--format")
+        std.sys.arg(mut cmd, "s16")
+        std.sys.arg(mut cmd, "--channels")
+        std.sys.arg(mut cmd, "1")
+        std.sys.arg(mut cmd, "--rate")
+        std.sys.arg(mut cmd, rate_str)
+        std.sys.arg(mut cmd, "-")
+    }
+    cmd.stdout = .Null
+    cmd.stderr = .Null
+    cmd
+}
+
+pub fn spd_say_command(program: str, lang: Language, text: str) -> std.sys.Command {
+    let lang_code = lang.code() ?? "en"
+    let cmd = std.sys.command(program)
+    std.sys.arg(mut cmd, "--wait")
+    std.sys.arg(mut cmd, "--language")
+    std.sys.arg(mut cmd, lang_code)
+    std.sys.arg(mut cmd, "--")
+    std.sys.arg(mut cmd, text)
+    cmd.stdout = .Null
+    cmd.stderr = .Null
+    cmd
+}
+
+pub fn spd_say_cancel_command(program: str) -> std.sys.Command {
+    let cmd = std.sys.command(program)
+    std.sys.arg(mut cmd, "--cancel")
+    cmd.stdout = .Null
+    cmd.stderr = .Null
+    cmd
+}
+
+pub fn scrub_session_env(vars: [(str, str)]) -> Vec<str> {
+    let drop = session_env_names()
+    let out: Vec<str> = []
+    for i in 0u64..vars.len() {
+        let k = vars[i].0
+        let skip = false
+        for j in 0u64..drop.len() {
+            if drop[j] == k {
+                skip = true
+                break
+            }
+        }
+        if !skip {
+            out.push("$k=${vars[i].1}")
+        }
+    }
+    out
+}
+
+pub fn piper_probe_command(program: str, move scrubbed_env: Vec<str>, patience_ns: u64 = PROBE_PATIENCE_NS) -> std.sys.Command {
+    let cmd = std.sys.command(program)
+    std.sys.arg(mut cmd, "--help")
+    cmd.env = .Some(move scrubbed_env)
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    std.sys.timeout(mut cmd, patience_ns)
+    cmd
+}
+
+priv const MOUSE_TOOL_CHUNK_BYTES: u64 = 4096u64
+priv const MOUSE_TOOL_OVERLAP_BYTES: u64 = 32u64
+priv const MOUSE_TOOL_SCRIPT_MAX_BYTES: u64 = 1_048_576u64
+priv const MOUSE_TOOL_BINARY_MAX_BYTES: u64 = 262_144u64
+
+pub fn is_mouse_tool_bytes(head: [u8]) -> bool {
+    let text = std.text.from_utf8_lossy(head)
+    text.contains("gi.repository")
+}
+
+pub fn is_mouse_tool(path: str) -> bool needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlock) catch {
+        std.sys.IoError { .. } => return true,
+    }
+    let chunk = std.bytes.Bytes.with_capacity(MOUSE_TOOL_CHUNK_BYTES)
+    let window = std.bytes.Bytes.with_capacity(MOUSE_TOOL_OVERLAP_BYTES + MOUSE_TOOL_CHUNK_BYTES)
+    let tail = std.bytes.Bytes.with_capacity(MOUSE_TOOL_OVERLAP_BYTES)
+    let total: u64 = 0u64
+    let is_script = false
+    let first_byte: u8 = 0u8
+    let limit: u64 = MOUSE_TOOL_BINARY_MAX_BYTES
+    let reject = false
+
+    loop {
+        if total >= limit {
+            if is_script {
+                // Fail closed if a #! script has more data past 1 MiB.
+                chunk.clear()
+                match try std.sys.Fs.read_some_max(fd, mut chunk, 1u64) {
+                    .Ok(more) => {
+                        if more > 0u64 {
+                            reject = true
+                        }
+                    },
+                    .Err(_) => {
+                        reject = true
+                    },
+                }
+            }
+            break
+        }
+        let rem = limit - total
+        let want = if rem < MOUSE_TOOL_CHUNK_BYTES { rem } else { MOUSE_TOOL_CHUNK_BYTES }
+        chunk.clear()
+        let n = match try std.sys.Fs.read_some_max(fd, mut chunk, want) {
+            .Ok(got) => got,
+            .Err(_) => {
+                reject = true
+                break
+            },
+        }
+        let cview = chunk.view_of()
+        if n == 0u64 || cview.is_empty() {
+            break
+        }
+        if total == 0u64 {
+            first_byte = cview[0u64]
+            if cview.len() >= 2u64 && first_byte == 35u8 && cview[1u64] == 33u8 {
+                is_script = true
+                limit = MOUSE_TOOL_SCRIPT_MAX_BYTES
+            }
+        } else if total == 1u64 {
+            if first_byte == 35u8 && cview[0u64] == 33u8 {
+                is_script = true
+                limit = MOUSE_TOOL_SCRIPT_MAX_BYTES
+            }
+        }
+        total += cview.len()
+
+        window.clear()
+        if !tail.is_empty() {
+            window.push_bytes(tail.view_of())
+        }
+        window.push_bytes(cview)
+        if is_mouse_tool_bytes(window.view_of()) {
+            reject = true
+            break
+        }
+
+        let wview = window.view_of()
+        let wlen = wview.len()
+        let tail_start = if wlen > MOUSE_TOOL_OVERLAP_BYTES {
+            wlen - MOUSE_TOOL_OVERLAP_BYTES
+        } else {
+            0u64
+        }
+        tail.clear()
+        tail.push_bytes(wview[tail_start..wlen])
+    }
+
+    std.sys.Fs.close_quiet(move fd)
+    reject || total == 0u64
+}
+
+pub fn help_output_is_piper(help: str) -> bool {
+    let has_model = false
+    let has_config = false
+    let has_output_raw = false
+
+    let cur = std.text.Builder.new()
+    for i in 0u64..help.len() {
+        let b = help.byte(i)
+        let is_tok = std.text.is_ascii_alnum(b) || b == 45u8 || b == 95u8
+        if is_tok {
+            cur.push_byte(b)
+        } else if cur.len() > 0u64 {
+            let tok = cur.to_str()
+            if tok == "--model" { has_model = true }
+            else if tok == "--config" { has_config = true }
+            else if tok == "--output_raw" { has_output_raw = true }
+            cur.clear()
+        }
+    }
+    if cur.len() > 0u64 {
+        let tok = cur.finish()
+        if tok == "--model" { has_model = true }
+        else if tok == "--config" { has_config = true }
+        else if tok == "--output_raw" { has_output_raw = true }
+    }
+    has_model && has_config && has_output_raw
+}
+
+pub fn probe_piper_binary(program: str, patience_ns: u64 = PROBE_PATIENCE_NS) -> bool
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process }
+{
+    if is_mouse_tool(program) {
+        return false
+    }
+    let scrubbed = scrub_session_env(std.sys.Env.vars().view_of())
+    let cmd = piper_probe_command(program, move scrubbed, patience_ns)
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Capture,
+        stderr: .Capture,
+        own_group: true,
+        reset_sigpipe: true,
+    }
+    let child = std.sys.spawn_io(cmd, opts) catch {
+        std.sys.IoError { .. } => return false,
+    }
+    let out_buf = std.bytes.Bytes.new()
+    let err_buf = std.bytes.Bytes.new()
+    let chunk = std.bytes.Bytes.with_capacity(4096u64)
+    let start_ns = std.perf.now_ns()
+    let hit_cap = false
+    loop {
+        let elapsed = std.perf.now_ns() - start_ns
+        if elapsed >= patience_ns {
+            child.abort()
+            return false
+        }
+        let rem = patience_ns - elapsed
+        let slice_ns = if rem < 100_000_000u64 { rem } else { 100_000_000u64 }
+        chunk.clear()
+        let got_out = child.read_stdout_within(mut chunk, slice_ns) catch {
+            std.sys.IoError { .. } => 0u64,
+        }
+        if got_out > 0u64 {
+            out_buf.push_bytes(chunk.view_of())
+        }
+        chunk.clear()
+        let got_err = child.read_stderr_within(mut chunk, 20_000_000u64) catch {
+            std.sys.IoError { .. } => 0u64,
+        }
+        if got_err > 0u64 {
+            err_buf.push_bytes(chunk.view_of())
+        }
+        if out_buf.len() + err_buf.len() >= PROBE_MAX_HELP_BYTES {
+            hit_cap = true
+            break
+        }
+        if got_out == 0u64 && got_err == 0u64 {
+            let done = child.try_wait() catch {
+                std.sys.IoError { .. } => .Some(std.sys.Exit.Unknown),
+            }
+            if done is .Some(_) {
+                break
+            }
+        }
+    }
+    // Always terminate any stray child process group cleanly.
+    child.abort()
+    if hit_cap {
+        return false
+    }
+    let combined = "${std.text.from_utf8_lossy(out_buf.view_of())}\n${std.text.from_utf8_lossy(err_buf.view_of())}"
+    help_output_is_piper(combined)
+}
+
+pub fn discover_piper_in_path() -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if std.sys.Env.var_non_empty("BLOODY_STOOP_PIPER_BIN") is .Some(p) {
+        return .Some(move p)
+    }
+    if std.sys.Env.var_non_empty("STOOP_PIPER_BIN") is .Some(p) {
+        return .Some(move p)
+    }
+    if std.sys.which("piper-tts", .AllowScripts) is .Some(p) {
+        if probe_piper_binary(p) {
+            return .Some(move p)
+        }
+    }
+    if std.sys.which("piper", .AllowScripts) is .Some(p) {
+        if probe_piper_binary(p) {
+            return .Some(move p)
+        }
+    }
+    .None
+}
+
+pub fn discover_players() -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    if std.sys.Env.var_non_empty("BLOODY_STOOP_AUDIO_PLAYER") is .Some(p) {
+        return [move p]
+    }
+    if std.sys.Env.var_non_empty("STOOP_AUDIO_PLAYER") is .Some(p) {
+        return [move p]
+    }
+    let out: Vec<str> = []
+    let names: [str; 3] = ["pw-play", "paplay", "aplay"]
+    for i in 0u64..names.len() {
+        if std.sys.which(names[i], .AllowScripts) is .Some(found) {
+            out.push(move found)
+        }
+    }
+    out
+}
+
+pub fn discover_system_speaker() -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    std.sys.which("spd-say", .AllowScripts)
+}

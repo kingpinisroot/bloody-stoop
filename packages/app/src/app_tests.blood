@@ -1,0 +1,297 @@
+namespace bloody_stoop_app
+
+// Gate 8a unified app & MCP test suite: mandatory named tests #15-#18 from
+// ETAPPE2_VOICE_UNIFY_BLUEPRINT.md §4 plus CLI & human-only unlock tests.
+
+// =========================================================================
+// Test #15: hard_guard_blocks_instant
+// =========================================================================
+test "hard_guard_blocks_instant" {
+    provide { bloody_stoop.HardGuard.Strict } {
+        // 1. Catastrophic typed command through core planner is hard-guard blocked in BOTH safe and full modes.
+        let safe_type = plan_call_through_core("safe", "/home/user", "type", "{\"text\":\"rm -rf /\\n\",\"critical\":false}")
+        assert safe_type.ok
+        assert safe_type.hard_guard_blocked
+        assert !safe_type.error.is_empty()
+
+        let full_type = plan_call_through_core("full", "/home/user", "type", "{\"text\":\"rm -rf /\\n\",\"critical\":false}")
+        assert full_type.ok
+        assert full_type.hard_guard_blocked
+        assert full_type.error == safe_type.error
+
+        // 2. Instant action "paste" (ctrl+v) after catastrophic prefix in terminal buffer is blocked
+        //    through the REAL core planner + HardGuard.Strict even in full mode!
+        let .Some(paste_inst) = bloody_stoop_voice.at_once("einfügen", .All) else { assert false }
+        let blocked_paste = plan_instant_through_core(paste_inst.clone(), "full", "/home/user", .Some("rm -rf "))
+        assert blocked_paste.ok
+        assert blocked_paste.hard_guard_blocked
+        assert !blocked_paste.error.is_empty()
+
+        // 3. Instant "press delete" requires human approval in safe mode (ask non-empty).
+        let .Some(del_inst) = bloody_stoop_voice.at_once("press delete", .All) else { assert false }
+        let del_plan = plan_instant_through_core(del_inst, "safe", "/home/user")
+        assert del_plan.ok
+        assert !del_plan.ask.is_empty()
+    }
+}
+
+// =========================================================================
+// Test #16: mcp_six_tools_no_unlock
+// =========================================================================
+priv fn feed_str(mut session: mcp.Session, msg: str) -> Option<mcp.Event> {
+    let b = std.bytes.Bytes.new()
+    b.push_str(msg)
+    session.feed(b.view_of())
+}
+
+priv fn drain_outbound_texts(mut session: mcp.Session) -> Vec<str> {
+    let outs = session.take_outbound()
+    let texts: Vec<str> = []
+    for o in move outs {
+        texts.push(o.bytes.to_str() ?? "")
+    }
+    texts
+}
+
+test "mcp_six_tools_no_unlock" {
+    provide { bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc } {
+        let session = new_mcp_session()?
+        let mgr = JobManager.new(false, "/home/user")
+
+        // 1. Pre-initialize tools/list and tools/call MUST be rejected (Spike §4b.2 verified!)
+        let pre_list_ev = feed_str(mut session, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{}}")
+        assert pre_list_ev is .None
+        let pre_list_out = drain_outbound_texts(mut session)
+        assert !pre_list_out.is_empty()
+        assert pre_list_out[0u64].contains("\"error\"")
+
+        let pre_call_ev = feed_str(mut session, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"stoop_status\",\"arguments\":{}}}")
+        assert pre_call_ev is .None
+        let pre_call_out = drain_outbound_texts(mut session)
+        assert !pre_call_out.is_empty()
+        assert pre_call_out[0u64].contains("\"error\"")
+
+        // 2. Initialize + notifications/initialized handshake
+        let _ = feed_str(mut session, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"test\",\"version\":\"1\"}}}")
+        let init_out = drain_outbound_texts(mut session)
+        assert !init_out.is_empty()
+        assert init_out[0u64].contains("\"stoop\"")
+
+        let _ = feed_str(mut session, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")
+        let _ = drain_outbound_texts(mut session)
+        assert session.phase() is .Ready { .. }
+
+        // 3. tools/list returns EXACTLY the 6 oracle tools, NO unlock tool!
+        let _ = feed_str(mut session, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/list\",\"params\":{}}")
+        let list_out = drain_outbound_texts(mut session)
+        assert list_out.len() == 1u64
+        let list_doc = std.json.Doc.parse(list_out[0u64])?
+        let .Some(result_node) = list_doc.root().get("result") else { assert false }
+        let .Some(tools_node) = result_node.get("tools") else { assert false }
+        assert tools_node.len() == 6u64
+        let names: Vec<str> = []
+        for i in 0u64..tools_node.len() {
+            let .Some(t) = tools_node.at(i) else { assert false }
+            let .Some(n) = t.get("name") else { assert false }
+            names.push(n.as_str() ?? "")
+        }
+        assert names == ["stoop_run_task", "stoop_task_status", "stoop_cancel_task", "stoop_kill", "stoop_status", "stoop_providers"]
+        assert !names.contains("stoop_unlock") && !names.contains("unlock")
+
+        // 4. Calling stoop_unlock -> error (rejected by Session/dispatch)
+        let unlock_ev = feed_str(mut session, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"stoop_unlock\",\"arguments\":{}}}")
+        if unlock_ev is .Some(.CallTool { call }) {
+            dispatch_mcp_call(mut session, mut mgr, move call)
+        }
+        let unlock_out = drain_outbound_texts(mut session)
+        assert !unlock_out.is_empty()
+        assert unlock_out[0u64].contains("\"error\"")
+
+        // 5. Notification tools/call (no id) executes NOTHING
+        let notif_ev = feed_str(mut session, "{\"jsonrpc\":\"2.0\",\"method\":\"tools/call\",\"params\":{\"name\":\"stoop_run_task\",\"arguments\":{\"task\":\"scroll down\"}}}")
+        assert notif_ev is .None
+        assert mgr.last is .None
+
+        // 6. Strict arg validation: mutual exclusions, unknown keys, bad monitor range
+        let bad_calls: [str; 5] = [
+            "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"stoop_run_task\",\"arguments\":{\"task\":\"scroll down\",\"window\":true,\"monitor\":\"all\"}}}",
+            "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"stoop_run_task\",\"arguments\":{\"task\":\"scroll down\",\"turbo\":true,\"provider\":\"custom\"}}}",
+            "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/call\",\"params\":{\"name\":\"stoop_run_task\",\"arguments\":{\"task\":\"scroll down\",\"yes\":true}}}",
+            "{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"tools/call\",\"params\":{\"name\":\"stoop_run_task\",\"arguments\":{\"task\":\"scroll down\",\"monitor\":100}}}",
+            "{\"jsonrpc\":\"2.0\",\"id\":14,\"method\":\"tools/call\",\"params\":{\"name\":\"stoop_status\",\"arguments\":{\"extra\":1}}}",
+        ]
+        for i in 0u64..bad_calls.len() {
+            let ev = feed_str(mut session, bad_calls[i])
+            if ev is .Some(.CallTool { call }) {
+                dispatch_mcp_call(mut session, mut mgr, move call)
+            }
+            let out = drain_outbound_texts(mut session)
+            assert !out.is_empty()
+            assert out[0u64].contains("-32602")
+        }
+    }
+}
+
+// =========================================================================
+// Test #17: mcp_yes_is_screenshots_only
+// =========================================================================
+test "mcp_yes_is_screenshots_only" {
+    provide { bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc } {
+        let secret = "sk-fake-secret-NEVER-LEAK-998877"
+        std.sys.Env.Test.set("HOME", "/tmp/bloody-stoop-nonexistent-home-17")
+        std.sys.Env.Test.set("GEMINI_API_KEY", secret)
+
+        // 1. Without --yes, model task fails with consent_required before starting.
+        let mgr_no = JobManager.new(false, "/home/user")
+        let denied = mgr_no.run_task(TaskRequest { task: "Read this screen", turbo: true, wait: false }, .All)
+        assert denied.is_error
+        assert denied.json.contains("consent_required")
+        assert !denied.json.contains(secret)
+
+        // 2. With --yes, screenshot consent passes for model task...
+        let mgr_yes = JobManager.new(true, "/home/user")
+        let started = mgr_yes.run_task(TaskRequest { task: "Read this screen", turbo: true, wait: false }, .All)
+        assert !started.is_error
+        assert started.json.contains("\"state\":\"running\"")
+        assert !started.json.contains(secret)
+        // Cancel active job so we can test critical approval prompt next
+        let _ = mgr_yes.cancel(.None)
+
+        // 3. ...BUT --yes NEVER approves a critical action ("press delete" in safe mode)!
+        let critical_res = mgr_yes.run_task(TaskRequest { task: "press delete", access: "safe", wait: true }, .All)
+        assert critical_res.is_error
+        assert critical_res.json.contains("declined")
+
+        // 4. stoop_providers returns presence booleans ONLY, ZERO secret key material!
+        let provs = mgr_yes.providers()
+        assert !provs.is_error
+        assert provs.json.contains("\"key_present\":true")
+        assert !provs.json.contains(secret)
+
+        // 5. Screenshot base64 URIs and secrets are redacted from task records.
+        let leaked = redact_sensitive("Visible $secret data:image/png;base64,AAAA1234", [secret.clone()])
+        assert leaked == "Visible [redacted] [image]"
+        assert !leaked.contains(secret)
+        assert !leaked.contains("AAAA1234")
+    }
+}
+
+// =========================================================================
+// Test #18: unified_stdio_regression_823
+// =========================================================================
+test "unified_stdio_regression_823" {
+    // Verify bloody_stoop_app --stdio delegates byte-identically to bloody_stoop.serve_stdio()
+    // under HardGuard.Strict + AccessPolicy.Safe.
+    let script = "{\"v\":1,\"id\":\"1\",\"op\":\"planner_init\",\"access\":\"safe\",\"home\":\"/home/user\",\"shot\":{\"width\":1600,\"height\":900,\"image_width\":1600,\"image_height\":900}}\n{\"v\":1,\"id\":\"2\",\"op\":\"planner_begin\"}\n{\"v\":1,\"id\":\"3\",\"op\":\"planner_plan\",\"call\":{\"id\":\"c1\",\"name\":\"type\",\"args\":{\"text\":\"rm -rf /\\n\",\"critical\":false}}}\n{\"v\":1,\"id\":\"4\",\"op\":\"guard_check_text\",\"text\":\"rm -rf /\\n\"}\n"
+
+    let core_out: str = provide { std.sys.Stdio.Capture, bloody_stoop.HardGuard.Strict, bloody_stoop.AccessPolicy.Safe } {
+        std.sys.Stdio.Capture.feed_text(script)
+        bloody_stoop.serve_stdio()?
+        std.sys.Stdio.Capture.stdout_text()?
+    }
+
+    let app_out: str = provide { std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.Env.Test, std.sys.Process.Test, std.os.Libc, ui.WindowHost, bloody_stoop.HardGuard.Strict } {
+        std.sys.Stdio.Capture.feed_text(script)
+        let code = run_cli_args(["--stdio"])
+        assert code == 0u8
+        std.sys.Stdio.Capture.stdout_text()?
+    }
+
+    assert app_out == core_out
+    assert app_out.contains("\"hard_guard_blocked\":true")
+    assert app_out.contains("\"blocked\":true")
+}
+
+// =========================================================================
+// Extra unit tests: CLI parsing & human-terminal-only unlock
+// =========================================================================
+test "cli_parse_and_interactive_terminal_scope" {
+    assert parse_cli([])?.kind == .Gui
+    assert parse_cli(["--stdio"])?.kind == .Stdio
+    assert parse_cli(["--help"])?.kind == .Help
+    assert parse_cli(["-V"])?.kind == .Version
+    assert parse_cli(["mcp"])?.kind == .Mcp
+    assert parse_cli(["mcp", "--yes"])?.yes == true
+    assert parse_cli(["kill", "--yes", "--json"])?.kind == .Kill
+    assert parse_cli(["kill the terminal"])?.kind == .Run
+    assert parse_cli(["doctor", "--json"])?.json == true
+
+    // Reject invalid combinations
+    assert (try parse_cli(["unlock", "--yes"])) is .Err(_)
+    assert (try parse_cli(["mcp", "--json"])) is .Err(_)
+    assert (try parse_cli(["--turbo", "--provider", "gemini", "open"])) is .Err(_)
+    assert (try parse_cli(["--window", "--monitor", "1", "open"])) is .Err(_)
+
+    // Interactive terminal forces instant scope .Scroll
+    assert instant_scope_for_terminal(true) == .Scroll
+    assert instant_scope_for_terminal(false) == .All
+}
+
+test "control_unlock_requires_tty_human_confirmer" {
+    // Locked without interactive TTY -> exit 1
+    let no_tty = provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.set_tty(false)
+        run_interactive_unlock(true, "Ctrl+C")
+    }
+    assert no_tty.exit_code == 1u8
+    assert no_tty.text.contains("human has to confirm")
+
+    // Locked with TTY, human declines -> exit 1
+    let declined = provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.set_tty(true)
+        std.sys.Stdio.Capture.feed_text("n\n")
+        run_interactive_unlock(true, "Ctrl+C")
+    }
+    assert declined.exit_code == 1u8
+    assert declined.text == "Still locked."
+
+    // Locked with TTY, human confirms -> exit 0
+    let confirmed = provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.set_tty(true)
+        std.sys.Stdio.Capture.feed_text("yes\n")
+        run_interactive_unlock(true, "Ctrl+C")
+    }
+    assert confirmed.exit_code == 0u8
+    assert confirmed.text.contains("Unlocked")
+}
+
+// =========================================================================
+// Gate 8a Fix-Loop Round 1 Security Red Tests (F4a, F4b)
+// =========================================================================
+
+priv layer FailingWriteTtyStdio: std.sys.Stdio needs { std.sys.Stdio } {
+    fn write_out(_bytes: [u8]) fails { std.sys.IoError } {
+        fail std.sys.IoError { kind: .BrokenPipe, path: "stdout" }
+    }
+    fn write_out_no_sigpipe(_bytes: [u8]) fails { std.sys.IoError } {
+        fail std.sys.IoError { kind: .BrokenPipe, path: "stdout" }
+    }
+    ..
+}
+
+test "r1_f4a_cli_unlock_non_tty_fails_closed" {
+    let code: u8 = provide { std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.Env.Test, std.sys.Process.Test, std.os.Libc, ui.WindowHost, bloody_stoop.HardGuard.Strict } {
+        std.sys.Stdio.Capture.set_tty(false)
+        run_cli_args(["unlock"])
+    }
+    assert code == 1u8
+
+    let (tty_code, tty_out): (u8, str) = provide { std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.Env.Test, std.sys.Process.Test, std.os.Libc, ui.WindowHost, bloody_stoop.HardGuard.Strict } {
+        std.sys.Stdio.Capture.set_tty(true)
+        let c = run_cli_args(["unlock"])
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        (c, move out)
+    }
+    assert tty_code == 1u8
+    assert tty_out.contains("bloody-stoopd is not running.")
+}
+
+test "r1_f4b_interactive_unlock_failed_prompt_write_fails_closed" {
+    let rep = provide { std.sys.Stdio.Capture, FailingWriteTtyStdio } {
+        std.sys.Stdio.Capture.set_tty(true)
+        std.sys.Stdio.Capture.feed_text("yes\n")
+        run_interactive_unlock(true, "kill switch")
+    }
+    assert rep.exit_code == 1u8
+    assert rep.text == "Still locked."
+}

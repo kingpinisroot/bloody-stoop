@@ -1,0 +1,542 @@
+namespace bloody_stoop_voice
+
+// Anchored bloody-stoop filesystem paths, O_DIRECTORY|O_NOFOLLOW directory handling,
+// 0700/0600 permissions, symlink & hard-link read-only protection, and SHA-256 verification.
+// NEVER writes under ~/.local/share/stoop/.
+
+pub const MODE_DIR_0700: u32 = 448u32
+pub const MODE_FILE_0600: u32 = 384u32
+pub const MODE_MASK_PERM: u16 = 4095u16
+
+@derive(Copy, Eq, Show)
+pub enum PathError {
+    MissingHome,
+    InvalidPath,
+    ForbiddenStoopPath,
+    InsecurePath,
+    IoFailed,
+}
+
+@derive(Copy, Eq, Show)
+pub enum PartState {
+    NotInstalled,
+    Partial,
+    Installed,
+    Verified,
+    Corrupted,
+}
+
+@derive(Copy, Eq, Show)
+pub enum ManageAction {
+    Verify,
+    Repair,
+    Download,
+    Remove,
+}
+
+@derive(Copy, Eq, Show)
+pub struct Stamp {
+    dev: u64 = 0u64,
+    inode: u64 = 0u64,
+    nlink: u64 = 0u64,
+    size: u64 = 0u64,
+    modified_ns: i64 = 0,
+    changed_ns: i64 = 0,
+}
+
+pub fn stamp_from_stat(st: std.sys.Stat) -> Stamp {
+    Stamp {
+        dev: st.dev,
+        inode: st.inode,
+        nlink: st.nlink,
+        size: st.len,
+        modified_ns: st.modified.ns,
+        changed_ns: st.changed.ns,
+    }
+}
+
+@derive(Eq, Show)
+pub struct Snapshot {
+    linked: bool = false,
+    link_target: Option<str> = .None,
+    link_stamp: Option<Stamp> = .None,
+    file_stamp: Option<Stamp> = .None,
+}
+
+pub struct Part {
+    name: str,
+    url: str,
+    path: str,
+    bytes: u64,
+    sha256: str,
+    allow_link: bool = false,
+    is_archive: bool = false,
+}
+
+pub fn validate_abs_path(raw: str) -> Option<str> {
+    if raw.is_empty() || raw.byte(0u64) != 47u8 {
+        return .None
+    }
+    for i in 0u64..raw.len() {
+        let b = raw.byte(i)
+        if b <= 31u8 || b == 127u8 {
+            return .None
+        }
+    }
+    let parts = raw.split("/")
+    let segs: Vec<str> = []
+    for p in parts {
+        if p.is_empty() {
+            continue
+        }
+        if p == "." || p == ".." {
+            return .None
+        }
+        segs.push(p.clone())
+    }
+    if segs.is_empty() {
+        return .None
+    }
+    let out = ""
+    for seg in segs {
+        out.push("/")
+        out.push(seg)
+    }
+    .Some(move out)
+}
+
+// Never write under ~/.local/share/stoop/ or any .../share/stoop/... directory.
+pub fn is_forbidden_stoop_write_path(path: str) -> bool {
+    let clean = match validate_abs_path(path) {
+        .Some(c) => move c,
+        .None => return true,
+    }
+    clean.contains("/.local/share/stoop/")
+        || clean.ends_with("/.local/share/stoop")
+        || clean.contains("/share/stoop/")
+        || clean.ends_with("/share/stoop")
+}
+
+pub fn bloody_stoop_data_dir() -> str needs { std.sys.Env } fails { PathError } {
+    let xdg_opt = std.sys.Env.var_strict("XDG_DATA_HOME") catch {
+        std.Malformed { .. } => fail .InvalidPath,
+    }
+    if xdg_opt is .Some(xdg) {
+        if !xdg.is_empty() {
+            match validate_abs_path(xdg) {
+                .Some(clean) => return "$clean/bloody-stoop",
+                .None => fail .InvalidPath,
+            }
+        }
+    }
+    let home_opt = std.sys.Env.var_strict("HOME") catch {
+        std.Malformed { .. } => fail .InvalidPath,
+    }
+    match home_opt {
+        .Some(home) => {
+            if home.is_empty() {
+                fail .MissingHome
+            }
+            match validate_abs_path(home) {
+                .Some(clean) => "$clean/.local/share/bloody-stoop",
+                .None => fail .InvalidPath,
+            }
+        },
+        .None => fail .MissingHome,
+    }
+}
+
+pub fn bloody_stoop_models_dir() -> str needs { std.sys.Env } fails { PathError } {
+    let env_opt = std.sys.Env.var_strict("BLOODY_STOOP_MODELS") catch {
+        std.Malformed { .. } => fail .InvalidPath,
+    }
+    if env_opt is .Some(raw) {
+        if !raw.is_empty() {
+            let .Some(clean) = validate_abs_path(raw) else { fail .InvalidPath }
+            if is_forbidden_stoop_write_path(clean) {
+                fail .ForbiddenStoopPath
+            }
+            return clean
+        }
+    }
+    let data = bloody_stoop_data_dir()?
+    "$data/models"
+}
+
+pub fn bloody_stoop_piper_dir() -> str needs { std.sys.Env } fails { PathError } {
+    let env_opt = std.sys.Env.var_strict("BLOODY_STOOP_MODELS") catch {
+        std.Malformed { .. } => fail .InvalidPath,
+    }
+    if env_opt is .Some(raw) {
+        if !raw.is_empty() {
+            let .Some(clean) = validate_abs_path(raw) else { fail .InvalidPath }
+            if is_forbidden_stoop_write_path(clean) {
+                fail .ForbiddenStoopPath
+            }
+            return "$clean/piper"
+        }
+    }
+    let data = bloody_stoop_data_dir()?
+    "$data/piper"
+}
+
+pub fn bloody_stoop_config_dir() -> str needs { std.sys.Env } fails { PathError } {
+    let xdg_opt = std.sys.Env.var_strict("XDG_CONFIG_HOME") catch {
+        std.Malformed { .. } => fail .InvalidPath,
+    }
+    if xdg_opt is .Some(xdg) {
+        if !xdg.is_empty() {
+            match validate_abs_path(xdg) {
+                .Some(clean) => return "$clean/bloody-stoop",
+                .None => fail .InvalidPath,
+            }
+        }
+    }
+    let home_opt = std.sys.Env.var_strict("HOME") catch {
+        std.Malformed { .. } => fail .InvalidPath,
+    }
+    match home_opt {
+        .Some(home) => {
+            if home.is_empty() {
+                fail .MissingHome
+            }
+            match validate_abs_path(home) {
+                .Some(clean) => "$clean/.config/bloody-stoop",
+                .None => fail .InvalidPath,
+            }
+        },
+        .None => fail .MissingHome,
+    }
+}
+
+pub fn part_staging_path(path: str) -> str {
+    "$path.part"
+}
+
+pub fn split_parent_leaf(path: str) -> Option<(str, str)> {
+    let .Some(clean) = validate_abs_path(path) else { return .None }
+    let slash = clean.rfind("/") ?? clean.len()
+    if slash == clean.len() || slash + 1u64 >= clean.len() {
+        return .None
+    }
+    let parent = if slash == 0u64 { "/" } else { clean[0..slash].clone() }
+    let leaf = clean[slash + 1u64..clean.len()].clone()
+    .Some((move parent, move leaf))
+}
+
+priv fn path_to_bytes(s: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_str(s)
+    b
+}
+
+pub fn open_anchored_dir_ro(dir: str) -> Option<std.os.DirFd> needs { std.os.Libc } fails { PathError } {
+    let .Some(clean) = validate_abs_path(dir) else { fail .InvalidPath }
+    let parts = clean.split("/")
+    let segs: Vec<str> = []
+    for p in parts {
+        if !p.is_empty() {
+            segs.push(p.clone())
+        }
+    }
+    let root_b = path_to_bytes("/")
+    let cur = std.os.DirFd.open_dir_nofollow_bytes(root_b.view_of()) catch {
+        std.os.Errno { .. } => fail .IoFailed,
+    }
+    for i in 0u64..segs.len() {
+        let seg_b = path_to_bytes(segs[i])
+        let step_res = try cur.open_dir_at_nofollow_bytes(seg_b.view_of())
+        cur.close_quiet()
+        cur = match move step_res {
+            .Ok(d) => move d,
+            .Err(std.os.Errno { code }) => {
+                if code == std.os.ENOENT {
+                    return .None
+                } else if code == std.os.ELOOP || code == std.os.ENOTDIR {
+                    fail .InsecurePath
+                } else {
+                    fail .IoFailed
+                }
+            },
+        }
+    }
+    .Some(move cur)
+}
+
+priv fn step_or_create_dir_at(cur: std.os.DirFd, seg: [u8]) -> std.os.DirFd needs { std.os.Libc } fails { PathError } {
+    let open_res = try cur.open_dir_at_nofollow_bytes(seg)
+    match move open_res {
+        .Ok(d) => return move d,
+        .Err(std.os.Errno { code }) => {
+            if code == std.os.ENOENT {
+                let mk_res = try cur.mkdir_at_bytes(seg, MODE_DIR_0700)
+                match mk_res {
+                    .Ok(_) => {},
+                    .Err(std.os.Errno { code: mk_code }) => {
+                        if mk_code != std.os.EEXIST {
+                            if mk_code == std.os.ELOOP || mk_code == std.os.ENOTDIR {
+                                fail .InsecurePath
+                            }
+                            fail .IoFailed
+                        }
+                    },
+                }
+                let open2 = try cur.open_dir_at_nofollow_bytes(seg)
+                match move open2 {
+                    .Ok(d2) => return move d2,
+                    .Err(std.os.Errno { code: c2 }) => {
+                        if c2 == std.os.ELOOP || c2 == std.os.ENOTDIR {
+                            fail .InsecurePath
+                        }
+                        fail .IoFailed
+                    },
+                }
+            } else if code == std.os.ELOOP || code == std.os.ENOTDIR {
+                fail .InsecurePath
+            } else {
+                fail .IoFailed
+            }
+        },
+    }
+}
+
+pub fn ensure_anchored_dir_0700(dir: str) -> std.os.DirFd needs { std.os.Libc } fails { PathError } {
+    let .Some(clean) = validate_abs_path(dir) else { fail .InvalidPath }
+    if is_forbidden_stoop_write_path(clean) {
+        fail .ForbiddenStoopPath
+    }
+    let parts = clean.split("/")
+    let segs: Vec<str> = []
+    for p in parts {
+        if !p.is_empty() {
+            segs.push(p.clone())
+        }
+    }
+    if segs.is_empty() {
+        fail .InvalidPath
+    }
+    let root_b = path_to_bytes("/")
+    let cur = std.os.DirFd.open_dir_nofollow_bytes(root_b.view_of()) catch {
+        std.os.Errno { .. } => fail .IoFailed,
+    }
+    for i in 0u64..segs.len() {
+        let seg_b = path_to_bytes(segs[i])
+        let next_res = try step_or_create_dir_at(cur, seg_b.view_of())
+        cur.close_quiet()
+        cur = match move next_res {
+            .Ok(d) => move d,
+            .Err(e) => fail e,
+        }
+    }
+    let cst_res = try cur.borrow().fstat()
+    match cst_res {
+        .Err(_) => {
+            cur.close_quiet()
+            fail .IoFailed
+        },
+        .Ok(cst) => {
+            let st = std.sys.stat_meta(cst)
+            if st.kind != .Dir {
+                cur.close_quiet()
+                fail .InsecurePath
+            }
+            if (st.mode & MODE_MASK_PERM).to_u32() != MODE_DIR_0700 {
+                let ch_res = try std.os.fchmod(cur.raw_fd(), MODE_DIR_0700)
+                if ch_res is .Err(_) {
+                    cur.close_quiet()
+                    fail .InsecurePath
+                }
+                let cst2_res = try cur.borrow().fstat()
+                match cst2_res {
+                    .Err(_) => {
+                        cur.close_quiet()
+                        fail .InsecurePath
+                    },
+                    .Ok(cst2) => {
+                        let st2 = std.sys.stat_meta(cst2)
+                        if st2.kind != .Dir || (st2.mode & MODE_MASK_PERM).to_u32() != MODE_DIR_0700 {
+                            cur.close_quiet()
+                            fail .InsecurePath
+                        }
+                    },
+                }
+            }
+            cur
+        },
+    }
+}
+
+pub fn hex_sha256_bytes(digest: [u8; 32]) -> str {
+    let hex_chars: str = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    for i in 0u64..32u64 {
+        let b = digest[i].to_u64()
+        out.push_byte(hex_chars.byte(b >> 4u64))
+        out.push_byte(hex_chars.byte(b & 15u64))
+    }
+    out.to_str() ?? ""
+}
+
+pub fn sha256_hex(data: [u8]) -> str {
+    hex_sha256_bytes(std.crypto.sha256(data))
+}
+
+pub fn allows_action(state: PartState, linked: bool, action: ManageAction) -> bool {
+    if linked && action != .Verify {
+        return false
+    }
+    match action {
+        .Verify => state == .Installed || state == .Verified,
+        .Repair => state == .Partial || state == .Corrupted,
+        .Download => state == .NotInstalled || state == .Partial,
+        .Remove => state != .NotInstalled,
+    }
+}
+
+priv fn installed_path(part: Part) -> str {
+    if part.is_archive { "${part.path}/piper" } else { part.path.clone() }
+}
+
+priv fn expected_size(part: Part) -> u64 {
+    if part.is_archive { PIPER_EXEC_BYTES } else { part.bytes }
+}
+
+priv fn expected_sha256(part: Part) -> str {
+    if part.is_archive { PIPER_EXEC_SHA256 } else { part.sha256.clone() }
+}
+
+priv fn has_own_piper_marker(dir_path: str) -> bool needs { std.sys.Fs } {
+    let d_st = std.sys.Fs.lstat(dir_path) catch {
+        std.sys.IoError { .. } => return false,
+    }
+    if d_st.kind != .Dir {
+        return false
+    }
+    let m_st = std.sys.Fs.lstat("$dir_path/.bloody-stoop-piper") catch {
+        std.sys.IoError { .. } => return false,
+    }
+    m_st.kind == .File && m_st.nlink == 1u64
+}
+
+pub fn inspect_part(part: Part) -> (PartState, Snapshot) needs { std.sys.Fs } {
+    let snap = Snapshot {}
+    if validate_abs_path(part.path) is .None {
+        return (.Corrupted, move snap)
+    }
+    let lstat_res = try std.sys.Fs.lstat(part.path)
+    let meta = match lstat_res {
+        .Ok(st) => st,
+        .Err(std.sys.IoError { kind, .. }) => {
+            if kind == .NotFound {
+                let stg = part_staging_path(part.path)
+                let p_res = try std.sys.Fs.lstat(stg)
+                let state = match p_res {
+                    .Ok(pst) => if pst.kind == .File && pst.nlink == 1u64 { PartState.Partial } else { PartState.Corrupted },
+                    .Err(std.sys.IoError { kind: pk, .. }) => if pk == .NotFound { PartState.NotInstalled } else { PartState.Corrupted },
+                }
+                return (state, move snap)
+            }
+            return (.Corrupted, move snap)
+        },
+    }
+    if part.is_archive && !has_own_piper_marker(part.path) {
+        return (.Corrupted, move snap)
+    }
+
+    let resolved_res: Result<std.sys.Stat, std.sys.IoError> = if part.is_archive {
+        try std.sys.Fs.lstat(installed_path(part))
+    } else if part.allow_link && meta.kind == .Symlink {
+        snap.linked = true
+        let tgt = std.sys.Fs.read_link(part.path) catch {
+            std.sys.IoError { .. } => return (.Corrupted, move snap),
+        }
+        snap.link_target = .Some(move tgt)
+        snap.link_stamp = .Some(stamp_from_stat(meta))
+        try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(part.path))
+    } else if !part.allow_link && meta.kind == .Symlink {
+        snap.linked = true
+        return (.Corrupted, move snap)
+    } else {
+        if meta.kind == .File && meta.nlink > 1u64 {
+            snap.linked = true
+            if !part.allow_link {
+                return (.Corrupted, move snap)
+            }
+        }
+        .Ok(meta)
+    }
+
+    let .Ok(inst) = resolved_res else { return (.Corrupted, move snap) }
+    if inst.kind != .File {
+        return (.Corrupted, move snap)
+    }
+    if !snap.linked && inst.nlink != 1u64 {
+        return (.Corrupted, move snap)
+    }
+    if inst.len != expected_size(part) {
+        return (.Corrupted, move snap)
+    }
+    if part.is_archive && (inst.mode & 73u16) == 0u16 {
+        return (.Corrupted, move snap)
+    }
+    snap.file_stamp = .Some(stamp_from_stat(inst))
+    (.Installed, move snap)
+}
+
+pub fn verify_part(part: Part) -> PartState needs { std.sys.Fs, std.os.Libc } {
+    let (state, snap) = inspect_part(part)
+    if state != .Installed {
+        return state
+    }
+    let target_path = installed_path(part)
+    let how = if snap.link_target is .Some(_) {
+        std.sys.OpenHow.ReadNonBlock
+    } else {
+        std.sys.OpenHow.ReadNonBlockNoFollow
+    }
+    let fd = std.sys.Fs.open(target_path, how) catch {
+        std.sys.IoError { .. } => return .Corrupted,
+    }
+    let st_res = try std.sys.Fs.stat_fd(fd)
+    let fd_st = match st_res {
+        .Ok(s) => s,
+        .Err(_) => {
+            std.sys.Fs.close_quiet(move fd)
+            return .Corrupted
+        },
+    }
+    if snap.file_stamp != .Some(stamp_from_stat(fd_st)) {
+        std.sys.Fs.close_quiet(move fd)
+        return .Corrupted
+    }
+    let hasher = std.crypto.Sha256.new()
+    let chunk = std.bytes.Bytes.with_capacity(65536u64)
+    let read_ok = true
+    loop {
+        chunk.clear()
+        let n_res = try std.sys.Fs.read_some(fd, mut chunk)
+        match n_res {
+            .Ok(n) => {
+                if n == 0u64 {
+                    break
+                }
+                hasher.update(chunk.view_of())
+            },
+            .Err(_) => {
+                read_ok = false
+                break
+            },
+        }
+    }
+    std.sys.Fs.close_quiet(move fd)
+    if !read_ok {
+        return .Corrupted
+    }
+    let actual_hex = hex_sha256_bytes(hasher.finish())
+    let (_after_state, after_snap) = inspect_part(part)
+    if actual_hex == expected_sha256(part) && after_snap == snap {
+        .Verified
+    } else {
+        .Corrupted
+    }
+}

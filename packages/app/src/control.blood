@@ -1,0 +1,285 @@
+namespace bloody_stoop_app
+
+// Control operations: status, kill, unlock (human terminal confirmer ONLY, never in MCP),
+// doctor (bloody-stoop dirs + host tools + presence booleans), providers (presence booleans ONLY).
+// ZERO secret values ever printed or returned; ZERO writes under ~/.local/share/stoop/.
+
+@derive(Eq, Show)
+pub struct ControlReply {
+    text: str,
+    exit_code: u8,
+}
+
+@derive(Eq, Show)
+pub struct ProviderPresence {
+    name: str,
+    active: bool,
+    key_set: bool,
+    consent_given: bool,
+    host: Option<str>,
+}
+
+priv fn json_q(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    std.json.push_str(mut b, s)
+    b.to_str() ?? "\"\""
+}
+
+priv fn is_secret_env_name(name: str) -> bool {
+    let up = name.upper()
+    up.contains("KEY") || up.contains("TOKEN") || up.contains("SECRET") || up.contains("PASSWORD")
+}
+
+priv fn read_bloody_env_keys() -> Vec<(str, str)> needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    let dir = match try bloody_stoop_voice.bloody_stoop_config_dir() {
+        .Ok(d) => move d,
+        .Err(_) => return [],
+    }
+    let dfd_opt = match try bloody_stoop_voice.open_anchored_dir_ro(dir) {
+        .Ok(opt) => move opt,
+        .Err(_) => return [],
+    }
+    let .Some(dfd) = move dfd_opt else { return [] }
+    let env_b = std.bytes.Bytes.new()
+    env_b.push_str(".env")
+    let flags = std.os.O_RDONLY | std.os.o_nofollow() | std.os.O_CLOEXEC
+    let open_res = try dfd.open_at_bytes(env_b.view_of(), flags, 0u32)
+    dfd.close_quiet()
+    let fd = match move open_res {
+        .Ok(f) => move f,
+        .Err(_) => return [],
+    }
+    let st_res = try std.sys.Fs.stat_fd(fd)
+    let ok_stat = match st_res {
+        .Ok(st) => st.kind == .File && st.nlink == 1u64 && (st.mode & bloody_stoop_voice.MODE_MASK_PERM) == bloody_stoop_voice.MODE_FILE_0600.to_u16(),
+        .Err(_) => false,
+    }
+    if !ok_stat {
+        std.os.close_quiet(move fd)
+        return []
+    }
+    let raw_res = try std.sys.Fs.read_regular_bounded_fd(fd, 1_048_576u64)
+    std.os.close_quiet(move fd)
+    let raw = match move raw_res {
+        .Ok(b) => move b,
+        .Err(_) => return [],
+    }
+    let text = raw.to_str() catch {
+        std.Malformed { .. } => return [],
+    }
+    let out: Vec<(str, str)> = []
+    for line in text.lines() {
+        let trimmed: view str = line.trim_view()
+        if trimmed.is_empty() || trimmed.starts_with("#") {
+            continue
+        }
+        let eq = trimmed.find("=") ?? trimmed.len()
+        if eq == 0u64 || eq == trimmed.len() {
+            continue
+        }
+        let k = trimmed[0..eq].trim()
+        let v = trimmed[eq + 1u64..trimmed.len()].trim()
+        if !k.is_empty() && !v.is_empty() {
+            let stored = if is_secret_env_name(k) { "present" } else { move v }
+            out.push((move k, move stored))
+        }
+    }
+    out
+}
+
+priv fn env_or_saved_present(saved: [(str, str)], name: str) -> bool needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty(name) is .Some(_) {
+        return true
+    }
+    for i in 0u64..saved.len() {
+        if saved[i].0 == name && !saved[i].1.is_empty() {
+            return true
+        }
+    }
+    false
+}
+
+priv fn env_or_saved_nonsecret(saved: [(str, str)], name: str) -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty(name) is .Some(v) {
+        return .Some(move v)
+    }
+    for i in 0u64..saved.len() {
+        if saved[i].0 == name && !saved[i].1.is_empty() {
+            return .Some(saved[i].1.clone())
+        }
+    }
+    .None
+}
+
+// Returns provider selection & key PRESENCE booleans only — NEVER secret key values.
+pub fn inspect_providers() -> Vec<ProviderPresence> needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    let saved = read_bloody_env_keys()
+    let active = env_or_saved_nonsecret(saved.view_of(), "BLOODY_STOOP_PROVIDER")
+        ?? env_or_saved_nonsecret(saved.view_of(), "STOOP_PROVIDER")
+        ?? "deepseek"
+    let ds_key = env_or_saved_present(saved.view_of(), "DEEPSEEK_API_KEY")
+    let gm_key = env_or_saved_present(saved.view_of(), "GEMINI_API_KEY")
+    let cu_key = env_or_saved_present(saved.view_of(), "BLOODY_STOOP_CUSTOM_KEY")
+        || env_or_saved_present(saved.view_of(), "STOOP_CUSTOM_KEY")
+    let cu_url: Option<str> = match env_or_saved_nonsecret(saved.view_of(), "BLOODY_STOOP_CUSTOM_URL") {
+        .Some(u) => .Some(move u),
+        .None => env_or_saved_nonsecret(saved.view_of(), "STOOP_CUSTOM_URL"),
+    }
+    let cu_host: Option<str> = match cu_url {
+        .Some(u) => if bloody_stoop_voice.is_loopback_url(u) { .None } else { .Some("custom") },
+        .None => .None,
+    }
+    [
+        ProviderPresence { name: "deepseek", active: active == "deepseek", key_set: ds_key, consent_given: false, host: .Some("api.deepseek.com") },
+        ProviderPresence { name: "gemini", active: active == "gemini", key_set: gm_key, consent_given: false, host: .Some("generativelanguage.googleapis.com") },
+        ProviderPresence { name: "custom", active: active == "custom", key_set: cu_key, consent_given: false, host: move cu_host },
+    ]
+}
+
+pub fn providers_json(list: [ProviderPresence]) -> str {
+    let active_name: Option<str> = .None
+    let items: Vec<str> = []
+    for i in 0u64..list.len() {
+        let p = list[i]
+        if p.active {
+            active_name = .Some(p.name.clone())
+        }
+        let host_json = match p.host {
+            .Some(h) => json_q(h),
+            .None => "null",
+        }
+        let key_str = if p.key_set { "set" } else { "not set" }
+        let consent_str = if p.consent_given { "given" } else { "not given" }
+        items.push("{\"name\":${json_q(p.name)},\"active\":${std.json.encode(p.active)},\"key_present\":${std.json.encode(p.key_set)},\"key\":${json_q(key_str)},\"consent\":${json_q(consent_str)},\"host\":$host_json}")
+    }
+    let act_json = match move active_name {
+        .Some(a) => json_q(a),
+        .None => "null",
+    }
+    "{\"providers\":[${std.text.join(items, ",")}],\"active\":$act_json}"
+}
+
+pub fn control_providers(json: bool) -> ControlReply needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    let list = inspect_providers()
+    if json {
+        return ControlReply { text: providers_json(list.view_of()), exit_code: 0u8 }
+    }
+    let lines: Vec<str> = []
+    for i in 0u64..list.len() {
+        let p = list[i]
+        let mark = if p.active { "*" } else { " " }
+        let key_label = if p.key_set { "key present" } else { "key missing" }
+        lines.push("$mark ${p.name}: $key_label")
+    }
+    ControlReply { text: std.text.join(lines, "\n"), exit_code: 0u8 }
+}
+
+pub fn control_status(json: bool, daemon_state: str = "not running", killed_by: Option<str> = .None) -> ControlReply {
+    let kb_json = match killed_by {
+        .Some(k) => json_q(k),
+        .None => "null",
+    }
+    let code: u8 = if daemon_state == "ready" || daemon_state == "busy" { 0u8 } else { 1u8 }
+    if json {
+        let ver_json = if daemon_state == "not running" { "null" } else { json_q(APP_VERSION) }
+        return ControlReply {
+            text: "{\"state\":${json_q(daemon_state)},\"killed_by\":$kb_json,\"version\":$ver_json}",
+            exit_code: code,
+        }
+    }
+    let text = if daemon_state == "killed" {
+        let who = killed_by ?? "kill switch"
+        "killed ($who). Run \"bloody-stoop unlock\" to lift the lock."
+    } else if daemon_state == "not running" {
+        "not running. It starts by itself with the next task."
+    } else {
+        daemon_state.clone()
+    }
+    ControlReply { text: move text, exit_code: code }
+}
+
+pub fn control_kill(daemon_running: bool = false) -> ControlReply {
+    if daemon_running {
+        ControlReply {
+            text: "Kill switch: all input has stopped and bloody-stoopd is locked. \"bloody-stoop unlock\" lifts the lock.",
+            exit_code: 0u8,
+        }
+    } else {
+        ControlReply {
+            text: "bloody-stoopd is not running, so nothing can act on the desktop.",
+            exit_code: 0u8,
+        }
+    }
+}
+
+// Human-terminal-only unlock logic (NEVER exposed via MCP).
+pub fn control_unlock(locked: bool, killed_by: str, has_tty: bool, human_approved: bool) -> ControlReply {
+    if !locked {
+        return ControlReply { text: "bloody-stoopd is not locked.", exit_code: 0u8 }
+    }
+    if !has_tty {
+        return ControlReply {
+            text: "bloody-stoopd is locked by the kill switch ($killed_by). Run \"bloody-stoop unlock\" in a terminal, a human has to confirm it.",
+            exit_code: 1u8,
+        }
+    }
+    if !human_approved {
+        return ControlReply { text: "Still locked.", exit_code: 1u8 }
+    }
+    ControlReply { text: "Unlocked. The next task may start.", exit_code: 0u8 }
+}
+
+pub fn run_interactive_unlock(locked: bool, killed_by: str) -> ControlReply needs { std.sys.Stdio } {
+    if !locked {
+        return control_unlock(false, killed_by, false, false)
+    }
+    let is_tty = std.sys.Stdio.is_tty(0i32)
+    if !is_tty {
+        return control_unlock(true, killed_by, false, false)
+    }
+    let write_res = try std.sys.Stdio.write_out("The kill switch was used ($killed_by) and bloody-stoopd is locked. Unlock it? [y/N] ")
+    if write_res is .Err(_) {
+        return control_unlock(true, killed_by, true, false)
+    }
+    let reader = std.io.StdinLineReader.new(std.io.Options.bounded(128u64))
+    let line_res: Option<Option<str>> = try reader.next_line()
+    let line_opt: Option<str> = match move line_res {
+        .Some(opt) => move opt,
+        .None => .None,
+    }
+    let ans = (line_opt ?? "").trim().lower()
+    let approved = ans == "y" || ans == "yes"
+    control_unlock(true, killed_by, true, approved)
+}
+
+pub fn control_doctor(json: bool) -> ControlReply needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    let models_res = try bloody_stoop_voice.bloody_stoop_models_dir()
+    let (models_ok, models_dir) = match move models_res {
+        .Ok(d) => (true, move d),
+        .Err(_) => (false, "(unavailable)"),
+    }
+    let piper_res = try bloody_stoop_voice.bloody_stoop_piper_dir()
+    let piper_dir = match move piper_res {
+        .Ok(d) => move d,
+        .Err(_) => "(unavailable)",
+    }
+    let players = bloody_stoop_voice.discover_players()
+    let has_spd = bloody_stoop_voice.discover_system_speaker() is .Some(_)
+    let has_pw_rec = std.sys.which("pw-record", .AllowScripts) is .Some(_)
+    let has_stt_url = bloody_stoop_voice.load_stt_endpoint_from_env() is .Some(_)
+    let provs = inspect_providers()
+    let any_key = false
+    for i in 0u64..provs.len() {
+        if provs[i].key_set {
+            any_key = true
+        }
+    }
+    let ready = models_ok && (!players.is_empty() || has_spd)
+    let code: u8 = if ready { 0u8 } else { 1u8 }
+    if json {
+        let out = "{\"ready\":${std.json.encode(ready)},\"models_dir\":${json_q(models_dir)},\"piper_dir\":${json_q(piper_dir)},\"has_players\":${std.json.encode(!players.is_empty())},\"has_spd_say\":${std.json.encode(has_spd)},\"has_pw_record\":${std.json.encode(has_pw_rec)},\"has_stt_endpoint\":${std.json.encode(has_stt_url)},\"has_provider_key\":${std.json.encode(any_key)}}"
+        return ControlReply { text: move out, exit_code: code }
+    }
+    let text = "bloody-stoop doctor:\n  models_dir: $models_dir\n  piper_dir: $piper_dir\n  audio_players: ${players.len()}\n  spd-say: $has_spd\n  pw-record: $has_pw_rec\n  stt_endpoint: $has_stt_url\n  provider_key_present: $any_key"
+    ControlReply { text: move text, exit_code: code }
+}

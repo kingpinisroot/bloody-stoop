@@ -279,8 +279,22 @@ priv fn render_headless_preview(out_path: str) -> u8
     code
 }
 
-pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, bloody_stoop.HardGuard } {
-    provide { std.os.Libc, ui.WindowHost, ModelBackend.Stub, DesktopBackend.Stub, VoiceBackend.Stub, ConfigStore.Fs } {
+pub fn run_app() -> u8
+    needs { ui.WindowHost, ModelBackend, VoiceBackend, ConfigStore, std.sys.Env, bloody_stoop.HardGuard }
+{
+    let initial = AppState.boot()
+    ui.app.run(
+        "bloody-stoop",
+        400.0,
+        700.0,
+        move initial,
+        draw,
+        { mut s, move msg, mut cmds => on(mut s, move msg, mut cmds) },
+    )
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, ui.WindowHost, bloody_stoop.HardGuard } {
+    provide { ModelBackend.Stub, DesktopBackend.Stub, VoiceBackend.Stub, ConfigStore.Fs } {
         let args = collect_cli_args()
         match parse_preview_cli(args.view_of()) {
             .Preview { path } => return render_headless_preview(path),
@@ -290,14 +304,6 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, bloody_stoop
             },
             .RunGui => {},
         }
-        let initial = AppState.boot()
-        ui.app.run(
-            "bloody-stoop",
-            400.0,
-            700.0,
-            move initial,
-            draw,
-            { mut s, move msg, mut cmds => on(mut s, move msg, mut cmds) },
-        )
+        run_app()
     }
 }

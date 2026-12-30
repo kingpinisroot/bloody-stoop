@@ -1,0 +1,594 @@
+namespace bloody_stoop_voice
+
+// Verbatim 1:1 port of oracle agent/src/instant.ts.
+// Includes compact Latin NFC composition for DE umlauts (spike §4b.4: std has no Unicode NFC).
+// Output actions are ordinary planner actions — never bypassing core planner or HardGuard.
+
+@derive(Copy, Eq, Show)
+pub enum ScrollDir {
+    Up,
+    Down,
+    Left,
+    Right,
+}
+
+pub fn ScrollDir.as_str(d: ScrollDir) -> str {
+    match d {
+        .Up => "up",
+        .Down => "down",
+        .Left => "left",
+        .Right => "right",
+    }
+}
+
+@derive(Eq, Show)
+pub enum InstantAction {
+    Scroll { direction: ScrollDir, amount: u64 },
+    Key { keys: str },
+}
+
+@derive(Eq, Show)
+pub struct Instant {
+    action: InstantAction,
+    said: str,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Scope {
+    All,
+    Scroll,
+}
+
+pub const HALF_PAGE: u64 = 5u64
+pub const PAGE: u64 = 10u64
+pub const BIT: u64 = 2u64
+
+// Compact Latin NFC composer covering NFD combining diaeresis (U+0308), acute (U+0301),
+// grave (U+0300), and circumflex (U+0302).
+priv fn compose_latin(base: u32, comb: u32) -> Option<u32> {
+    if comb == 0x0308u32 {
+        return match base {
+            0x0041u32 => .Some(0x00C4u32), // Ä
+            0x004Fu32 => .Some(0x00D6u32), // Ö
+            0x0055u32 => .Some(0x00DCu32), // Ü
+            0x0061u32 => .Some(0x00E4u32), // ä
+            0x006Fu32 => .Some(0x00F6u32), // ö
+            0x0075u32 => .Some(0x00FCu32), // ü
+            0x0045u32 => .Some(0x00CBu32), // Ë
+            0x0065u32 => .Some(0x00EBu32), // ë
+            0x0049u32 => .Some(0x00CFu32), // Ï
+            0x0069u32 => .Some(0x00EFu32), // ï
+            0x0079u32 => .Some(0x00FFu32), // ÿ
+            _ => .None,
+        }
+    }
+    if comb == 0x0301u32 {
+        return match base {
+            0x0041u32 => .Some(0x00C1u32),
+            0x0045u32 => .Some(0x00C9u32),
+            0x0049u32 => .Some(0x00CDu32),
+            0x004Fu32 => .Some(0x00D3u32),
+            0x0055u32 => .Some(0x00DAu32),
+            0x0061u32 => .Some(0x00E1u32),
+            0x0065u32 => .Some(0x00E9u32),
+            0x0069u32 => .Some(0x00EDu32),
+            0x006Fu32 => .Some(0x00F3u32),
+            0x0075u32 => .Some(0x00FAu32),
+            _ => .None,
+        }
+    }
+    if comb == 0x0300u32 {
+        return match base {
+            0x0041u32 => .Some(0x00C0u32),
+            0x0045u32 => .Some(0x00C8u32),
+            0x0049u32 => .Some(0x00CCu32),
+            0x004Fu32 => .Some(0x00D2u32),
+            0x0055u32 => .Some(0x00D9u32),
+            0x0061u32 => .Some(0x00E0u32),
+            0x0065u32 => .Some(0x00E8u32),
+            0x0069u32 => .Some(0x00ECu32),
+            0x006Fu32 => .Some(0x00F2u32),
+            0x0075u32 => .Some(0x00F9u32),
+            _ => .None,
+        }
+    }
+    if comb == 0x0302u32 {
+        return match base {
+            0x0061u32 => .Some(0x00E2u32),
+            0x0065u32 => .Some(0x00EAu32),
+            0x0069u32 => .Some(0x00EEu32),
+            0x006Fu32 => .Some(0x00F4u32),
+            0x0075u32 => .Some(0x00FBu32),
+            _ => .None,
+        }
+    }
+    .None
+}
+
+pub fn nfc_compact_latin(input: str) -> str {
+    let out = std.text.Builder.with_capacity(input.len())
+    let pending: Option<u32> = .None
+    let at: u64 = 0u64
+    while at < input.len() {
+        let dec = std.text.decode_char(input, at)
+        at += dec.len
+        match pending {
+            .Some(prev) => {
+                if compose_latin(prev, dec.c) is .Some(comp) {
+                    out.push_scalar(comp)
+                    pending = .None
+                } else {
+                    out.push_scalar(prev)
+                    pending = .Some(dec.c)
+                }
+            },
+            .None => {
+                pending = .Some(dec.c)
+            },
+        }
+    }
+    if pending is .Some(last) {
+        out.push_scalar(last)
+    }
+    out.finish()
+}
+
+priv fn collapse_spaces(s: str) -> str {
+    let out = std.text.Builder.with_capacity(s.len())
+    let in_space = true
+    let at: u64 = 0u64
+    while at < s.len() {
+        let dec = std.text.decode_char(s, at)
+        at += dec.len
+        if std.text.is_whitespace(dec.c) {
+            if !in_space {
+                out.push_byte(32u8)
+                in_space = true
+            }
+        } else {
+            out.push_char(dec.c)
+            in_space = false
+        }
+    }
+    let built = out.finish()
+    built.trim()
+}
+
+priv fn strip_address(s: str) -> str {
+    let rest = s.clone()
+    let prefixes: [str; 4] = ["hey stoop", "ok stoop", "okay stoop", "stoop"]
+    for i in 0u64..prefixes.len() {
+        let p = prefixes[i]
+        if rest.starts_with(p) && rest.len() > p.len() {
+            let after = p.len()
+            let b = rest.byte(after)
+            if b == 32u8 {
+                return rest[after + 1u64..rest.len()].clone()
+            }
+            if (b == 44u8 || b == 58u8 || b == 46u8 || b == 33u8)
+                && after + 1u64 < rest.len()
+                && rest.byte(after + 1u64) == 32u8
+            {
+                return rest[after + 2u64..rest.len()].clone()
+            }
+        }
+    }
+    rest
+}
+
+priv fn strip_politeness(s: str) -> str {
+    let r = strip_address(s)
+    // ^(bitte|please),? 
+    let lead: [str; 4] = ["bitte, ", "bitte ", "please, ", "please "]
+    for i in 0u64..lead.len() {
+        if r.starts_with(lead[i]) {
+            r = r[lead[i].len()..r.len()].clone()
+            break
+        }
+    }
+    // ,? (bitte|please)[.!]?$
+    let tail: [str; 12] = [
+        ", bitte.", ", bitte!", ", bitte",
+        " bitte.", " bitte!", " bitte",
+        ", please.", ", please!", ", please",
+        " please.", " please!", " please",
+    ]
+    for i in 0u64..tail.len() {
+        if r.ends_with(tail[i]) {
+            r = r[0..r.len() - tail[i].len()].clone()
+            break
+        }
+    }
+    //  ?[.!]$
+    if r.ends_with(" .") || r.ends_with(" !") {
+        r = r[0..r.len() - 2u64].clone()
+    } else if r.ends_with(".") || r.ends_with("!") {
+        r = r[0..r.len() - 1u64].clone()
+    }
+    r
+}
+
+priv fn mk_scroll(direction: ScrollDir, amount: u64, said: str) -> Instant {
+    Instant { action: .Scroll { direction, amount }, said: said.clone() }
+}
+
+priv fn mk_key(keys: str, said: str) -> Instant {
+    Instant { action: .Key { keys: keys.clone() }, said: said.clone() }
+}
+
+priv fn lookup_scroll_ways(text: str) -> Option<Instant> {
+    let dirs: [ScrollDir; 4] = [.Down, .Up, .Left, .Right]
+    let de_said: [str; 4] = ["Nach unten gescrollt.", "Nach oben gescrollt.", "Nach links gescrollt.", "Nach rechts gescrollt."]
+    let en_said: [str; 4] = ["Scrolled down.", "Scrolled up.", "Scrolled left.", "Scrolled right."]
+
+    let de_verbs: [str; 3] = ["scroll", "scrolle", "scrollen"]
+    let de_bits: [str; 4] = ["etwas", "ein bisschen", "ein wenig", "ein stück"]
+    let en_bits: [str; 3] = ["a bit", "a little", "a little bit"]
+
+    for d_ix in 0u64..4u64 {
+        let dir = dirs[d_ix]
+        let ds = de_said[d_ix]
+        let es = en_said[d_ix]
+        let de_ways: Vec<str> = match dir {
+            .Down => ["runter", "nach unten", "herunter", "tiefer", "weiter runter", "weiter nach unten"],
+            .Up => ["hoch", "nach oben", "rauf", "höher", "weiter hoch", "weiter nach oben"],
+            .Left => ["links", "nach links"],
+            .Right => ["rechts", "nach rechts"],
+        }
+        for wi in 0u64..de_ways.len() {
+            let way = de_ways[wi]
+            if text == "$way scrollen" {
+                return .Some(mk_scroll(dir, HALF_PAGE, ds))
+            }
+            for vi in 0u64..de_verbs.len() {
+                let verb = de_verbs[vi]
+                if text == "$verb $way" {
+                    return .Some(mk_scroll(dir, HALF_PAGE, ds))
+                }
+                for bi in 0u64..de_bits.len() {
+                    if text == "$verb ${de_bits[bi]} $way" {
+                        return .Some(mk_scroll(dir, BIT, ds))
+                    }
+                }
+            }
+        }
+        let en_ways: Vec<str> = match dir {
+            .Down => ["down", "further down"],
+            .Up => ["up", "further up"],
+            .Left => ["left", "to the left"],
+            .Right => ["right", "to the right"],
+        }
+        for wi in 0u64..en_ways.len() {
+            let way = en_ways[wi]
+            if text == "scroll $way" {
+                return .Some(mk_scroll(dir, HALF_PAGE, es))
+            }
+            for bi in 0u64..en_bits.len() {
+                let bit = en_bits[bi]
+                if text == "scroll $way $bit" || text == "scroll $bit $way" {
+                    return .Some(mk_scroll(dir, BIT, es))
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn lookup_table(text: str) -> Option<Instant> {
+    match text {
+        "runter" | "weiter runter" => .Some(mk_scroll(.Down, HALF_PAGE, "Nach unten gescrollt.")),
+        "hoch" | "weiter hoch" => .Some(mk_scroll(.Up, HALF_PAGE, "Nach oben gescrollt.")),
+        "seite runter" | "seite nach unten" | "eine seite runter" | "eine seite nach unten" =>
+            .Some(mk_scroll(.Down, PAGE, "Eine Seite nach unten.")),
+        "page down" | "one page down" =>
+            .Some(mk_scroll(.Down, PAGE, "One page down.")),
+        "seite hoch" | "seite nach oben" | "eine seite hoch" | "eine seite nach oben" =>
+            .Some(mk_scroll(.Up, PAGE, "Eine Seite nach oben.")),
+        "page up" | "one page up" =>
+            .Some(mk_scroll(.Up, PAGE, "One page up.")),
+        "nächster tab" | "nächsten tab" | "zum nächsten tab" =>
+            .Some(mk_key("ctrl+PageDown", "Nächster Tab.")),
+        "next tab" | "go to the next tab" =>
+            .Some(mk_key("ctrl+PageDown", "Next tab.")),
+        "vorheriger tab" | "vorherigen tab" | "voriger tab" | "zum vorherigen tab" =>
+            .Some(mk_key("ctrl+PageUp", "Vorheriger Tab.")),
+        "previous tab" | "go to the previous tab" =>
+            .Some(mk_key("ctrl+PageUp", "Previous tab.")),
+        "neuer tab" | "neuen tab" | "neuen tab öffnen" | "öffne einen neuen tab" =>
+            .Some(mk_key("ctrl+t", "Neuer Tab.")),
+        "new tab" | "open a new tab" =>
+            .Some(mk_key("ctrl+t", "New tab.")),
+        "neu laden" | "seite neu laden" | "lade neu" | "lade die seite neu" | "aktualisieren" =>
+            .Some(mk_key("F5", "Neu geladen.")),
+        "reload" | "refresh" | "reload the page" | "refresh the page" =>
+            .Some(mk_key("F5", "Reloaded.")),
+        "zurück" | "geh zurück" | "gehe zurück" | "seite zurück" =>
+            .Some(mk_key("alt+Left", "Zurück.")),
+        "back" | "go back" =>
+            .Some(mk_key("alt+Left", "Went back.")),
+        "vorwärts" | "geh vorwärts" | "gehe vorwärts" | "seite vor" =>
+            .Some(mk_key("alt+Right", "Vorwärts.")),
+        "forward" | "go forward" =>
+            .Some(mk_key("alt+Right", "Went forward.")),
+        "suchen" | "suche öffnen" =>
+            .Some(mk_key("ctrl+f", "Suche geöffnet.")),
+        "find" | "open search" =>
+            .Some(mk_key("ctrl+f", "Opened the search.")),
+        "rückgängig" | "rückgängig machen" | "mach das rückgängig" =>
+            .Some(mk_key("ctrl+z", "Rückgängig gemacht.")),
+        "undo" | "undo that" =>
+            .Some(mk_key("ctrl+z", "Undone.")),
+        "wiederholen" | "wiederherstellen" =>
+            .Some(mk_key("ctrl+shift+z", "Wiederholt.")),
+        "redo" | "redo that" =>
+            .Some(mk_key("ctrl+shift+z", "Redone.")),
+        "zoom rein" | "rein zoomen" | "reinzoomen" | "zoome rein" =>
+            .Some(mk_key("ctrl+plus", "Vergrößert.")),
+        "zoom in" =>
+            .Some(mk_key("ctrl+plus", "Zoomed in.")),
+        "zoom raus" | "raus zoomen" | "rauszoomen" | "zoome raus" =>
+            .Some(mk_key("ctrl+minus", "Verkleinert.")),
+        "zoom out" =>
+            .Some(mk_key("ctrl+minus", "Zoomed out.")),
+        "zoom zurücksetzen" =>
+            .Some(mk_key("ctrl+0", "Zoom zurückgesetzt.")),
+        "zoom reset" | "reset zoom" | "reset the zoom" =>
+            .Some(mk_key("ctrl+0", "Zoom reset.")),
+        "kopieren" | "kopiere das" | "kopier das" =>
+            .Some(mk_key("ctrl+Insert", "Kopiert.")),
+        "copy" | "copy that" =>
+            .Some(mk_key("ctrl+Insert", "Copied.")),
+        "einfügen" =>
+            .Some(mk_key("ctrl+v", "Eingefügt.")),
+        "paste" | "paste it" =>
+            .Some(mk_key("ctrl+v", "Pasted.")),
+        "alles auswählen" | "alles markieren" | "markiere alles" | "wähle alles aus" =>
+            .Some(mk_key("ctrl+a", "Alles ausgewählt.")),
+        "select all" | "select everything" =>
+            .Some(mk_key("ctrl+a", "Selected everything.")),
+        "escape" | "esc" =>
+            .Some(mk_key("Escape", "Pressed Escape.")),
+        "eingabetaste" =>
+            .Some(mk_key("Enter", "Enter gedrückt.")),
+        "enter" =>
+            .Some(mk_key("Enter", "Pressed Enter.")),
+        "leertaste" =>
+            .Some(mk_key("space", "Leertaste gedrückt.")),
+        "space" =>
+            .Some(mk_key("space", "Pressed Space.")),
+        _ => lookup_scroll_ways(text),
+    }
+}
+
+priv fn map_modifier(name: str) -> Option<str> {
+    match name {
+        "ctrl" | "control" | "strg" | "steuerung" => .Some("ctrl"),
+        "alt" => .Some("alt"),
+        "shift" | "umschalt" | "umschalttaste" => .Some("shift"),
+        "super" | "windows" => .Some("super"),
+        _ => .None,
+    }
+}
+
+priv fn map_key_name(name: str) -> Option<str> {
+    match name {
+        "enter" | "return" | "eingabe" | "eingabetaste" => .Some("Enter"),
+        "escape" | "esc" => .Some("Escape"),
+        "tab" | "tabulator" => .Some("Tab"),
+        "space" | "leertaste" | "leerzeichen" => .Some("space"),
+        "backspace" | "rücktaste" => .Some("BackSpace"),
+        "delete" | "entf" | "entfernen" => .Some("Delete"),
+        "home" | "pos1" => .Some("Home"),
+        "end" | "ende" => .Some("End"),
+        "insert" | "einfg" => .Some("Insert"),
+        "page up" | "pageup" | "bild hoch" | "bild auf" => .Some("PageUp"),
+        "page down" | "pagedown" | "bild runter" | "bild ab" => .Some("PageDown"),
+        "up" | "arrow up" | "up arrow" | "pfeil hoch" | "pfeil nach oben" => .Some("Up"),
+        "down" | "arrow down" | "down arrow" | "pfeil runter" | "pfeil nach unten" => .Some("Down"),
+        "left" | "arrow left" | "left arrow" | "pfeil links" | "pfeil nach links" => .Some("Left"),
+        "right" | "arrow right" | "right arrow" | "pfeil rechts" | "pfeil nach rechts" => .Some("Right"),
+        "plus" => .Some("plus"),
+        "minus" => .Some("minus"),
+        "f1" => .Some("F1"),
+        "f2" => .Some("F2"),
+        "f3" => .Some("F3"),
+        "f4" => .Some("F4"),
+        "f5" => .Some("F5"),
+        "f6" => .Some("F6"),
+        "f7" => .Some("F7"),
+        "f8" => .Some("F8"),
+        "f9" => .Some("F9"),
+        "f10" => .Some("F10"),
+        "f11" => .Some("F11"),
+        "f12" => .Some("F12"),
+        _ => {
+            if name.len() == 1u64 {
+                let b = name.byte(0u64)
+                if (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) {
+                    return .Some(name.clone())
+                }
+            }
+            .None
+        },
+    }
+}
+
+priv fn split_chord_parts(text: str) -> Vec<str> {
+    let s = if text.ends_with("+ +") {
+        "${text[0..text.len() - 3u64]}+plus"
+    } else if text.ends_with("++") {
+        "${text[0..text.len() - 2u64]}+plus"
+    } else {
+        text.clone()
+    }
+    let out: Vec<str> = []
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 43u8 {
+            // '+'
+            out.push(s[start..i].trim())
+            i += 1u64
+            start = i
+        } else if s.matches_at(i, " plus ") && i + 6u64 < s.len() {
+            out.push(s[start..i].trim())
+            i += 6u64
+            start = i
+        } else {
+            let dec = std.text.decode_char(s, i)
+            i += dec.len
+        }
+    }
+    out.push(s[start..s.len()].trim())
+    out
+}
+
+pub fn chord(text: str) -> Option<str> {
+    let parts = split_chord_parts(text)
+    if parts.is_empty() {
+        return .None
+    }
+    let last_ix = parts.len() - 1u64
+    let last = parts[last_ix].clone()
+    let has_ctrl = false
+    let has_alt = false
+    let has_shift = false
+    let has_super = false
+
+    for i in 0u64..last_ix {
+        let .Some(m) = map_modifier(parts[i]) else { return .None }
+        if m == "ctrl" {
+            if has_ctrl { return .None }
+            has_ctrl = true
+        } else if m == "alt" {
+            if has_alt { return .None }
+            has_alt = true
+        } else if m == "shift" {
+            if has_shift { return .None }
+            has_shift = true
+        } else if m == "super" {
+            if has_super { return .None }
+            has_super = true
+        }
+    }
+
+    let key_name: Option<str> = match map_key_name(last) {
+        .Some(k) => .Some(move k),
+        .None => if last_ix == 0u64 && map_modifier(last) == .Some("super") { .Some("super") } else { .None },
+    }
+    let .Some(final_key) = move key_name else { return .None }
+
+    let out = ""
+    if has_ctrl {
+        out.push("ctrl+")
+    }
+    if has_alt {
+        out.push("alt+")
+    }
+    if has_shift {
+        out.push("shift+")
+    }
+    if has_super {
+        out.push("super+")
+    }
+    out.push(final_key)
+    .Some(move out)
+}
+
+priv fn is_leaves_chord(keys: str) -> bool {
+    keys.starts_with("ctrl+alt+") || keys == "super+l"
+}
+
+priv fn match_german_press(text: str) -> Option<str> {
+    let rest: Option<str> = if text.starts_with("drücke ") {
+        .Some(text[7u64..text.len()].clone())
+    } else if text.starts_with("drücken ") {
+        .Some(text[8u64..text.len()].clone())
+    } else if text.starts_with("drück ") {
+        .Some(text[6u64..text.len()].clone())
+    } else {
+        .None
+    }
+    let .Some(mut_r) = move rest else { return .None }
+    if mut_r.starts_with("auf ") {
+        mut_r = mut_r[4u64..mut_r.len()].clone()
+    }
+    if mut_r.starts_with("die ") {
+        mut_r = mut_r[4u64..mut_r.len()].clone()
+    }
+    if mut_r.starts_with("taste ") {
+        mut_r = mut_r[6u64..mut_r.len()].clone()
+    }
+    if mut_r.is_empty() {
+        return .None
+    }
+    .Some(move mut_r)
+}
+
+priv fn match_english_press(text: str) -> Option<str> {
+    let rest: Option<str> = if text.starts_with("press ") {
+        .Some(text[6u64..text.len()].clone())
+    } else if text.starts_with("hit ") {
+        .Some(text[4u64..text.len()].clone())
+    } else {
+        .None
+    }
+    let .Some(mut_r) = move rest else { return .None }
+    if mut_r.starts_with("the ") {
+        mut_r = mut_r[4u64..mut_r.len()].clone()
+    }
+    if mut_r.ends_with(" key") && mut_r.len() > 4u64 {
+        mut_r = mut_r[0..mut_r.len() - 4u64].clone()
+    }
+    if mut_r.is_empty() {
+        return .None
+    }
+    .Some(move mut_r)
+}
+
+priv fn pressed(text: str) -> Option<Instant> {
+    let german = match_german_press(text)
+    let is_de_press = german is .Some(_)
+    let named: Option<str> = match move german {
+        .Some(g) => .Some(move g),
+        .None => match_english_press(text),
+    }
+    let has_named = named is .Some(_)
+    let raw = match move named {
+        .Some(n) => move n,
+        .None => text.clone(),
+    }
+    let .Some(keys) = chord(raw) else { return .None }
+    if (!has_named && !keys.contains("+")) || keys.char_count() == 1u64 || is_leaves_chord(keys) {
+        return .None
+    }
+    let is_de = is_de_press || (!has_named && (text.contains("strg") || text.contains("steuerung") || text.contains("umschalt")))
+    let said = if is_de { "$keys gedrückt." } else { "Pressed $keys." }
+    .Some(mk_key(keys, said))
+}
+
+pub fn instant(task: str) -> Option<Instant> {
+    let composed = nfc_compact_latin(task)
+    let lowered = lower_german(composed)
+    let collapsed = collapse_spaces(lowered)
+    let text = strip_politeness(collapsed)
+    if text.is_empty() {
+        return .None
+    }
+    match lookup_table(text) {
+        .Some(found) => .Some(move found),
+        .None => pressed(text),
+    }
+}
+
+pub fn at_once(task: str, scope: Scope = .All) -> Option<Instant> {
+    let .Some(cmd) = instant(task) else { return .None }
+    match scope {
+        .All => .Some(move cmd),
+        .Scroll => match cmd.action {
+            .Scroll { .. } => .Some(move cmd),
+            .Key { .. } => .None,
+        },
+    }
+}

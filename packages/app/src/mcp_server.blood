@@ -1,0 +1,336 @@
+namespace bloody_stoop_app
+
+// Local MCP server over stdio built on Blood's `mcp` + `mcp.stdio` packages.
+// Exposes EXACTLY the 6 oracle tools (stoop_run_task, stoop_task_status, stoop_cancel_task,
+// stoop_kill, stoop_status, stoop_providers) — EXPLICITLY NO unlock tool!
+// Enforces:
+//   - bounded 1 MiB line cap (1_048_576 bytes)
+//   - pre-initialize rejection
+//   - notification tools/call executes nothing
+//   - strict arg allow-list, type/range checks, and mutual exclusions (window&&monitor, turbo&&provider)
+//   - zero secrets and zero screenshots in any reply
+
+pub const MCP_MAX_LINE_BYTES: u64 = 1_048_576u64
+
+priv const EMPTY_SCHEMA_JSON: str = "{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}"
+priv const BY_JOB_SCHEMA_JSON: str = "{\"type\":\"object\",\"properties\":{\"job_id\":{\"type\":\"string\",\"minLength\":1,\"pattern\":\"\\\\S\",\"description\":\"Exact ID returned by stoop_run_task.\"}},\"additionalProperties\":false}"
+priv const RUN_TASK_SCHEMA_JSON: str = "{\"type\":\"object\",\"properties\":{\"task\":{\"type\":\"string\",\"minLength\":1,\"pattern\":\"\\\\S\",\"description\":\"A desktop task or instant command, e.g. scroll down.\"},\"access\":{\"type\":\"string\",\"enum\":[\"safe\",\"full\"],\"default\":\"safe\",\"description\":\"Safe asks before critical actions. Full reduces prompts, including for some shortcuts.\"},\"provider\":{\"type\":\"string\",\"enum\":[\"deepseek\",\"gemini\",\"custom\"],\"description\":\"Override the configured provider for this task.\"},\"turbo\":{\"type\":\"boolean\",\"description\":\"Use Gemini when true. Do not combine true with provider.\"},\"monitor\":{\"oneOf\":[{\"type\":\"integer\",\"minimum\":1,\"maximum\":99},{\"type\":\"string\",\"const\":\"all\"}],\"description\":\"Monitor from the left, or all monitors.\"},\"window\":{\"type\":\"boolean\",\"default\":false,\"description\":\"Require a single shared window. Keys still go to the focused window.\"},\"wait\":{\"type\":\"boolean\",\"default\":true,\"description\":\"Wait for the result, or return a job_id for polling and cancellation.\"}},\"required\":[\"task\"],\"additionalProperties\":false,\"not\":{\"anyOf\":[{\"required\":[\"monitor\",\"window\"],\"properties\":{\"window\":{\"const\":true}}},{\"required\":[\"provider\",\"turbo\"],\"properties\":{\"turbo\":{\"const\":true}}}]}}"
+
+pub fn build_mcp_catalog() -> mcp.Catalog fails { mcp.Error } {
+    let run_schema = mcp.Schema.parse(RUN_TASK_SCHEMA_JSON)?
+    let by_job_schema = mcp.Schema.parse(BY_JOB_SCHEMA_JSON)?
+    let empty_schema = mcp.Schema.parse(EMPTY_SCHEMA_JSON)?
+
+    let t_run = mcp.Tool.new(
+        "stoop_run_task",
+        "Control the GNOME desktop. One task at a time. Model tasks send screenshots to the selected provider after human consent. Instant commands need no key or screenshot. Human approvals and the hard guard remain in force. Never supply secrets.",
+        move run_schema,
+    )
+    let t_task_status = mcp.Tool.new(
+        "stoop_task_status",
+        "Read the current or last task, steps and outcome without screenshots. An ID must match.",
+        move by_job_schema,
+    ).with_annotations(mcp.Tool.Annotations { read_only_hint: .Some(true) })
+
+    let by_job_schema2 = mcp.Schema.parse(BY_JOB_SCHEMA_JSON)?
+    let t_cancel = mcp.Tool.new(
+        "stoop_cancel_task",
+        "Cancel the running task and release input and capture without locking stoopd. An ID must match.",
+        move by_job_schema2,
+    )
+
+    let t_kill = mcp.Tool.new(
+        "stoop_kill",
+        "Emergency stop for all stoopd input, including other clients. Locks stoopd. Only a human can unlock in the terminal or control center.",
+        move empty_schema,
+    ).with_annotations(mcp.Tool.Annotations { destructive_hint: .Some(true) })
+
+    let empty_schema2 = mcp.Schema.parse(EMPTY_SCHEMA_JSON)?
+    let t_status = mcp.Tool.new(
+        "stoop_status",
+        "Read stoopd state and this server's current or last task without starting a session.",
+        move empty_schema2,
+    ).with_annotations(mcp.Tool.Annotations { read_only_hint: .Some(true) })
+
+    let empty_schema3 = mcp.Schema.parse(EMPTY_SCHEMA_JSON)?
+    let t_providers = mcp.Tool.new(
+        "stoop_providers",
+        "Read providers, active selection, key presence and screenshot consent. Never returns credentials or connects to a provider.",
+        move empty_schema3,
+    ).with_annotations(mcp.Tool.Annotations { read_only_hint: .Some(true) })
+
+    mcp.Catalog.new(mcp.Catalog.Spec {
+        tools: [move t_run, move t_task_status, move t_cancel, move t_kill, move t_status, move t_providers],
+    })?
+}
+
+pub fn new_mcp_session() -> mcp.Session fails { mcp.Error } {
+    let catalog = build_mcp_catalog()?
+    let cfg = mcp.Session.Config.new("stoop", APP_VERSION.clone())
+    cfg.max_message_bytes = MCP_MAX_LINE_BYTES
+    mcp.Session.new(move cfg, move catalog)?
+}
+
+priv fn key_allowed(k: str, allowed: [str]) -> bool {
+    for i in 0u64..allowed.len() {
+        if allowed[i] == k {
+            return true
+        }
+    }
+    false
+}
+
+priv fn parse_args_object_val(raw: str) -> Option<std.json.Value> {
+    let trimmed = raw.trim()
+    let src = if trimmed.is_empty() { "{}" } else { trimmed }
+    let val = std.json.Value.parse(src) catch {
+        std.json.Bad { .. } => return .None,
+    }
+    if !val.is_object() {
+        return .None
+    }
+    .Some(move val)
+}
+
+priv fn validate_allowed_keys_val(root: std.json.Value, allowed: [str]) -> bool {
+    match root {
+        .Object { keys, .. } => {
+            for i in 0u64..keys.len() {
+                if !key_allowed(keys[i], allowed) {
+                    return false
+                }
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+priv fn parse_nonempty_str_field_val(root: std.json.Value, key: str) -> Option<str> {
+    let .Some(n) = root.get_view(key) else { return .None }
+    if !n.is_str() {
+        return .None
+    }
+    let .Some(s) = n.as_str() else { return .None }
+    let t = s.trim()
+    if t.is_empty() {
+        return .None
+    }
+    .Some(move t)
+}
+
+priv fn validate_opt_job_id_val(root: std.json.Value) -> Result<Option<str>, bool> {
+    let allowed: [str; 1] = ["job_id"]
+    if !validate_allowed_keys_val(root, allowed) {
+        return .Err(false)
+    }
+    match root.get_view("job_id") {
+        .None => .Ok(.None),
+        .Some(n) => {
+            if !n.is_str() {
+                return .Err(false)
+            }
+            let .Some(s) = n.as_str() else { return .Err(false) }
+            let t = s.trim()
+            if t.is_empty() {
+                return .Err(false)
+            }
+            .Ok(.Some(move t))
+        },
+    }
+}
+
+priv fn parse_run_task_args_val(root: std.json.Value) -> Option<TaskRequest> {
+    let allowed: [str; 7] = ["task", "access", "provider", "turbo", "monitor", "window", "wait"]
+    if !validate_allowed_keys_val(root, allowed) {
+        return .None
+    }
+    let .Some(task) = parse_nonempty_str_field_val(root, "task") else { return .None }
+
+    let access = "safe"
+    if root.get_view("access") is .Some(n) {
+        if !n.is_str() { return .None }
+        let .Some(a) = n.as_str() else { return .None }
+        if a != "safe" && a != "full" { return .None }
+        access = move a
+    }
+
+    let provider: Option<str> = .None
+    if root.get_view("provider") is .Some(n) {
+        if !n.is_str() { return .None }
+        let .Some(p) = n.as_str() else { return .None }
+        if p != "deepseek" && p != "gemini" && p != "custom" { return .None }
+        provider = .Some(move p)
+    }
+
+    let turbo = false
+    if root.get_view("turbo") is .Some(n) {
+        if !n.is_bool() { return .None }
+        turbo = n.as_bool() ?? false
+    }
+
+    let window = false
+    if root.get_view("window") is .Some(n) {
+        if !n.is_bool() { return .None }
+        window = n.as_bool() ?? false
+    }
+
+    let wait = true
+    if root.get_view("wait") is .Some(n) {
+        if !n.is_bool() { return .None }
+        wait = n.as_bool() ?? true
+    }
+
+    let monitor: Option<CliMonitor> = .None
+    if root.get_view("monitor") is .Some(n) {
+        if n.is_str() {
+            let .Some(s) = n.as_str() else { return .None }
+            if s != "all" { return .None }
+            monitor = .Some(.All)
+        } else if n.is_number() {
+            let .Some(f) = n.as_f64() else { return .None }
+            if !std.f64.is_finite(f) || f != std.f64.floor(f) || f < 1.0 || f > 99.0 {
+                return .None
+            }
+            monitor = .Some(.Number(f.to_u64()))
+        } else {
+            return .None
+        }
+    }
+
+    // Mutual exclusions per oracle mcp.ts
+    if window && monitor is .Some(_) {
+        return .None
+    }
+    if turbo && provider is .Some(_) {
+        return .None
+    }
+
+    .Some(TaskRequest {
+        task: move task,
+        access: move access,
+        provider: move provider,
+        turbo,
+        monitor,
+        window,
+        wait,
+    })
+}
+
+priv fn make_tool_result(jr: JobResult) -> mcp.Tool.Result {
+    let structured: Option<mcp.JsonObject> = match try mcp.JsonObject.parse(jr.json) {
+        .Ok(obj) => .Some(move obj),
+        .Err(_) => .None,
+    }
+    let status = if jr.is_error { mcp.Tool.Status.Error } else { mcp.Tool.Status.Ok }
+    mcp.Tool.Result {
+        content: [mcp.Content.Text { text: jr.json.clone() }],
+        structured: move structured,
+        status,
+    }
+}
+
+pub fn dispatch_mcp_call(mut session: mcp.Session, mut mgr: JobManager, move call: mcp.Tool.Call)
+    needs { bloody_stoop.HardGuard, std.sys.Env, std.sys.Fs, std.os.Libc }
+{
+    // Defense-in-depth initialize gate: never execute tools unless session phase is Ready.
+    if !(session.phase() is .Ready { .. }) {
+        let _ = session.reply_error(call.id, jsonrpc.RpcError.invalid_request_msg("Initialize the MCP session first"))
+        return
+    }
+    let .Some(root) = parse_args_object_val(call.arguments_raw) else {
+        let _ = session.reply_error(call.id, jsonrpc.RpcError.invalid_params("Invalid params"))
+        return
+    }
+    let empty_keys: [str; 0] = []
+
+    match call.name {
+        "stoop_run_task" => {
+            let .Some(req) = parse_run_task_args_val(root) else {
+                let _ = session.reply_error(call.id, jsonrpc.RpcError.invalid_params("Invalid params"))
+                return
+            }
+            let res = mgr.run_task(req, .All)
+            let _ = session.reply_tool(call.id, make_tool_result(res))
+        },
+        "stoop_task_status" => {
+            match validate_opt_job_id_val(root) {
+                .Ok(jid) => {
+                    let res = mgr.status(jid)
+                    let _ = session.reply_tool(call.id, make_tool_result(res))
+                },
+                .Err(_) => {
+                    let _ = session.reply_error(call.id, jsonrpc.RpcError.invalid_params("Invalid params"))
+                },
+            }
+        },
+        "stoop_cancel_task" => {
+            match validate_opt_job_id_val(root) {
+                .Ok(jid) => {
+                    let res = mgr.cancel(jid)
+                    let _ = session.reply_tool(call.id, make_tool_result(res))
+                },
+                .Err(_) => {
+                    let _ = session.reply_error(call.id, jsonrpc.RpcError.invalid_params("Invalid params"))
+                },
+            }
+        },
+        "stoop_kill" => {
+            if !validate_allowed_keys_val(root, empty_keys) {
+                let _ = session.reply_error(call.id, jsonrpc.RpcError.invalid_params("Invalid params"))
+                return
+            }
+            let res = mgr.kill()
+            let _ = session.reply_tool(call.id, make_tool_result(res))
+        },
+        "stoop_status" => {
+            if !validate_allowed_keys_val(root, empty_keys) {
+                let _ = session.reply_error(call.id, jsonrpc.RpcError.invalid_params("Invalid params"))
+                return
+            }
+            let res = mgr.daemon_status()
+            let _ = session.reply_tool(call.id, make_tool_result(res))
+        },
+        "stoop_providers" => {
+            if !validate_allowed_keys_val(root, empty_keys) {
+                let _ = session.reply_error(call.id, jsonrpc.RpcError.invalid_params("Invalid params"))
+                return
+            }
+            let res = mgr.providers()
+            let _ = session.reply_tool(call.id, make_tool_result(res))
+        },
+        _ => {
+            // Explicitly rejects stoop_unlock and any unknown tool.
+            let _ = session.reply_error(call.id, jsonrpc.RpcError.invalid_params("Invalid params"))
+        },
+    }
+}
+
+pub fn serve_mcp_stdio(yes_screenshots: bool) -> u8
+    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.os.Libc, bloody_stoop.HardGuard }
+{
+    let session = new_mcp_session() catch {
+        mcp.Error { .. } => {
+            std.sys.Stdio.eprintln("bloody-stoop mcp: failed to initialize MCP catalog")
+            return 1u8
+        },
+    }
+    let home = std.sys.Env.var_non_empty("HOME") ?? "/home/user"
+    let mgr = JobManager.new(yes_screenshots, home)
+    let runner = mcp.stdio.Runner.new()
+    loop {
+        let ev_res = try runner.next(mut session)
+        match move ev_res {
+            .Ok(.Some(.CallTool { call })) => {
+                dispatch_mcp_call(mut session, mut mgr, move call)
+                let _ = try runner.flush(mut session)
+            },
+            .Ok(.Some(_other)) => {
+                let _ = try runner.flush(mut session)
+            },
+            .Ok(.None) => break,
+            .Err(_) => return 1u8,
+        }
+    }
+    0u8
+}

@@ -1,0 +1,751 @@
+namespace bloody_stoop_voice
+
+// Verbatim 1:1 port of oracle ui/src/voice/words.rs and ui/src/settings.rs Language/spoken.
+// Every word list (all 23 lists) and matching rule mirrors stoop @ b74bb2e.
+
+@derive(Copy, Eq, Show)
+pub enum Language {
+    Auto,
+    De,
+    En,
+}
+
+pub fn Language.name(l: Language) -> str {
+    match l {
+        .Auto => "Auto",
+        .De => "DE",
+        .En => "EN",
+    }
+}
+
+pub fn Language.code(l: Language) -> Option<str> {
+    match l {
+        .Auto => .None,
+        .De => .Some("de"),
+        .En => .Some("en"),
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum SpeechEngine {
+    Piper,
+    System,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Meaning {
+    Nothing,
+    Stop,
+    Pause,
+    Resume,
+    Approval,
+    Command,
+}
+
+pub const CLEAR_NAME_COUNT: u64 = 7u64
+
+priv fn stop_words() -> [str; 37] {
+    [
+        "stop", "stopp", "stoppe", "stoppen", "stoppt", "halt", "anhalten",
+        "abbrechen", "abbruch", "aufhören", "auf", "cancel", "abort", "quit",
+        "enough", "genug", "schluss", "ende", "nein", "no", "nicht", "stops",
+        "stopping", "aus", "brich", "ab", "hör", "höre",
+        "shop", "schopp", "stob", "top", "topp", "chop", "hop", "hopp", "stock",
+    ]
+}
+
+priv fn filler_words() -> [str; 41] {
+    [
+        "bitte", "please", "jetzt", "now", "sofort", "immediately", "it", "that",
+        "this", "the", "das", "den", "die", "alles", "everything", "all", "agent",
+        "stoop", "hey", "okay", "ok", "mal", "doch", "damit", "right", "away",
+        "oh", "äh", "uh", "und", "and", "on", "a", "just", "einfach", "sofortiger",
+        "task", "run", "job", "aufgabe", "kurz",
+    ]
+}
+
+priv fn pause_needed() -> [str; 13] {
+    [
+        "pause", "paused", "ause", "phase", "faze", "pausiere", "pausieren",
+        "pausier", "warte", "warten", "wait", "moment", "hold",
+    ]
+}
+
+priv fn pause_allowed() -> [str; 11] {
+    [
+        "mach", "mache", "machen", "eine", "einen", "for", "one", "second",
+        "sec", "minute", "sekunde",
+    ]
+}
+
+priv fn resume_needed() -> [str; 11] {
+    [
+        "weiter", "weitermachen", "fortsetzen", "fortfahren", "fort", "continue",
+        "resume", "unpause", "go on", "carry on", "keep going",
+    ]
+}
+
+priv fn resume_allowed() -> [str; 17] {
+    [
+        "mach", "mache", "machen", "setz", "setze", "fahr", "fahre", "geht",
+        "geht's", "go", "carry", "keep", "going", "kannst", "du", "you", "can",
+    ]
+}
+
+priv fn approval_words() -> [str; 14] {
+    [
+        "ja", "yes", "yeah", "yep", "jo", "allow", "erlauben", "erlaube",
+        "ok", "okay", "mach", "genau", "sure", "do",
+    ]
+}
+
+priv fn approval_extra() -> [str; 6] {
+    ["bitte", "please", "das", "it", "go", "ahead"]
+}
+
+priv fn last_stop_words() -> [str; 7] {
+    ["stop", "stopp", "halt", "abbrechen", "abbruch", "cancel", "abort"]
+}
+
+priv fn afterwards_words() -> [str; 12] {
+    [
+        "it", "that", "now", "please", "everything", "bitte", "jetzt", "sofort",
+        "das", "alles", "mal", "doch",
+    ]
+}
+
+priv fn lead_words() -> [str; 5] {
+    ["nein", "nee", "no", "falsch", "wrong"]
+}
+
+priv fn no_stop_words() -> [str; 8] {
+    ["bus", "tram", "train", "next", "nearest", "don't", "dont", "non"]
+}
+
+priv fn quoting_prefixes() -> [str; 13] {
+    [
+        "klick", "click", "drück", "press", "tipp", "tap", "type", "wähl",
+        "select", "choose", "schreib", "write", "button",
+    ]
+}
+
+priv fn name_words() -> [str; 10] {
+    ["stoop", "stoops", "stoup", "stoob", "zoop", "zoup", "shoop", "stup", "stupe", "stub"]
+}
+
+priv fn likely_words() -> [str; 7] {
+    ["stu", "stew", "soup", "tube", "tub", "tup", "dupe"]
+}
+
+priv const ORDER_WORDS: str = "öffne schreib schreibe scroll scrolle klick klicke such suche starte schließ schließe tipp tippe zeig zeige geh gehe spiel spiele lösch lösche kopier kopiere füg füge drück drücke wechsel wechsle lies lade stell stelle schalte mach mache wähl wähle markier markiere open tell type write click search start close show go play delete copy paste press switch read set turn find select launch run send download save create make look"
+
+priv fn glued_prefixes() -> [str; 3] {
+    ["stoop", "stup", "stub"]
+}
+
+priv fn not_name_prefixes() -> [str; 6] {
+    ["stupid", "stubb", "stube", "stupor", "stupen", "stups"]
+}
+
+priv fn call_words() -> [str; 9] {
+    ["hey", "hi", "hallo", "hello", "okay", "ok", "ja", "yes", "so"]
+}
+
+priv fn open_words() -> [str; 66] {
+    [
+        "und", "oder", "aber", "dass", "weil", "wenn", "ob", "also", "dann",
+        "sondern", "denn", "als", "wie", "wo", "der", "die", "das", "den",
+        "dem", "des", "ein", "eine", "einen", "einem", "einer", "mein", "meine",
+        "meinen", "im", "in", "auf", "an", "am", "mit", "für", "von", "vom",
+        "zu", "zum", "zur", "bei", "beim", "nach", "ähm", "äh", "and", "or",
+        "but", "that", "because", "if", "then", "the", "a", "an", "my", "to",
+        "of", "with", "for", "from", "at", "into", "um", "uh", "so",
+    ]
+}
+
+priv fn talk_words() -> [str; 34] {
+    [
+        "also", "hm", "hmm", "mhm", "aha", "ach", "na", "naja", "tja", "äh",
+        "ähm", "uh", "um", "oh", "wow", "danke", "thanks", "was", "what", "wie",
+        "hä", "tschüss", "bye", "stimmt", "gut", "good", "super", "cool", "nice",
+        "klar", "krass", "scheiße", "shit", "fertig",
+    ]
+}
+
+priv fn not_words() -> [str; 5] {
+    ["nicht", "not", "don't", "never", "nie"]
+}
+
+priv fn firm_words() -> [str; 6] {
+    ["stoppe", "stoppen", "aufhören", "anhalten", "quit", "schluss"]
+}
+
+priv fn shortcut_words() -> [str; 23] {
+    [
+        "runter", "hoch", "zurück", "vorwärts", "suchen", "kopieren", "einfügen",
+        "rückgängig", "wiederholen", "aktualisieren", "leertaste", "enter",
+        "escape", "space", "reload", "refresh", "back", "forward", "find",
+        "undo", "redo", "copy", "paste",
+    ]
+}
+
+priv fn german_words() -> [str; 24] {
+    [
+        "der", "die", "das", "und", "ist", "ich", "nicht", "ein", "eine",
+        "wurde", "habe", "hat", "mit", "auf", "für", "zu", "den", "dem", "im",
+        "sind", "geöffnet", "fertig", "zeigt", "jetzt",
+    ]
+}
+
+priv fn clear_resume_words() -> [str; 7] {
+    ["weiter", "weitermachen", "fortsetzen", "fortfahren", "continue", "resume", "unpause"]
+}
+
+priv fn in_slice(w: str, list: [str]) -> bool {
+    for i in 0u64..list.len() {
+        if list[i] == w {
+            return true
+        }
+    }
+    false
+}
+
+priv fn in_slice_prefix(w: str, list: [str]) -> bool {
+    for i in 0u64..list.len() {
+        if w.starts_with(list[i]) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn lower_german(text: str) -> str {
+    let low = std.text.lower(text)
+    low.replace("Ä", "ä").replace("Ö", "ö").replace("Ü", "ü")
+}
+
+pub fn words(text: str) -> Vec<str> {
+    let lowered = lower_german(text).replace("’", "'")
+    let clean = std.text.Builder.with_capacity(lowered.len())
+    let at: u64 = 0u64
+    while at < lowered.len() {
+        let dec = std.text.decode_char(lowered, at)
+        if std.text.is_alphanumeric(dec.c) || dec.c == 39u32 {
+            clean.push_char(dec.c)
+        } else {
+            clean.push_byte(32u8)
+        }
+        at += dec.len
+    }
+    clean.finish().split_whitespace()
+}
+
+priv fn only(ws: [str], needed: [str], extra1: [str], extra2: [str], extra3: [str]) -> bool {
+    let has_needed = false
+    for i in 0u64..ws.len() {
+        if in_slice(ws[i], needed) {
+            has_needed = true
+            break
+        }
+        if i + 1u64 < ws.len() {
+            let pair = "${ws[i]} ${ws[i + 1u64]}"
+            if in_slice(pair, needed) {
+                has_needed = true
+                break
+            }
+        }
+    }
+    if !has_needed {
+        return false
+    }
+    let fillers = filler_words()
+    for i in 0u64..ws.len() {
+        let w = ws[i]
+        let ok = in_slice(w, needed)
+            || in_slice(w, fillers)
+            || in_slice(w, extra1)
+            || in_slice(w, extra2)
+            || in_slice(w, extra3)
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_called(word: str) -> bool {
+    if word.ends_with("stoop") {
+        return true
+    }
+    let suffix: Option<str> = if word.starts_with("heiß") {
+        .Some(word[5u64..word.len()].clone())
+    } else if word.starts_with("high") {
+        .Some(word[4u64..word.len()].clone())
+    } else if word.starts_with("hey") {
+        .Some(word[3u64..word.len()].clone())
+    } else {
+        .None
+    }
+    match suffix {
+        .Some(s) => {
+            let targets: [str; 7] = ["toop", "tub", "tube", "tup", "stub", "stube", "stup"]
+            in_slice(s, targets)
+        },
+        .None => false,
+    }
+}
+
+priv fn trim_start_non_alnum(s: str) -> str {
+    let at: u64 = 0u64
+    while at < s.len() {
+        let dec = std.text.decode_char(s, at)
+        if std.text.is_alphanumeric(dec.c) {
+            break
+        }
+        at += dec.len
+    }
+    s[at..s.len()].clone()
+}
+
+priv fn first_non_alnum(s: str) -> u64 {
+    let at: u64 = 0u64
+    while at < s.len() {
+        let dec = std.text.decode_char(s, at)
+        if !std.text.is_alphanumeric(dec.c) {
+            return at
+        }
+        at += dec.len
+    }
+    s.len()
+}
+
+priv fn is_order_word(w: str) -> bool {
+    !w.is_empty() && !w.contains(" ") && " $ORDER_WORDS ".contains(" $w ")
+}
+
+priv fn orders(text: str) -> bool {
+    let ws = words(text)
+    if !ws.is_empty() && is_order_word(ws[0u64]) {
+        return true
+    }
+    if halts(ws.view_of()) {
+        return true
+    }
+    let m = meaning(text)
+    m == .Pause || m == .Resume
+}
+
+pub fn after_name(text: str) -> Option<str> {
+    let rest = text.clone()
+    let names = name_words()
+    let likelies = likely_words()
+    let glued = glued_prefixes()
+    let not_names = not_name_prefixes()
+    let calls = call_words()
+
+    for _iter in 0u64..3u64 {
+        rest = trim_start_non_alnum(rest)
+        let end = first_non_alnum(rest)
+        let word = lower_german(rest[0..end].clone())
+        let tail = rest[end..rest.len()].clone()
+        let cut: Option<u64> = if in_slice(word, names) || is_called(word) || (in_slice(word, likelies) && orders(tail)) {
+            .Some(end)
+        } else {
+            let glued_cut: Option<u64> = .None
+            for gi in 0u64..glued.len() {
+                let start = glued[gi]
+                if word.len() > start.len() + 2u64 && word.starts_with(start) && !in_slice_prefix(word, not_names) {
+                    glued_cut = .Some(start.len())
+                    break
+                }
+            }
+            if glued_cut is .Some(c) {
+                .Some(c)
+            } else if in_slice(word, calls) {
+                rest = move tail
+                continue
+            } else {
+                return .None
+            }
+        }
+        if cut is .Some(c) {
+            if c <= rest.len() && rest.is_char_boundary(c) {
+                return .Some(trim_start_non_alnum(rest[c..rest.len()].clone()))
+            }
+            return .None
+        }
+    }
+    .None
+}
+
+pub fn is_clear_name(text: str) -> bool {
+    let ws = words(text)
+    let names = name_words()
+    let limit = if ws.len() < 3u64 { ws.len() } else { 3u64 }
+    for i in 0u64..limit {
+        let w = ws[i]
+        let in_clear = false
+        for j in 0u64..CLEAR_NAME_COUNT {
+            if names[j] == w {
+                in_clear = true
+                break
+            }
+        }
+        if in_clear || w.starts_with("stoop") || is_called(w) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn split_by_chars(text: str, seps: [u32]) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = []
+    let start: u64 = 0u64
+    let at: u64 = 0u64
+    while at < text.len() {
+        let dec = std.text.decode_char(text, at)
+        let is_sep = false
+        for si in 0u64..seps.len() {
+            if seps[si] == dec.c {
+                is_sep = true
+                break
+            }
+        }
+        if is_sep {
+            let chunk_ws = words(text[start..at].clone())
+            if !chunk_ws.is_empty() {
+                out.push(move chunk_ws)
+            }
+            at += dec.len
+            start = at
+        } else {
+            at += dec.len
+        }
+    }
+    if start < text.len() {
+        let chunk_ws = words(text[start..text.len()].clone())
+        if !chunk_ws.is_empty() {
+            out.push(move chunk_ws)
+        }
+    }
+    out
+}
+
+priv fn sentences(text: str) -> Vec<Vec<str>> {
+    // '.', '!', '?', '…' (U+2026 = 8230)
+    let seps: [u32; 4] = [46u32, 33u32, 63u32, 8230u32]
+    split_by_chars(text, seps)
+}
+
+priv fn clauses(text: str) -> Vec<Vec<str>> {
+    // ',', '.', '!', '?', '…' (8230), ';', '–' (8211), '—' (8212)
+    let seps: [u32; 8] = [44u32, 46u32, 33u32, 63u32, 8230u32, 59u32, 8211u32, 8212u32]
+    split_by_chars(text, seps)
+}
+
+priv fn has_any(sentence: [str], list: [str]) -> bool {
+    for i in 0u64..sentence.len() {
+        if in_slice(sentence[i], list) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn halts(sentence: [str]) -> bool {
+    let stops = stop_words()
+    let pn = pause_needed()
+    let pa = pause_allowed()
+    let empty: [str; 0] = []
+    if !only(sentence, stops, pn, pa, empty) {
+        return false
+    }
+    let mach: [str; 3] = ["mach", "mache", "machen"]
+    if !has_any(sentence, mach) {
+        return true
+    }
+    let last = last_stop_words()
+    let strong_end: [str; 4] = ["schluss", "ende", "aufhören", "genug"]
+    has_any(sentence, last) || has_any(sentence, strong_end)
+}
+
+pub fn forbids(clause: [str]) -> bool {
+    let nots = not_words()
+    if !has_any(clause, nots) {
+        return false
+    }
+    let rn = resume_needed()
+    let ra = resume_allowed()
+    let extra: [str; 2] = ["do", "mehr"]
+    only(clause, rn, ra, nots, extra)
+}
+
+priv fn count_in(clause: [str], list: [str]) -> u64 {
+    let c: u64 = 0u64
+    for i in 0u64..clause.len() {
+        if in_slice(clause[i], list) {
+            c += 1u64
+        }
+    }
+    c
+}
+
+priv fn is_firm(clause: [str]) -> bool {
+    if forbids(clause) {
+        return true
+    }
+    if !halts(clause) {
+        return false
+    }
+    let last = last_stop_words()
+    let firm = firm_words()
+    let stops = stop_words()
+    count_in(clause, last) + count_in(clause, firm) > 0u64 || count_in(clause, stops) > 1u64
+}
+
+pub fn is_only_stop(text: str) -> bool {
+    let ws = words(text)
+    halts(ws.view_of())
+}
+
+pub fn is_unfinished(text: str) -> bool {
+    let trimmed = text.trim_end()
+    let ws = words(trimmed)
+    if ws.len() == 1u64 {
+        return true
+    }
+    if trimmed.ends_with(",") || trimmed.ends_with(":") || trimmed.ends_with("-") || trimmed.ends_with("…") {
+        return true
+    }
+    if trimmed.ends_with(".") || trimmed.ends_with("!") || trimmed.ends_with("?") {
+        return false
+    }
+    if ws.is_empty() {
+        return false
+    }
+    let opens = open_words()
+    in_slice(ws[ws.len() - 1u64], opens)
+}
+
+pub fn is_shortcut(text: str) -> bool {
+    let ws = words(text)
+    if ws.len() != 1u64 {
+        return false
+    }
+    let sc = shortcut_words()
+    in_slice(ws[0u64], sc)
+}
+
+priv fn opens_with_stop(text: str) -> bool {
+    let cs = clauses(text)
+    if cs.is_empty() {
+        return false
+    }
+    is_firm(cs[0u64].view_of())
+}
+
+priv fn ends_with_stop(text: str) -> bool {
+    let cs = clauses(text)
+    if cs.is_empty() {
+        return false
+    }
+    is_firm(cs[cs.len() - 1u64].view_of())
+}
+
+pub fn is_urgent(text: str) -> bool {
+    let ws = words(text)
+    let leads = lead_words()
+    let calls = call_words()
+    let talks = talk_words()
+    let afters = afterwards_words()
+    let no_stops = no_stop_words()
+
+    let cs = clauses(text)
+    for i in 0u64..cs.len() {
+        if is_firm(cs[i].view_of()) {
+            return true
+        }
+    }
+    let colons: [u32; 1] = [58u32]
+    let colon_parts = split_by_chars(text, colons)
+    for i in 0u64..colon_parts.len() {
+        if is_firm(colon_parts[i].view_of()) {
+            return true
+        }
+    }
+    let ss = sentences(text)
+    if !ss.is_empty() && is_firm(ss[ss.len() - 1u64].view_of()) {
+        return true
+    }
+
+    let first_idx: Option<u64> = .None
+    for i in 0u64..ws.len() {
+        let w = ws[i]
+        if !in_slice(w, leads) && !in_slice(w, calls) && !in_slice(w, talks) {
+            first_idx = .Some(i)
+            break
+        }
+    }
+    if first_idx is .Some(fi) {
+        if ws[fi] == "stop" || ws[fi] == "stopp" {
+            return true
+        }
+    }
+
+    let last_idx: Option<u64> = .None
+    let j = ws.len()
+    while j > 0u64 {
+        j -= 1u64
+        if !in_slice(ws[j], afters) {
+            last_idx = .Some(j)
+            break
+        }
+    }
+    if last_idx is .Some(li) {
+        if ws[li] == "stop" || ws[li] == "stopp" {
+            let told = li > 0u64 && (ws[li - 1u64] == "not" || in_slice(ws[li - 1u64], no_stops))
+            if !told {
+                return true
+            }
+        }
+    }
+    false
+}
+
+pub fn is_stop(text: str) -> bool {
+    if opens_with_stop(text) || ends_with_stop(text) {
+        return true
+    }
+    let ws = words(text)
+    let quots = quoting_prefixes()
+    let quoted = false
+    for i in 0u64..ws.len() {
+        if in_slice_prefix(ws[i], quots) {
+            quoted = true
+            break
+        }
+    }
+    if quoted {
+        return false
+    }
+    let ss = sentences(text)
+    if !ss.is_empty() && halts(ss[ss.len() - 1u64].view_of()) {
+        return true
+    }
+    let afters = afterwards_words()
+    let last_idx: Option<u64> = .None
+    let j = ws.len()
+    while j > 0u64 {
+        j -= 1u64
+        if !in_slice(ws[j], afters) {
+            last_idx = .Some(j)
+            break
+        }
+    }
+    if last_idx is .Some(li) {
+        let lasts = last_stop_words()
+        let no_stops = no_stop_words()
+        let is_place = li > 0u64 && in_slice(ws[li - 1u64], no_stops)
+        if in_slice(ws[li], lasts) && !is_place {
+            return true
+        }
+    }
+    false
+}
+
+pub fn is_clear_resume(text: str) -> bool {
+    if meaning(text) != .Resume || text.contains("?") {
+        return false
+    }
+    let ws = words(text)
+    let clear = clear_resume_words()
+    if !has_any(ws.view_of(), clear) {
+        return false
+    }
+    let block: [str; 4] = ["und", "and", "du", "you"]
+    !has_any(ws.view_of(), block)
+}
+
+pub fn meaning(text: str) -> Meaning {
+    let ws = words(text)
+    if ws.is_empty() {
+        return .Nothing
+    }
+    let empty: [str; 0] = []
+    let pn = pause_needed()
+    let pa = pause_allowed()
+    if only(ws.view_of(), pn, pn, pa, empty) {
+        return .Pause
+    }
+    let rn = resume_needed()
+    let ra = resume_allowed()
+    if only(ws.view_of(), rn, rn, ra, empty) {
+        return .Resume
+    }
+    if ws.len() >= 1u64 && ws.len() <= 4u64 {
+        let app = approval_words()
+        let ext = approval_extra()
+        let all_app = true
+        for i in 0u64..ws.len() {
+            if !in_slice(ws[i], app) && !in_slice(ws[i], ext) {
+                all_app = false
+                break
+            }
+        }
+        if all_app {
+            return .Approval
+        }
+    }
+    if ws.len() == 1u64 {
+        return .Stop
+    }
+    if is_stop(text) {
+        return .Stop
+    }
+    .Command
+}
+
+pub fn is_odd(text: str) -> bool {
+    let ws = words(text)
+    if ws.len() != 1u64 {
+        return false
+    }
+    let w = ws[0u64]
+    !in_slice(w, approval_words())
+        && !in_slice(w, filler_words())
+        && !in_slice(w, call_words())
+        && !in_slice(w, name_words())
+        && !in_slice(w, likely_words())
+        && !in_slice(w, talk_words())
+}
+
+pub fn is_answer(text: str) -> bool {
+    let ws = words(text)
+    if meaning(text) == .Approval {
+        return true
+    }
+    ws.len() >= 1u64 && ws.len() <= 3u64 && in_slice(ws[0u64], approval_words())
+}
+
+pub fn is_german(text: str) -> bool {
+    if text.contains("ä") || text.contains("ö") || text.contains("ü") || text.contains("ß")
+        || text.contains("Ä") || text.contains("Ö") || text.contains("Ü") {
+        return true
+    }
+    let ws = words(text)
+    let de = german_words()
+    let hits = count_in(ws.view_of(), de)
+    hits * 6u64 > ws.len()
+}
+
+pub fn spoken_language(speech_language: Language, ui_language: Language, text: str) -> Language {
+    match speech_language {
+        .De => .De,
+        .En => .En,
+        .Auto => match ui_language {
+            .De => .De,
+            .En => .En,
+            .Auto => if is_german(text) { .De } else { .En },
+        },
+    }
+}

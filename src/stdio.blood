@@ -266,3 +266,7 @@ priv fn serve() needs { std.sys.Stdio, HardGuard, AccessPolicy } fails { std.sys
     if over || line.len()>max { emit(failure("null","line_too_long","line exceeds 1048576 bytes"))? }
     else if !line.is_empty() { emit(failure("null","malformed_json","unterminated line"))? }
 }
+
+pub fn serve_stdio() needs { std.sys.Stdio, HardGuard, AccessPolicy } fails { std.sys.IoError } {
+    serve()?
+}

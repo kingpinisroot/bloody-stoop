@@ -1,0 +1,128 @@
+namespace bloody_stoop_voice
+
+// PipeWire raw audio capture via pw-record (argv-only, ZERO shell!).
+// Spike §4b.1 confirmed: pw-record --container raw --format f32 --rate 16000 --channels 1 -
+// Reads 512 f32le samples (2048 bytes) per frame, 3 s DEAF stall detection, abort-on-stop.
+
+pub const MIC_RATE: u32 = 16_000u32
+pub const MIC_FRAME_SAMPLES: u64 = 512u64
+pub const MIC_FRAME_BYTES: u64 = 2_048u64
+pub const MIC_DEAF_NS: u64 = 3_000_000_000u64
+
+pub fn pw_record_argv(program: str = "pw-record") -> Vec<str> {
+    [
+        program.clone(),
+        "--container",
+        "raw",
+        "--format",
+        "f32",
+        "--rate",
+        "16000",
+        "--channels",
+        "1",
+        "-",
+    ]
+}
+
+pub fn pw_record_command(program: str = "pw-record") -> std.sys.Command {
+    let cmd = std.sys.command(program)
+    std.sys.arg(mut cmd, "--container")
+    std.sys.arg(mut cmd, "raw")
+    std.sys.arg(mut cmd, "--format")
+    std.sys.arg(mut cmd, "f32")
+    std.sys.arg(mut cmd, "--rate")
+    std.sys.arg(mut cmd, "16000")
+    std.sys.arg(mut cmd, "--channels")
+    std.sys.arg(mut cmd, "1")
+    std.sys.arg(mut cmd, "-")
+    cmd.stdout = .Capture
+    cmd.stderr = .Null
+    cmd
+}
+
+pub fn decode_f32le_frame(raw: [u8]) -> Option<Vec<f32>> {
+    if raw.len() != MIC_FRAME_BYTES {
+        return .None
+    }
+    let out: Vec<f32> = []
+    for i in 0u64..MIC_FRAME_SAMPLES {
+        let base = i * 4u64
+        let b0 = raw[base].to_u32()
+        let b1 = raw[base + 1u64].to_u32()
+        let b2 = raw[base + 2u64].to_u32()
+        let b3 = raw[base + 3u64].to_u32()
+        let bits = b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)
+        out.push(std.f32.from_bits(bits))
+    }
+    .Some(move out)
+}
+
+@derive(Eq, Show)
+pub enum MicRead {
+    Frame { samples: Vec<f32> },
+    Deaf,
+    Eof,
+    Failed { detail: str },
+}
+
+pub linear struct MicStream {
+    priv child: std.sys.IoChild,
+    priv carry: std.bytes.Bytes,
+}
+
+pub fn MicStream.open(program: str = "pw-record") -> MicStream
+    needs { std.sys.Process }
+    fails { std.sys.IoError }
+{
+    let cmd = pw_record_command(program)
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Capture,
+        stderr: .Null,
+        own_group: true,
+        reset_sigpipe: true,
+    }
+    let child = std.sys.spawn_io(cmd, opts)?
+    MicStream { child: move child, carry: std.bytes.Bytes.with_capacity(4096u64) }
+}
+
+pub fn MicStream.read_frame(mut m: MicStream, timeout_ns: u64 = MIC_DEAF_NS) -> MicRead {
+    let start_ns = std.perf.now_ns()
+    let chunk = std.bytes.Bytes.with_capacity(2048u64)
+    while m.carry.len() < MIC_FRAME_BYTES {
+        let elapsed = std.perf.now_ns() - start_ns
+        if elapsed >= timeout_ns {
+            return .Deaf
+        }
+        let rem = timeout_ns - elapsed
+        let slice_ns = if rem < 100_000_000u64 { rem } else { 100_000_000u64 }
+        chunk.clear()
+        let got_res = try m.child.read_stdout_within(mut chunk, slice_ns)
+        match got_res {
+            .Ok(n) => {
+                if n > 0u64 {
+                    m.carry.push_bytes(chunk.view_of())
+                } else {
+                    let exited = m.child.try_wait() catch {
+                        std.sys.IoError { .. } => .Some(std.sys.Exit.Unknown),
+                    }
+                    if exited is .Some(_) {
+                        return .Eof
+                    }
+                }
+            },
+            .Err(_) => return .Failed { detail: "microphone read failed" },
+        }
+    }
+    let frame_opt = decode_f32le_frame(m.carry.view_of()[0..MIC_FRAME_BYTES])
+    m.carry.consume(MIC_FRAME_BYTES)
+    match move frame_opt {
+        .Some(samples) => .Frame { samples: move samples },
+        .None => .Failed { detail: "invalid f32 frame" },
+    }
+}
+
+pub fn MicStream.stop(move m: MicStream) needs { std.sys.Process } {
+    let MicStream { child, carry: _ } = move m
+    child.abort()
+}

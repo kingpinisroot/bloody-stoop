@@ -1,0 +1,330 @@
+namespace bloody_stoop_voice
+
+// Atomic .part resume + SHA-256 & byte-size verified download and safe removal.
+// Strictly enforces:
+//   - anchored DirFd (O_DIRECTORY | O_NOFOLLOW)
+//   - 0700 dirs, 0600 files
+//   - symlinks and nlink != 1 refused without modifying link or target
+//   - NEVER writes under ~/.local/share/stoop/
+//   - pure-Blood TLS via http.tls.Live (TrustStore.system(), zero unverified TLS)
+
+@derive(Eq, Show)
+pub enum DownloadError {
+    InvalidPath,
+    ForbiddenStoopPath,
+    ReadOnlyLink,
+    InsecurePath,
+    HttpError { status: u16 },
+    NetworkFailed { detail: str },
+    ChecksumMismatch,
+    SizeMismatch,
+    ArchivePending,
+    IoFailed,
+}
+
+pub struct FetchReply {
+    status: u16,
+    body: Vec<u8>,
+}
+
+pub service ByteFetcher {
+    fn fetch_range(url: str, from_byte: u64) -> FetchReply fails { DownloadError };
+}
+
+pub layer ByteFetcher.Live: ByteFetcher
+    needs { http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+{
+    fn fetch_range(url: str, from_byte: u64) -> FetchReply fails { DownloadError } {
+        let _parsed = http.parse_url(url) catch {
+            http.BadUrl { .. } => fail .NetworkFailed { detail: "invalid download URL" },
+        }
+        let loopback = is_loopback_url(url)
+        let req = http.ClientRequest.get(url)
+            .with_timeout(http.ClientTimeout { connect_ms: 20_000u64, headers_ms: 30_000u64, total_ms: 300_000u64, idle_ms: 30_000u64 })
+        req = req.with_header("User-Agent", "bloody-stoop") catch {
+            _ => fail .NetworkFailed { detail: "invalid header" },
+        }
+        if from_byte > 0u64 {
+            req = req.with_header("Range", "bytes=$from_byte-") catch {
+                _ => fail .NetworkFailed { detail: "invalid range header" },
+            }
+        }
+        let cfg = http.StreamConfig {
+            allow_http: loopback,
+            allow_private_ips: loopback,
+            max_body_bytes: .Some(1_073_741_824u64),
+        }
+        provide { http.tls.Live } {
+            let stream = http.HttpStream.open(req, cfg) catch {
+                _ => fail .NetworkFailed { detail: "download connection failed" },
+            }
+            let status = stream.status()
+            let body_res = try stream.read_all_bytes()
+            stream.close()
+            let body = match move body_res {
+                .Ok(b) => move b,
+                .Err(_) => fail .NetworkFailed { detail: "download read failed" },
+            }
+            FetchReply { status, body: move body }
+        }
+    }
+}
+
+priv fn str_bytes(s: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_str(s)
+    b
+}
+
+priv fn may_replace_in_dir(dfd: std.os.DirFd, leaf: [u8]) needs { std.os.Libc } fails { DownloadError } {
+    let st_res = try dfd.fstatat_bytes(leaf, std.os.AT_SYMLINK_NOFOLLOW)
+    match st_res {
+        .Err(std.os.Errno { code }) => {
+            if code == std.os.ENOENT {
+                return
+            } else if code == std.os.ELOOP || code == std.os.ENOTDIR {
+                fail .ReadOnlyLink
+            } else {
+                fail .IoFailed
+            }
+        },
+        .Ok(cst) => {
+            let st = std.sys.stat_meta(cst)
+            if st.kind != .File || st.nlink != 1u64 {
+                fail .ReadOnlyLink
+            }
+        },
+    }
+}
+
+priv fn unlink_if_safe_regular(dfd: std.os.DirFd, leaf: [u8]) needs { std.os.Libc } fails { DownloadError } {
+    let st_res = try dfd.fstatat_bytes(leaf, std.os.AT_SYMLINK_NOFOLLOW)
+    match st_res {
+        .Err(std.os.Errno { code }) => {
+            if code == std.os.ENOENT {
+                return
+            }
+            fail .IoFailed
+        },
+        .Ok(cst) => {
+            let st = std.sys.stat_meta(cst)
+            if st.kind != .File || st.nlink != 1u64 {
+                fail .ReadOnlyLink
+            }
+            dfd.unlink_at_bytes(leaf, 0) catch {
+                std.os.Errno { .. } => fail .IoFailed,
+            }
+        },
+    }
+}
+
+pub fn part_remove(part: Part) needs { std.sys.Fs, std.os.Libc } fails { DownloadError } {
+    let .Some((parent_dir, leaf)) = split_parent_leaf(part.path) else { fail .InvalidPath }
+    if is_forbidden_stoop_write_path(part.path) {
+        fail .ForbiddenStoopPath
+    }
+    let (_st, snap) = inspect_part(part)
+    if snap.linked {
+        fail .ReadOnlyLink
+    }
+    let dfd_opt = open_anchored_dir_ro(parent_dir) catch {
+        PathError.ForbiddenStoopPath => fail .ForbiddenStoopPath,
+        PathError.InvalidPath | PathError.MissingHome => fail .InvalidPath,
+        PathError.InsecurePath => fail .InsecurePath,
+        PathError.IoFailed => fail .IoFailed,
+    }
+    let .Some(dfd) = move dfd_opt else { return }
+    let leaf_b = str_bytes(leaf)
+    let part_b = str_bytes("$leaf.part")
+
+    let r1 = try unlink_if_safe_regular(dfd, part_b.view_of())
+    match r1 {
+        .Ok(_) => {},
+        .Err(e) => {
+            dfd.close_quiet()
+            fail e
+        },
+    }
+    let r2 = try unlink_if_safe_regular(dfd, leaf_b.view_of())
+    dfd.close_quiet()
+    match r2 {
+        .Ok(_) => {},
+        .Err(e) => fail e,
+    }
+}
+
+priv fn download_into_dir(dfd: std.os.DirFd, leaf: str, part: Part, restart: bool)
+    needs { std.sys.Fs, std.os.Libc, ByteFetcher }
+    fails { DownloadError }
+{
+    let leaf_b = str_bytes(leaf)
+    let part_b = str_bytes("$leaf.part")
+
+    may_replace_in_dir(dfd, leaf_b.view_of())?
+
+    let open_flags = std.os.O_RDWR | std.os.O_CREAT | std.os.o_nofollow() | std.os.O_CLOEXEC
+    let fd = dfd.open_at_bytes(part_b.view_of(), open_flags, MODE_FILE_0600) catch {
+        std.os.Errno { code } => {
+            if code == std.os.ELOOP || code == std.os.ENOTDIR || code == std.os.EISDIR {
+                fail .ReadOnlyLink
+            }
+            fail .IoFailed
+        },
+    }
+    let st_res = try std.sys.Fs.stat_fd(fd)
+    let fd_st = match st_res {
+        .Ok(s) => s,
+        .Err(_) => {
+            std.sys.Fs.close_quiet(move fd)
+            fail .IoFailed
+        },
+    }
+    if fd_st.kind != .File || fd_st.nlink != 1u64 {
+        std.sys.Fs.close_quiet(move fd)
+        fail .ReadOnlyLink
+    }
+    std.sys.set_file_mode(fd, MODE_FILE_0600) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Fs.close_quiet(move fd)
+            fail .IoFailed
+        },
+    }
+    if restart {
+        std.sys.Fs.truncate(fd, 0u64) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Fs.close_quiet(move fd)
+                fail .IoFailed
+            },
+        }
+    }
+
+    let prefix = std.bytes.Bytes.new()
+    let read_ok = true
+    let tmp_buf = std.bytes.Bytes.with_capacity(65536u64)
+    loop {
+        tmp_buf.clear()
+        let n_res = try std.sys.Fs.read_some(fd, mut tmp_buf)
+        match n_res {
+            .Ok(n) => {
+                if n == 0u64 {
+                    break
+                }
+                prefix.push_bytes(tmp_buf.view_of())
+                if prefix.len() > part.bytes {
+                    break
+                }
+            },
+            .Err(_) => {
+                read_ok = false
+                break
+            },
+        }
+    }
+    if !read_ok {
+        std.sys.Fs.close_quiet(move fd)
+        fail .IoFailed
+    }
+
+    let existing_len = prefix.len()
+    let fetch_res = try ByteFetcher.fetch_range(part.url, existing_len)
+    let reply = match move fetch_res {
+        .Ok(r) => move r,
+        .Err(e) => {
+            std.sys.Fs.close_quiet(move fd)
+            fail e
+        },
+    }
+
+    let hasher = std.crypto.Sha256.new()
+    let final_len: u64 = 0u64
+    if reply.status == 200u16 {
+        let trunc_res = try std.sys.Fs.truncate(fd, 0u64)
+        if trunc_res is .Err(_) {
+            std.sys.Fs.close_quiet(move fd)
+            fail .IoFailed
+        }
+        let wr_res = try std.sys.Fs.write_at(fd, 0u64, reply.body.view_of())
+        if wr_res is .Err(_) {
+            std.sys.Fs.close_quiet(move fd)
+            fail .IoFailed
+        }
+        hasher.update(reply.body.view_of())
+        final_len = reply.body.len()
+    } else if reply.status == 206u16 || reply.status == 416u16 {
+        if existing_len > part.bytes {
+            std.sys.Fs.close_quiet(move fd)
+            let _ = try dfd.unlink_at_bytes(part_b.view_of(), 0)
+            fail .SizeMismatch
+        }
+        hasher.update(prefix.view_of())
+        if reply.status == 206u16 && !reply.body.is_empty() {
+            let wr_res = try std.sys.Fs.write_at(fd, existing_len, reply.body.view_of())
+            if wr_res is .Err(_) {
+                std.sys.Fs.close_quiet(move fd)
+                fail .IoFailed
+            }
+            hasher.update(reply.body.view_of())
+            final_len = existing_len + reply.body.len()
+        } else {
+            final_len = existing_len
+        }
+    } else {
+        std.sys.Fs.close_quiet(move fd)
+        fail .HttpError { status: reply.status }
+    }
+
+    let sync_res = try std.sys.Fs.sync(fd, .Ordered)
+    std.sys.Fs.close_quiet(move fd)
+    if sync_res is .Err(_) {
+        fail .IoFailed
+    }
+
+    let digest = hex_sha256_bytes(hasher.finish())
+    if final_len != part.bytes {
+        let _ = try dfd.unlink_at_bytes(part_b.view_of(), 0)
+        fail .SizeMismatch
+    }
+    if digest != part.sha256 {
+        let _ = try dfd.unlink_at_bytes(part_b.view_of(), 0)
+        fail .ChecksumMismatch
+    }
+    if part.is_archive {
+        // Gate 8a never spawns shell tar; archive extraction deferred cleanly.
+        let _ = try dfd.unlink_at_bytes(part_b.view_of(), 0)
+        fail .ArchivePending
+    }
+
+    may_replace_in_dir(dfd, leaf_b.view_of())?
+    dfd.rename_at_bytes(part_b.view_of(), dfd, leaf_b.view_of()) catch {
+        std.os.Errno { .. } => fail .IoFailed,
+    }
+    dfd.sync() catch {
+        std.os.Errno { .. } => fail .IoFailed,
+    }
+}
+
+pub fn part_download(part: Part, restart: bool = false)
+    needs { std.sys.Fs, std.os.Libc, ByteFetcher }
+    fails { DownloadError }
+{
+    let .Some((parent_dir, leaf)) = split_parent_leaf(part.path) else { fail .InvalidPath }
+    if is_forbidden_stoop_write_path(part.path) {
+        fail .ForbiddenStoopPath
+    }
+    let (_state, snap) = inspect_part(part)
+    if snap.linked {
+        fail .ReadOnlyLink
+    }
+    let dfd = ensure_anchored_dir_0700(parent_dir) catch {
+        PathError.ForbiddenStoopPath => fail .ForbiddenStoopPath,
+        PathError.InvalidPath | PathError.MissingHome => fail .InvalidPath,
+        PathError.InsecurePath => fail .InsecurePath,
+        PathError.IoFailed => fail .IoFailed,
+    }
+    let res = try download_into_dir(dfd, leaf, part, restart)
+    dfd.close_quiet()
+    match res {
+        .Ok(_) => {},
+        .Err(e) => fail e,
+    }
+}

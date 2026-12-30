@@ -1,0 +1,65 @@
+namespace bloody_stoop_voice
+
+// Gate 8a read-only presence and SHA-256 verification for local GGUF STT & Silero VAD models.
+// Honestly reports "present, local STT engine pending Gate 8b" — never claims local inference works in 8a.
+
+pub const LOCAL_STT_PENDING_NOTE: str = "present, local STT engine pending Gate 8b"
+
+pub struct LocalModelStatus {
+    id: str,
+    name: str,
+    path: str,
+    state: PartState,
+    linked: bool,
+    note: str,
+}
+
+pub fn model_part_in(models_dir: str, pin: ModelPin) -> Part {
+    Part {
+        name: pin.name.clone(),
+        url: pin.url(),
+        path: "$models_dir/${pin.file}",
+        bytes: pin.bytes,
+        sha256: pin.sha256.clone(),
+        allow_link: true,
+        is_archive: false,
+    }
+}
+
+pub fn inspect_local_model(models_dir: str, pin: ModelPin, verify_sha: bool = false) -> LocalModelStatus
+    needs { std.sys.Fs, std.os.Libc }
+{
+    let part = model_part_in(models_dir, pin)
+    let (state, snap) = inspect_part(part)
+    let final_state = if verify_sha && state == .Installed {
+        verify_part(part)
+    } else {
+        state
+    }
+    let note = match final_state {
+        .Installed | .Verified => LOCAL_STT_PENDING_NOTE,
+        .Corrupted => "corrupted, local STT engine pending Gate 8b",
+        .Partial => "partial download, local STT engine pending Gate 8b",
+        .NotInstalled => "not installed, local STT engine pending Gate 8b",
+    }
+    LocalModelStatus {
+        id: pin.id.clone(),
+        name: pin.name.clone(),
+        path: part.path.clone(),
+        state: final_state,
+        linked: snap.linked,
+        note: move note,
+    }
+}
+
+pub fn inspect_all_local_models(models_dir: str, verify_sha: bool = false) -> Vec<LocalModelStatus>
+    needs { std.sys.Fs, std.os.Libc }
+{
+    let out: Vec<LocalModelStatus> = []
+    let pins = stt_model_pins()
+    for i in 0u64..pins.len() {
+        out.push(inspect_local_model(models_dir, pins[i].clone(), verify_sha))
+    }
+    out.push(inspect_local_model(models_dir, vad_model_pin(), verify_sha))
+    out
+}

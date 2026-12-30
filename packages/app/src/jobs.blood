@@ -1,0 +1,497 @@
+namespace bloody_stoop_app
+
+// Single-slot task manager for CLI and MCP.
+// CRITICAL SAFETY INVARIANTS:
+//   1. Instant commands via at_once(task, scope) ALWAYS go through the real core bloody_stoop
+//      planner + HardGuard.Strict (via serve_stdio + Stdio.Capture) — NEVER bypassing planner or HardGuard!
+//   2. --yes grants provider screenshot consent ONLY — NEVER approves critical/approval prompts!
+//   3. Zero screenshots or API keys ever appear in task status or outcome replies.
+
+@derive(Eq, Show)
+pub struct CorePlanOutcome {
+    ok: bool,
+    label: str = "",
+    error: str = "",
+    ask: str = "",
+    hard_guard_blocked: bool = false,
+}
+
+priv fn escape_json(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    std.json.push_str(mut b, s)
+    b.to_str() ?? "\"\""
+}
+
+// Routes an action through the REAL core bloody_stoop Planner + HardGuard.Strict via serve_stdio().
+// Never weakens or overrides HardGuard (always inherits outer bloody_stoop.HardGuard.Strict).
+pub fn plan_call_through_core(
+    access: str,
+    home: str,
+    call_name: str,
+    args_json: str,
+    pre_stroke_text: Option<str> = .None,
+) -> CorePlanOutcome needs { bloody_stoop.HardGuard } {
+    let safe_home = if home.starts_with("/") { home } else { "/home/user" }
+    let acc = if access == "full" { "full" } else { "safe" }
+    let ndjson = "{\"v\":1,\"id\":\"1\",\"op\":\"planner_init\",\"access\":${escape_json(acc)},\"home\":${escape_json(safe_home)},\"shot\":{\"width\":1600,\"height\":900,\"image_width\":1600,\"image_height\":900}}\n"
+    if pre_stroke_text is .Some(pre) {
+        ndjson.push("{\"v\":1,\"id\":\"1b\",\"op\":\"guard_check_text\",\"text\":${escape_json(pre)}}\n")
+    }
+    ndjson.push("{\"v\":1,\"id\":\"2\",\"op\":\"planner_begin\"}\n")
+    ndjson.push("{\"v\":1,\"id\":\"3\",\"op\":\"planner_plan\",\"call\":{\"id\":\"c1\",\"name\":${escape_json(call_name)},\"args\":$args_json}}\n")
+
+    let raw_out: str = if acc == "full" {
+        provide { std.sys.Stdio.Capture, bloody_stoop.AccessPolicy.Full } {
+            std.sys.Stdio.Capture.feed_text(ndjson)
+            let _ = try bloody_stoop.serve_stdio()
+            std.sys.Stdio.Capture.stdout_text() ?? ""
+        }
+    } else {
+        provide { std.sys.Stdio.Capture, bloody_stoop.AccessPolicy.Safe } {
+            std.sys.Stdio.Capture.feed_text(ndjson)
+            let _ = try bloody_stoop.serve_stdio()
+            std.sys.Stdio.Capture.stdout_text() ?? ""
+        }
+    }
+
+    let lines = raw_out.lines()
+    if lines.is_empty() {
+        return CorePlanOutcome { ok: false, error: "Core planner returned no output" }
+    }
+    let last_line = lines[lines.len() - 1u64]
+    let doc = std.json.Doc.parse(last_line) catch {
+        std.json.Bad { .. } => return CorePlanOutcome { ok: false, error: "Malformed core planner output" },
+    }
+    let root = doc.root()
+    let is_ok = match root.get("ok") {
+        .Some(n) => n.as_bool() ?? false,
+        .None => false,
+    }
+    if !is_ok {
+        let msg = match root.get("error") {
+            .Some(err) => match err.get("message") {
+                .Some(m) => m.as_str() ?? "Core planner rejected action",
+                .None => "Core planner rejected action",
+            },
+            .None => "Core planner rejected action",
+        }
+        return CorePlanOutcome { ok: false, error: move msg }
+    }
+    let .Some(step) = root.get("step") else {
+        return CorePlanOutcome { ok: false, error: "Core planner omitted step" }
+    }
+    let label = match step.get("label") {
+        .Some(n) => n.as_str() ?? "",
+        .None => "",
+    }
+    let err = match step.get("error") {
+        .Some(n) => n.as_str() ?? "",
+        .None => "",
+    }
+    let ask = match step.get("ask") {
+        .Some(n) => n.as_str() ?? "",
+        .None => "",
+    }
+    let blocked = match step.get("hard_guard_blocked") {
+        .Some(n) => n.as_bool() ?? false,
+        .None => false,
+    }
+    let guard_reason = match step.get("hard_guard_reason") {
+        .Some(n) => n.as_str() ?? "",
+        .None => "",
+    }
+    let final_err = if !err.is_empty() {
+        move err
+    } else if blocked && !guard_reason.is_empty() {
+        move guard_reason
+    } else {
+        ""
+    }
+    CorePlanOutcome {
+        ok: true,
+        label: move label,
+        error: move final_err,
+        ask: move ask,
+        hard_guard_blocked: blocked,
+    }
+}
+
+pub fn plan_instant_through_core(
+    inst: bloody_stoop_voice.Instant,
+    access: str,
+    home: str,
+    pre_stroke_text: Option<str> = .None,
+) -> CorePlanOutcome needs { bloody_stoop.HardGuard } {
+    match inst.action {
+        .Scroll { direction, amount } => {
+            let dir_s = direction.as_str()
+            let args = "{\"direction\":${escape_json(dir_s)},\"amount\":$amount,\"x\":800,\"y\":450,\"critical\":false}"
+            plan_call_through_core(access, home, "scroll", args, pre_stroke_text)
+        },
+        .Key { keys } => {
+            let args = "{\"keys\":${escape_json(keys)},\"critical\":false}"
+            plan_call_through_core(access, home, "key", args, pre_stroke_text)
+        },
+    }
+}
+
+pub fn redact_sensitive(text: str, secrets: [str]) -> str {
+    let out = text.clone()
+    for i in 0u64..secrets.len() {
+        let s = secrets[i].trim()
+        if !s.is_empty() {
+            out = out.replace(s, "[redacted]")
+        }
+    }
+    // Strip any inline base64 screenshot data URI.
+    loop {
+        let start_res = try out.find("data:image/")
+        let .Ok(start) = start_res else { break }
+        let end = out.len()
+        for i in start..out.len() {
+            let b = out.byte(i)
+            if b <= 32u8 || b == 34u8 || b == 39u8 {
+                end = i
+                break
+            }
+        }
+        out = "${out[0..start]}[image]${out[end..out.len()]}"
+    }
+    out
+}
+
+pub struct TaskRequest {
+    task: str,
+    access: str = "safe",
+    provider: Option<str> = .None,
+    turbo: bool = false,
+    monitor: Option<CliMonitor> = .None,
+    window: bool = false,
+    wait: bool = true,
+}
+
+pub struct JobRecord {
+    job_id: str,
+    state: str,
+    phase: Option<str>,
+    task: str,
+    access: str,
+    provider: str,
+    step_label: Option<str> = .None,
+    outcome_done: Option<bool> = .None,
+    outcome_text: Option<str> = .None,
+    error: Option<str> = .None,
+    consent_required_provider: Option<str> = .None,
+    consent_required_host: Option<str> = .None,
+}
+
+pub fn JobRecord.to_json(j: JobRecord) -> str {
+    let phase_json = match j.phase {
+        .Some(p) => escape_json(p),
+        .None => "null",
+    }
+    let outcome_json = match (j.outcome_done, j.outcome_text) {
+        (.Some(d), .Some(t)) => "{\"done\":${std.json.encode(d)},\"text\":${escape_json(t)}}",
+        _ => "null",
+    }
+    let err_json = match j.error {
+        .Some(e) => escape_json(e),
+        .None => "null",
+    }
+    let steps_json = match j.step_label {
+        .Some(lbl) => "[{\"step\":1,\"actions\":[{\"label\":${escape_json(lbl)},\"result\":\"Done.\"}],\"total_ms\":0,\"tokens\":{\"input\":0,\"cached\":0,\"output\":0}}]",
+        .None => "[]",
+    }
+    let extra = match (j.consent_required_provider, j.consent_required_host) {
+        (.Some(p), .Some(h)) => ",\"consent_required\":{\"provider\":${escape_json(p)},\"host\":${escape_json(h)}}",
+        _ => "",
+    }
+    "{\"job_id\":${escape_json(j.job_id)},\"state\":${escape_json(j.state)},\"phase\":$phase_json,\"task\":${escape_json(j.task)},\"access\":${escape_json(j.access)},\"provider\":${escape_json(j.provider)},\"steps\":$steps_json,\"total_ms\":0,\"tokens\":{\"input\":0,\"cached\":0,\"output\":0},\"outcome\":$outcome_json,\"error\":$err_json$extra}"
+}
+
+pub struct JobResult {
+    json: str,
+    is_error: bool,
+}
+
+pub struct JobManager {
+    yes_screenshots: bool = false,
+    killed: bool = false,
+    next_seq: u64 = 1u64,
+    active_id: Option<str> = .None,
+    last: Option<JobRecord> = .None,
+    // Human click approval callback state for testing/control; --yes NEVER sets this true.
+    human_approves_critical: bool = false,
+    home: str = "/home/user",
+}
+
+pub fn JobManager.new(yes_screenshots: bool = false, home: str = "/home/user") -> JobManager {
+    JobManager { yes_screenshots, home: home.clone() }
+}
+
+priv fn collect_env_secrets() -> Vec<str> needs { std.sys.Env } {
+    let names: [str; 6] = [
+        "DEEPSEEK_API_KEY",
+        "GEMINI_API_KEY",
+        "STOOP_CUSTOM_KEY",
+        "BLOODY_STOOP_CUSTOM_KEY",
+        "STOOP_STT_KEY",
+        "BLOODY_STOOP_STT_KEY",
+    ]
+    let out: Vec<str> = []
+    for i in 0u64..names.len() {
+        if std.sys.Env.var_non_empty(names[i]) is .Some(v) {
+            out.push(move v)
+        }
+    }
+    out
+}
+
+pub fn JobManager.run_task(mut m: JobManager, req: TaskRequest, scope: bloody_stoop_voice.Scope = .All)
+    -> JobResult
+    needs { bloody_stoop.HardGuard, std.sys.Env, std.sys.Fs, std.os.Libc }
+{
+    if m.active_id is .Some(aid) {
+        return JobResult {
+            json: "{\"error\":\"Another task is running.\",\"job_id\":${escape_json(aid)}}",
+            is_error: true,
+        }
+    }
+    let secrets = collect_env_secrets()
+    let clean_task = redact_sensitive(req.task, secrets.view_of())
+    let job_id = "job-${m.next_seq}"
+    m.next_seq += 1u64
+
+    if m.killed {
+        let j = JobRecord {
+            job_id: job_id.clone(),
+            state: "killed",
+            phase: .None,
+            task: move clean_task,
+            access: req.access.clone(),
+            provider: "instant",
+            error: .Some("Kill switch activated. Only a human can unlock bloody-stoopd."),
+        }
+        let out = j.to_json()
+        m.last = .Some(move j)
+        return JobResult { json: move out, is_error: true }
+    }
+
+    // Instant command fast path: ALWAYS routed through core planner + HardGuard.Strict!
+    if bloody_stoop_voice.at_once(req.task, scope) is .Some(inst) {
+        let planned = plan_instant_through_core(inst.clone(), req.access, m.home)
+        if planned.hard_guard_blocked || !planned.error.is_empty() {
+            let reason = if !planned.error.is_empty() { planned.error.clone() } else { "Blocked by the hard guard." }
+            let j = JobRecord {
+                job_id: job_id.clone(),
+                state: "stopped",
+                phase: .None,
+                task: move clean_task,
+                access: req.access.clone(),
+                provider: "instant",
+                step_label: .Some(planned.label.clone()),
+                outcome_done: .Some(false),
+                outcome_text: .Some(move reason),
+            }
+            let out = j.to_json()
+            m.last = .Some(move j)
+            return JobResult { json: move out, is_error: true }
+        }
+        // --yes NEVER approves a critical action prompt! Only an explicit human click approval does.
+        if !planned.ask.is_empty() && !m.human_approves_critical {
+            let j = JobRecord {
+                job_id: job_id.clone(),
+                state: "stopped",
+                phase: .None,
+                task: move clean_task,
+                access: req.access.clone(),
+                provider: "instant",
+                step_label: .Some(planned.label.clone()),
+                outcome_done: .Some(false),
+                outcome_text: .Some("Not done, because you declined."),
+            }
+            let out = j.to_json()
+            m.last = .Some(move j)
+            return JobResult { json: move out, is_error: true }
+        }
+        let j = JobRecord {
+            job_id: job_id.clone(),
+            state: "done",
+            phase: .None,
+            task: move clean_task,
+            access: req.access.clone(),
+            provider: "instant",
+            step_label: .Some(planned.label.clone()),
+            outcome_done: .Some(true),
+            outcome_text: .Some(inst.said.clone()),
+        }
+        let out = j.to_json()
+        m.last = .Some(move j)
+        return JobResult { json: move out, is_error: false }
+    }
+
+    // Model task path: check provider key presence and screenshot consent (--yes permits screenshots ONLY).
+    let provs = inspect_providers()
+    let wanted_name: str = match req.provider {
+        .Some(p) => p.clone(),
+        .None => if req.turbo {
+            "gemini"
+        } else {
+            let act = "deepseek"
+            for i in 0u64..provs.len() {
+                if provs[i].active {
+                    act = provs[i].name.clone()
+                }
+            }
+            act
+        },
+    }
+    let has_key = false
+    let host_opt: Option<str> = .None
+    for i in 0u64..provs.len() {
+        if provs[i].name == wanted_name {
+            has_key = provs[i].key_set
+            host_opt = provs[i].host.clone()
+        }
+    }
+    if !has_key && wanted_name != "custom" {
+        let j = JobRecord {
+            job_id: job_id.clone(),
+            state: "error",
+            phase: .None,
+            task: move clean_task,
+            access: req.access.clone(),
+            provider: wanted_name.clone(),
+            error: .Some("No API key configured for $wanted_name."),
+        }
+        let out = j.to_json()
+        m.last = .Some(move j)
+        return JobResult { json: move out, is_error: true }
+    }
+    if host_opt is .Some(host) {
+        if !m.yes_screenshots {
+            let j = JobRecord {
+                job_id: job_id.clone(),
+                state: "error",
+                phase: .None,
+                task: move clean_task,
+                access: req.access.clone(),
+                provider: wanted_name.clone(),
+                error: .Some("Screenshots go to $host ($wanted_name). Agree in the control center or start bloody-stoop mcp with --yes."),
+                consent_required_provider: .Some(wanted_name.clone()),
+                consent_required_host: .Some(move host),
+            }
+            let out = j.to_json()
+            m.last = .Some(move j)
+            return JobResult { json: move out, is_error: true }
+        }
+    }
+
+    // Screenshot consent passed (or local custom), but model execution still requires desktop daemon.
+    if !req.wait {
+        let j = JobRecord {
+            job_id: job_id.clone(),
+            state: "running",
+            phase: .Some("starting"),
+            task: move clean_task,
+            access: req.access.clone(),
+            provider: wanted_name.clone(),
+        }
+        m.active_id = .Some(job_id.clone())
+        m.last = .Some(move j)
+        return JobResult {
+            json: "{\"job_id\":${escape_json(job_id)},\"state\":\"running\"}",
+            is_error: false,
+        }
+    }
+    let j = JobRecord {
+        job_id: job_id.clone(),
+        state: "error",
+        phase: .None,
+        task: move clean_task,
+        access: req.access.clone(),
+        provider: wanted_name.clone(),
+        error: .Some("Cannot start. Check stoop_providers and stoop_status."),
+    }
+    let out = j.to_json()
+    m.last = .Some(move j)
+    JobResult { json: move out, is_error: true }
+}
+
+pub fn JobManager.status(m: JobManager, wanted_id: Option<str>) -> JobResult {
+    let .Some(j) = m.last else {
+        return JobResult { json: "{\"error\":\"No matching task.\"}", is_error: true }
+    }
+    if wanted_id is .Some(id) {
+        if j.job_id != id {
+            return JobResult { json: "{\"error\":\"No matching task.\"}", is_error: true }
+        }
+    }
+    JobResult { json: j.to_json(), is_error: false }
+}
+
+pub fn JobManager.cancel(mut m: JobManager, wanted_id: Option<str>) -> JobResult {
+    let .Some(aid) = m.active_id else {
+        return JobResult { json: "{\"error\":\"No matching running task.\"}", is_error: true }
+    }
+    if wanted_id is .Some(id) {
+        if aid != id {
+            return JobResult { json: "{\"error\":\"No matching running task.\"}", is_error: true }
+        }
+    }
+    m.active_id = .None
+    if std.mem.take(mut m.last) is .Some(prev) {
+        let mut_j = move prev
+        mut_j.state = "cancelled"
+        mut_j.phase = .None
+        mut_j.error = .Some("Cancelled.")
+        let out = mut_j.to_json()
+        m.last = .Some(move mut_j)
+        return JobResult { json: move out, is_error: false }
+    }
+    JobResult { json: "{\"error\":\"No matching running task.\"}", is_error: true }
+}
+
+pub fn JobManager.kill(mut m: JobManager) -> JobResult {
+    m.killed = true
+    let job_json = "null"
+    if m.active_id is .Some(_) {
+        m.active_id = .None
+        if std.mem.take(mut m.last) is .Some(prev) {
+            let mut_j = move prev
+            mut_j.state = "killed"
+            mut_j.phase = .None
+            mut_j.error = .Some("Kill switch activated. Only a human can unlock bloody-stoopd.")
+            job_json = mut_j.to_json()
+            m.last = .Some(move mut_j)
+        }
+    }
+    let rep = control_kill(false)
+    JobResult {
+        json: "{\"message\":${escape_json(rep.text)},\"job\":$job_json}",
+        is_error: false,
+    }
+}
+
+pub fn JobManager.daemon_status(m: JobManager) -> JobResult {
+    let state = if m.killed {
+        "killed"
+    } else if m.active_id is .Some(_) {
+        "busy"
+    } else {
+        "not running"
+    }
+    let job_json = match m.last {
+        .Some(j) => j.to_json(),
+        .None => "null",
+    }
+    JobResult {
+        json: "{\"state\":${escape_json(state)},\"job\":$job_json}",
+        is_error: false,
+    }
+}
+
+pub fn JobManager.providers(m: JobManager) -> JobResult needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    let list = inspect_providers()
+    JobResult { json: providers_json(list.view_of()), is_error: false }
+}

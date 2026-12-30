@@ -1,0 +1,283 @@
+namespace bloody_stoop_app
+
+// Exact port of oracle agent/src/cli.ts extended with --stdio (Etappe 1 NDJSON)
+// and empty-argv GUI default for the unified bloody-stoop-app binary.
+
+pub const APP_VERSION: str = "0.1.0-blood"
+
+pub const HELP_TEXT: str = "bloody-stoop: a computer-use agent for GNOME Wayland (Blood native)\n\nUsage: bloody-stoop [options] \"Open the calculator\"\n       bloody-stoop <command>\n       bloody-stoop                    (launch Control Center GUI)\n       bloody-stoop --stdio            (Etappe-1 NDJSON core protocol)\n\nCommands:\n  demo                  watch a dry run: no key, no network, no mouse, no screenshot\n  doctor [--json]       check this computer: GNOME, portal, PipeWire, tools, models, keys\n  status [--json]       is bloody-stoopd ready, busy, killed or not running?\n  providers [--json]    model providers, which one is active, what is missing\n  mcp [--yes]           local MCP server on stdio. --yes permits provider screenshots only\n  kill                  kill switch: stop all input at once and lock bloody-stoopd\n  unlock                lift that lock again, asks in the terminal\n\nOptions for a task:\n  --turbo               the fastest model (Gemini 3.5 Flash-Lite)\n  --provider <name>     deepseek, gemini or custom, for this task only\n  --access <mode>       safe (default) asks before anything critical,\n                        full only before deleting, paying and risky commands\n  --monitor <n|all>     share monitor 1, 2 ... from left to right, or all of them.\n                        Without it, the one you pick in GNOME's dialog\n  --window              share one window only. If GNOME gives anything else,\n                        nothing starts. Keys still go to the focused window\n  --yes                 agree that screenshots go to the model provider\n                        (asked once per provider). Never answers an approval prompt\n  --                    everything after it is the task\n\n  -h, --help            show this help\n  -V, --version         show the version\n\nSafety: every step sends a screenshot to the model provider, so close what it\nshould not see. Ctrl+C, \"bloody-stoop kill\" or the GNOME sharing icon stop everything.\nCatastrophic commands are blocked by Hard Guard, whatever you allow.\n\nYour keys belong in ~/.config/bloody-stoop/.env."
+
+@derive(Copy, Eq, Show)
+pub enum CliKind {
+    Gui,
+    Stdio,
+    Help,
+    Version,
+    Demo,
+    Doctor,
+    Status,
+    Providers,
+    Unlock,
+    Kill,
+    Mcp,
+    Run,
+}
+
+@derive(Copy, Eq, Show)
+pub enum CliMonitor {
+    Number(u64),
+    All,
+}
+
+@derive(Eq, Show)
+pub struct CliCommand {
+    kind: CliKind = .Run,
+    json: bool = false,
+    task: str = "",
+    turbo: bool = false,
+    provider: Option<str> = .None,
+    access: str = "safe",
+    monitor: Option<CliMonitor> = .None,
+    window: bool = false,
+    yes: bool = false,
+}
+
+@derive(Eq, Show)
+pub struct CliUsageError {
+    message: str,
+}
+
+priv fn usage_err(msg: str) -> CliUsageError {
+    CliUsageError { message: "$msg\nRun \"bloody-stoop --help\" for all options." }
+}
+
+// A minus sign in front of a number or whitespace belongs to the task.
+priv fn is_option(word: str) -> bool {
+    if word.len() < 2u64 || word.byte(0u64) != 45u8 {
+        return false
+    }
+    let b1 = word.byte(1u64)
+    if std.text.is_ascii_digit(b1) || std.text.is_ascii_space(b1) {
+        return false
+    }
+    let eq = word.find("=") ?? word.len()
+    let name: view str = word[0..eq]
+    for i in 0u64..name.len() {
+        if std.text.is_ascii_space(name.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn parse_monitor_value(raw: str) -> Option<CliMonitor> {
+    if raw == "all" {
+        return .Some(.All)
+    }
+    if raw.is_empty() || raw.len() > 2u64 || raw.byte(0u64) == 48u8 {
+        return .None
+    }
+    for i in 0u64..raw.len() {
+        if !std.text.is_ascii_digit(raw.byte(i)) {
+            return .None
+        }
+    }
+    let n_opt: Option<u64> = try std.num.parse_u64(raw)
+    let .Some(n) = n_opt else { return .None }
+    if n >= 1u64 && n <= 99u64 {
+        .Some(.Number(n))
+    } else {
+        .None
+    }
+}
+
+priv fn is_known_provider(p: str) -> bool {
+    p == "deepseek" || p == "gemini" || p == "custom"
+}
+
+priv fn is_known_command(w: str) -> bool {
+    w == "demo" || w == "doctor" || w == "status" || w == "providers" || w == "unlock" || w == "kill" || w == "mcp"
+}
+
+priv fn kind_for_command(w: str) -> CliKind {
+    match w {
+        "demo" => .Demo,
+        "doctor" => .Doctor,
+        "status" => .Status,
+        "providers" => .Providers,
+        "unlock" => .Unlock,
+        "kill" => .Kill,
+        "mcp" => .Mcp,
+        _ => .Run,
+    }
+}
+
+pub fn parse_cli(argv: [str]) -> CliCommand fails { CliUsageError } {
+    if argv.is_empty() {
+        return CliCommand { kind: .Gui }
+    }
+    if argv[0u64] == "--stdio" {
+        if argv.len() != 1u64 {
+            fail usage_err("\"--stdio\" takes no extra options or task.")
+        }
+        return CliCommand { kind: .Stdio }
+    }
+
+    let found = CliCommand {}
+    let words: Vec<str> = []
+    let given: Vec<str> = []
+    let command: Option<str> = .None
+    let is_literal = false
+
+    let i: u64 = 0u64
+    while i < argv.len() {
+        let word = argv[i]
+        if is_literal || !is_option(word) {
+            words.push(word.clone())
+            i += 1u64
+            continue
+        }
+        if word == "--" {
+            is_literal = true
+            i += 1u64
+            continue
+        }
+        let eq_opt = try word.find("=")
+        let (name, attached): (str, Option<str>) = match eq_opt {
+            .Ok(eq) => (word[0..eq].clone(), .Some(word[eq + 1u64..word.len()].clone())),
+            .Err(_) => (word.clone(), .None),
+        }
+        given.push(name.clone())
+
+        if name == "--provider" {
+            let val: str = match move attached {
+                .Some(a) => move a,
+                .None => {
+                    i += 1u64
+                    if i >= argv.len() {
+                        fail usage_err("--provider needs one of: deepseek, gemini, custom.")
+                    }
+                    argv[i].clone()
+                },
+            }
+            if !is_known_provider(val) {
+                fail usage_err("--provider needs one of: deepseek, gemini, custom.")
+            }
+            found.provider = .Some(move val)
+        } else if name == "--access" {
+            let val: str = match move attached {
+                .Some(a) => move a,
+                .None => {
+                    i += 1u64
+                    if i >= argv.len() {
+                        fail usage_err("--access needs one of: safe, full.")
+                    }
+                    argv[i].clone()
+                },
+            }
+            if val != "safe" && val != "full" {
+                fail usage_err("--access needs one of: safe, full.")
+            }
+            found.access = move val
+        } else if name == "--monitor" {
+            let val: str = match move attached {
+                .Some(a) => move a,
+                .None => {
+                    i += 1u64
+                    if i >= argv.len() {
+                        fail usage_err("--monitor needs a number from 1, or all.")
+                    }
+                    argv[i].clone()
+                },
+            }
+            let .Some(mon) = parse_monitor_value(val) else {
+                fail usage_err("--monitor needs a number from 1, or all.")
+            }
+            found.monitor = .Some(mon)
+        } else if attached is .Some(_) {
+            fail usage_err("Unknown option $word.")
+        } else if name == "--help" || name == "-h" {
+            found.kind = .Help
+            return found
+        } else if name == "--version" || name == "-V" {
+            found.kind = .Version
+            return found
+        } else if name == "--demo" {
+            command = .Some("demo")
+        } else if name == "--json" {
+            found.json = true
+        } else if name == "--turbo" {
+            found.turbo = true
+        } else if name == "--window" {
+            found.window = true
+        } else if name == "--yes" {
+            found.yes = true
+        } else if name == "--stdio" {
+            fail usage_err("\"--stdio\" must come first and alone.")
+        } else {
+            fail usage_err("Unknown option $word. If it belongs to the task, write -- in front of the task.")
+        }
+        i += 1u64
+    }
+
+    if !is_literal && command is .None && !words.is_empty() && is_known_command(words[0u64]) {
+        let cmd_word = words[0u64].clone()
+        let rest: Vec<str> = []
+        for wi in 1u64..words.len() {
+            rest.push(words[wi].clone())
+        }
+        words = move rest
+        command = .Some(move cmd_word)
+    }
+
+    if command is .Some(cmd) {
+        if !words.is_empty() {
+            let all_words: Vec<str> = [cmd.clone()]
+            for wi in 0u64..words.len() {
+                all_words.push(words[wi].clone())
+            }
+            let joined = std.text.join(all_words, " ")
+            fail usage_err("\"bloody-stoop $cmd\" takes no task. If you meant one, put it in quotes: bloody-stoop \"$joined\"")
+        }
+        if cmd == "kill" {
+            found.kind = .Kill
+            return found
+        }
+        let reports = cmd == "doctor" || cmd == "status" || cmd == "providers"
+        for gi in 0u64..given.len() {
+            let opt = given[gi]
+            let allowed = opt == "--demo" || (opt == "--json" && reports) || (opt == "--yes" && cmd == "mcp")
+            if !allowed {
+                fail usage_err("\"bloody-stoop $cmd\" does not know $opt.")
+            }
+        }
+        found.kind = kind_for_command(cmd)
+        return found
+    }
+
+    let task = std.text.join(words, " ").trim()
+    if task.is_empty() {
+        fail usage_err("Tell bloody-stoop what to do, for example: bloody-stoop \"Open the calculator\"")
+    }
+    if found.json {
+        fail usage_err("--json must come first and alone.")
+    }
+    if found.turbo && found.provider is .Some(_) {
+        fail usage_err("--turbo is Gemini already. Use either --turbo or --provider.")
+    }
+    if found.window && found.monitor is .Some(_) {
+        fail usage_err("Use either --window or --monitor.")
+    }
+    found.kind = .Run
+    found.task = move task
+    found
+}
+
+// Interactive terminals force instant scope to .Scroll so key chords never hit the terminal itself.
+pub fn instant_scope_for_terminal(is_tty: bool) -> bloody_stoop_voice.Scope {
+    if is_tty {
+        .Scroll
+    } else {
+        .All
+    }
+}

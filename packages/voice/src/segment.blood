@@ -1,0 +1,144 @@
+namespace bloody_stoop_voice
+
+// Verbatim 1:1 port of oracle ui/src/voice/segment.rs.
+// Cuts individual sentences out of running 16 kHz mono f32 audio using VAD probabilities.
+
+pub const SEG_FRAME: u64 = 512u64
+pub const SEG_BEFORE: u64 = 16u64
+pub const SEG_START: u64 = 3u64
+pub const SEG_SHORTEST: u64 = 5u64
+pub const SEG_LONGEST: u64 = 1875u64
+
+@derive(Copy, Eq, Show)
+pub enum Edge {
+    Start,
+    End,
+    Noise,
+}
+
+pub struct Segmenter {
+    before: Vec<f32> = [],
+    speech: Vec<f32> = [],
+    active: bool = false,
+    voiced: u64 = 0u64,
+    lead: u64 = 0u64,
+    silent: u64 = 0u64,
+}
+
+pub fn Segmenter.new() -> Segmenter {
+    Segmenter {}
+}
+
+pub fn Segmenter.push(mut s: Segmenter, frame: [f32], probability: f32, patience: u64) -> Option<Edge> {
+    if !s.active {
+        for i in 0u64..frame.len() {
+            s.before.push(frame[i])
+        }
+        let max_before = SEG_BEFORE * SEG_FRAME
+        if s.before.len() > max_before {
+            let excess = s.before.len() - max_before
+            let kept: Vec<f32> = []
+            for i in excess..s.before.len() {
+                kept.push(s.before[i])
+            }
+            s.before = move kept
+        }
+        s.voiced = if probability >= 0.5 { s.voiced + 1u64 } else { 0u64 }
+        if s.voiced < SEG_START {
+            return .None
+        }
+        s.speech = std.mem.take(mut s.before)
+        let frames_in = s.speech.len() / SEG_FRAME
+        s.lead = if frames_in >= SEG_START { frames_in - SEG_START } else { 0u64 }
+        s.active = true
+        s.silent = 0u64
+        return .Some(.Start)
+    }
+
+    for i in 0u64..frame.len() {
+        s.speech.push(frame[i])
+    }
+    if probability >= 0.35 {
+        s.voiced += 1u64
+        s.silent = 0u64
+    } else {
+        s.silent += 1u64
+    }
+    if s.silent < patience && s.speech.len() < SEG_LONGEST * SEG_FRAME {
+        return .None
+    }
+    let voiced = s.voiced
+    s.voiced = 0u64
+    s.active = false
+
+    let quiet_frames = if s.silent < SEG_BEFORE { s.silent } else { SEG_BEFORE }
+    let quiet = quiet_frames * SEG_FRAME
+    let tail_start = if s.speech.len() > quiet { s.speech.len() - quiet } else { 0u64 }
+    let next_before: Vec<f32> = []
+    for i in tail_start..s.speech.len() {
+        next_before.push(s.speech[i])
+    }
+    s.before = move next_before
+    .Some(if voiced < SEG_SHORTEST { .Noise } else { .End })
+}
+
+pub fn Segmenter.is_word(s: Segmenter) -> bool {
+    s.active && s.voiced >= SEG_SHORTEST
+}
+
+pub fn Segmenter.spoken(s: Segmenter) -> u64 {
+    let total = s.speech.len() / SEG_FRAME
+    let sub = s.silent + s.lead
+    if total > sub { total - sub } else { 0u64 }
+}
+
+pub fn Segmenter.recent(s: Segmenter) -> Vec<f32> {
+    if !s.active {
+        let out: Vec<f32> = []
+        for i in 0u64..s.before.len() {
+            out.push(s.before[i])
+        }
+        return out
+    }
+    let max_recent = SEG_BEFORE * SEG_FRAME
+    let start = if s.speech.len() > max_recent { s.speech.len() - max_recent } else { 0u64 }
+    let out: Vec<f32> = []
+    for i in start..s.speech.len() {
+        out.push(s.speech[i])
+    }
+    out
+}
+
+pub fn Segmenter.reset(mut s: Segmenter) {
+    s.before = []
+    s.speech = []
+    s.active = false
+    s.voiced = 0u64
+    s.lead = 0u64
+    s.silent = 0u64
+}
+
+// Gate 8a energy-VAD fallback probability in [0.0, 1.0].
+// Explicitly an RMS energy heuristic — NOT Silero VAD (real Silero GGUF inference lands in Gate 8b).
+pub fn energy_vad_prob(frame: [f32]) -> f32 {
+    if frame.is_empty() {
+        return 0.0
+    }
+    let sum: f64 = 0.0
+    for i in 0u64..frame.len() {
+        let v = frame[i].to_f64()
+        if std.f64.is_finite(v) {
+            sum += v * v
+        }
+    }
+    let rms = std.f64.sqrt(sum / frame.len().to_f64())
+    // Map RMS ~0.005..0.05 linearly into [0.0, 1.0] so silence stays < 0.35 and speech >= 0.5.
+    let scaled = (rms - 0.005) / 0.045
+    if scaled <= 0.0 {
+        0.0
+    } else if scaled >= 1.0 {
+        1.0
+    } else {
+        scaled.to_f32()
+    }
+}

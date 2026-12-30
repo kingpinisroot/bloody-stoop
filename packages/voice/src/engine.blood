@@ -1,0 +1,423 @@
+namespace bloody_stoop_voice
+
+// Verbatim 1:1 port of oracle ui/src/voice/mod.rs Busy/Sentence/Event state machine.
+// Safety invariants:
+//   - Spoken "yes" / is_answer during Busy.Asking -> VoiceEvent.OnlyClicks (NEVER approves!)
+//   - "Nein" during Busy.Asking -> VoiceEvent.Interrupt("Nein")
+//   - Busy.Speaking ignores everything EXCEPT urgent stop (is_urgent -> VoiceEvent.Interrupt)
+
+pub const VOICE_WINDOW: u64 = 78u64 * SEG_FRAME
+pub const VOICE_CHATTER: u64 = 24_000u64
+pub const VOICE_APART: u64 = 10u64
+pub const VOICE_CHECK: u64 = 18u64
+pub const VOICE_PATIENT: u64 = 28u64
+pub const VOICE_UNFINISHED: u64 = 60u64
+pub const VOICE_ATTENTIVE: u64 = 250u64
+pub const VOICE_ALONE: u64 = 22u64
+pub const VOICE_PAUSE: u64 = 6u64
+pub const VOICE_BRIEF: u64 = 22u64
+pub const VOICE_CALM_MS: u64 = 400u64
+
+@derive(Copy, Eq, Show)
+pub enum Busy {
+    No,
+    Agent,
+    Asking,
+    Paused,
+    Speaking,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Sentence {
+    Unknown,
+    Mine,
+    Other,
+}
+
+@derive(Eq, Show)
+pub enum VoiceEvent {
+    Live,
+    Hearing(bool),
+    Late(bool),
+    Loading(bool),
+    Interrupt(str),
+    Pause,
+    Resume,
+    Heard(str),
+    TalkOver(bool),
+    NotUnderstood,
+    OnlyClicks,
+    Failed(str),
+}
+
+@derive(Eq, Show)
+pub struct TranscribeError {
+    message: str,
+}
+
+pub service Transcriber {
+    fn transcribe(pcm: [f32], language: Language) -> str fails { TranscribeError };
+    fn glance_ms() -> u64;
+}
+
+pub service VadOracle default VadOracle.Energy {
+    fn probability(frame: [f32]) -> f32;
+}
+
+// Explicit energy-VAD layer for Gate 8a (NEVER labeled Silero).
+pub layer VadOracle.Energy: VadOracle {
+    fn probability(frame: [f32]) -> f32 {
+        energy_vad_prob(frame)
+    }
+}
+
+pub struct VoiceEngine {
+    busy: Busy = .No,
+    language: Language = .Auto,
+    hands_free: bool = false,
+    segmenter: Segmenter = Segmenter {},
+    rest: Vec<f32> = [],
+    sentence: Sentence = .Unknown,
+    sure: bool = false,
+    obeyed: bool = false,
+    alone: bool = false,
+    quiet: u64 = VOICE_ALONE,
+    attentive: u64 = 0u64,
+    hearing: bool = false,
+    draft: Option<str> = .None,
+    glanced: u64 = 0u64,
+    settled: bool = false,
+    events: Vec<VoiceEvent> = [],
+}
+
+pub fn VoiceEngine.new(busy: Busy = .No, language: Language = .Auto, hands_free: bool = true) -> VoiceEngine {
+    VoiceEngine { busy, language, hands_free }
+}
+
+pub fn VoiceEngine.set_busy(mut e: VoiceEngine, busy: Busy) {
+    if e.busy == .No && e.sentence == .Other {
+        e.sentence = .Unknown
+        e.obeyed = true
+    }
+    e.busy = busy
+}
+
+pub fn VoiceEngine.set_hands_free(mut e: VoiceEngine, on: bool) {
+    e.hands_free = on
+    e.forget_sentence()
+}
+
+pub fn VoiceEngine.forget_sentence(mut e: VoiceEngine) {
+    e.segmenter.reset()
+    e.rest = []
+    e.sentence = .Unknown
+    e.draft = .None
+    e.attentive = 0u64
+    e.quiet = 0u64
+    e.attention(false)
+}
+
+pub fn VoiceEngine.take_events(mut e: VoiceEngine) -> Vec<VoiceEvent> {
+    std.mem.take(mut e.events)
+}
+
+priv fn VoiceEngine.tell(mut e: VoiceEngine, move ev: VoiceEvent) {
+    e.events.push(move ev)
+}
+
+priv fn VoiceEngine.attention(mut e: VoiceEngine, on: bool) {
+    if e.hearing != on {
+        e.hearing = on
+        e.tell(.Hearing(on))
+    }
+}
+
+pub fn VoiceEngine.patience(e: VoiceEngine) -> u64 {
+    match e.sentence {
+        .Mine => {
+            if e.draft is .Some(raw) {
+                let text = after_name(raw) ?? raw.clone()
+                let m = meaning(text)
+                if is_stop(text) || m == .Pause || m == .Resume {
+                    return VOICE_CHECK
+                }
+                if is_unfinished(text) {
+                    return VOICE_UNFINISHED
+                }
+            }
+            VOICE_PATIENT
+        },
+        .Unknown => {
+            if e.alone && e.busy != .No && e.segmenter.spoken() < VOICE_BRIEF {
+                VOICE_ALONE
+            } else {
+                VOICE_APART
+            }
+        },
+        .Other => VOICE_APART,
+    }
+}
+
+priv fn VoiceEngine.wait_for_more(mut e: VoiceEngine) {
+    e.quiet += 1u64
+    if e.attentive > 0u64 {
+        e.attentive -= 1u64
+        if e.attentive == 0u64 {
+            e.attention(false)
+        }
+    }
+}
+
+priv fn VoiceEngine.transcribe_slice(mut e: VoiceEngine, pcm: [f32]) -> Option<str> needs { Transcriber } {
+    let res = try Transcriber.transcribe(pcm, e.language)
+    match move res {
+        .Ok(text) => .Some(move text),
+        .Err(TranscribeError { message }) => {
+            e.tell(.Failed(move message))
+            .None
+        },
+    }
+}
+
+pub fn VoiceEngine.obey(mut e: VoiceEngine, text: str) -> bool {
+    let m = meaning(text)
+    if m == .Nothing {
+        return false
+    }
+    if (e.busy == .Agent || e.busy == .Asking) && is_urgent(text) {
+        e.tell(.Interrupt(text.clone()))
+        return true
+    }
+    if e.busy == .Asking && is_answer(text) && !is_stop(text) {
+        // Spoken "yes" NEVER approves an approval prompt.
+        e.tell(.OnlyClicks)
+        return true
+    }
+    match m {
+        .Nothing => false,
+        .Approval => false,
+        .Stop => {
+            e.tell(.Interrupt(text.clone()))
+            true
+        },
+        .Pause => {
+            e.tell(.Pause)
+            true
+        },
+        .Resume => {
+            e.tell(.Resume)
+            true
+        },
+        .Command => {
+            e.tell(.Heard(text.clone()))
+            true
+        },
+    }
+}
+
+pub fn VoiceEngine.overhear(mut e: VoiceEngine, text: str, ended: bool) {
+    if e.busy == .No {
+        return
+    }
+    if is_urgent(text) {
+        e.obeyed = true
+        e.sentence = .Other
+        e.tell(.Interrupt(text.clone()))
+        return
+    }
+    let alone = e.alone && (ended || e.segmenter.silent >= VOICE_PAUSE)
+    if e.obeyed || !alone || e.busy == .Speaking {
+        return
+    }
+    let running = e.busy == .Agent || e.busy == .Asking
+    let m = meaning(text)
+    if m == .Pause && e.busy == .Agent {
+        e.obeyed = true
+        e.tell(.Pause)
+    } else if m == .Resume && e.busy == .Paused && is_clear_resume(text) {
+        e.obeyed = true
+        e.tell(.Resume)
+    } else if e.busy == .Asking && is_answer(text) && !is_stop(text) {
+        // Spoken "yes" NEVER approves.
+        e.obeyed = true
+        e.tell(.OnlyClicks)
+    } else if m == .Stop && running && (is_only_stop(text) || (ended && is_odd(text))) {
+        e.obeyed = true
+        e.sentence = .Other
+        e.tell(.Interrupt(text.clone()))
+    }
+}
+
+priv fn VoiceEngine.finish_sentence(mut e: VoiceEngine) needs { Transcriber } {
+    let pcm = std.mem.take(mut e.segmenter.speech)
+    let sentence = e.sentence
+    e.sentence = .Unknown
+    let draft = std.mem.take(mut e.draft)
+    if sentence == .Other {
+        return
+    }
+    let start_len = if sentence == .Unknown && pcm.len() > VOICE_WINDOW { VOICE_WINDOW } else { pcm.len() }
+    let text_opt: Option<str> = match move draft {
+        .Some(d) => .Some(move d),
+        .None => e.transcribe_slice(pcm.view_of()[0..start_len]),
+    }
+    let .Some(text) = move text_opt else { return }
+    if sentence == .Unknown {
+        if e.obeyed || after_name(text) is .None {
+            if pcm.len() > VOICE_WINDOW && e.busy != .No {
+                let tail_start = pcm.len() - VOICE_WINDOW
+                text = e.transcribe_slice(pcm.view_of()[tail_start..pcm.len()]) ?? ""
+            }
+            e.overhear(text, true)
+            return
+        }
+        if pcm.len() > VOICE_WINDOW {
+            e.sure = is_clear_name(text)
+            text = e.transcribe_slice(pcm.view_of()) ?? ""
+        }
+    }
+    let named = after_name(text)
+    if named is .None && !e.sure {
+        e.attention(false)
+        e.overhear(text, true)
+        return
+    }
+    let cmd_text = match move named {
+        .Some(rest) => move rest,
+        .None => text.clone(),
+    }
+    let has_named = after_name(text) is .Some(_)
+    if e.obey(cmd_text) {
+        e.attentive = 0u64
+    } else if e.busy == .Paused && is_clear_name(text) {
+        e.tell(.Resume)
+        e.attentive = 0u64
+    } else if has_named || sentence == .Unknown {
+        e.attentive = VOICE_ATTENTIVE
+        e.attention(true)
+    }
+    if e.attentive == 0u64 {
+        e.attention(false)
+    }
+}
+
+pub fn VoiceEngine.push_audio(mut e: VoiceEngine, pcm: [f32]) needs { Transcriber, VadOracle } {
+    if !e.hands_free {
+        return
+    }
+    for i in 0u64..pcm.len() {
+        e.rest.push(pcm[i])
+    }
+    let total = e.rest.len()
+    let n_frames = total / SEG_FRAME
+    if n_frames == 0u64 {
+        return
+    }
+    let all = std.mem.take(mut e.rest)
+    let consumed = n_frames * SEG_FRAME
+    let rem: Vec<f32> = []
+    for i in consumed..all.len() {
+        rem.push(all[i])
+    }
+    e.rest = move rem
+
+    for fi in 0u64..n_frames {
+        let off = fi * SEG_FRAME
+        let frame = all.view_of()[off..off + SEG_FRAME]
+        let prob = VadOracle.probability(frame)
+        let pat = e.patience()
+        let edge = e.segmenter.push(frame, prob, pat)
+        match edge {
+            .None => {
+                if e.segmenter.active {
+                    if e.segmenter.silent == 0u64 {
+                        e.draft = .None
+                        e.settled = false
+                    }
+                } else {
+                    e.wait_for_more()
+                }
+            },
+            .Some(.Start) => {
+                e.sure = e.attentive > 0u64
+                e.sentence = if e.sure { .Mine } else { .Unknown }
+                e.alone = e.quiet >= VOICE_ALONE
+                e.quiet = 0u64
+                e.glanced = e.segmenter.speech.len()
+                e.settled = false
+                e.obeyed = false
+                e.draft = .None
+            },
+            .Some(.Noise) => {
+                e.quiet = e.segmenter.silent
+                if e.attentive == 0u64 {
+                    e.attention(false)
+                }
+            },
+            .Some(.End) => {
+                e.finish_sentence()
+                e.quiet = e.segmenter.silent
+            },
+        }
+    }
+}
+
+pub fn VoiceEngine.glance(mut e: VoiceEngine) needs { Transcriber } {
+    if !e.segmenter.is_word() || e.sentence == .Other {
+        return
+    }
+    let length = e.segmenter.speech.len()
+    let often_ms = Transcriber.glance_ms()
+    let is_calm = e.busy == .No || (e.sentence == .Unknown && length > VOICE_CHATTER + SEG_BEFORE * SEG_FRAME)
+    let pause_ms = if is_calm && often_ms < VOICE_CALM_MS { VOICE_CALM_MS } else { often_ms }
+    let pause_samples = pause_ms * MIC_RATE.to_u64() / 1_000u64
+    let is_due = length >= e.glanced + pause_samples && !e.settled
+
+    match e.sentence {
+        .Other => {},
+        .Mine => {
+            if e.segmenter.silent >= VOICE_CHECK {
+                if e.draft is .None {
+                    let speech_copy = e.segmenter.speech.clone()
+                    e.draft = e.transcribe_slice(speech_copy.view_of())
+                }
+            } else if is_due && length <= VOICE_WINDOW && (e.busy == .Agent || e.busy == .Asking) {
+                e.glanced = length
+                e.settled = e.segmenter.silent >= VOICE_PAUSE
+                let speech_copy = e.segmenter.speech.clone()
+                let raw = e.transcribe_slice(speech_copy.view_of()) ?? ""
+                let text = after_name(raw) ?? raw
+                if is_urgent(text) {
+                    e.tell(.Interrupt(move text))
+                    e.sentence = .Other
+                    e.attentive = 0u64
+                    e.attention(false)
+                }
+            }
+        },
+        .Unknown => {
+            if e.busy == .No && length > VOICE_WINDOW {
+                e.sentence = .Other
+                return
+            }
+            if !is_due {
+                return
+            }
+            e.glanced = length
+            e.settled = e.segmenter.silent >= VOICE_PAUSE
+            let start = if length > VOICE_WINDOW { length - VOICE_WINDOW } else { 0u64 }
+            let slice_vec: Vec<f32> = []
+            for i in start..length {
+                slice_vec.push(e.segmenter.speech[i])
+            }
+            let text = e.transcribe_slice(slice_vec.view_of()) ?? ""
+            if length <= VOICE_WINDOW && !e.obeyed && after_name(text) is .Some(_) {
+                e.sentence = .Mine
+                e.sure = is_clear_name(text)
+                e.attention(true)
+            } else {
+                e.overhear(text, false)
+            }
+        },
+    }
+}

@@ -1,0 +1,1130 @@
+namespace bloody_stoop_voice
+
+// Gate 8a voice test suite: mandatory named tests #1-#14 from ETAPPE2_VOICE_UNIFY_BLUEPRINT.md §4
+// plus STT HTTP, mic argv/f32 decode, segmenter, and local STT Gate 8b status tests.
+
+// --- Scripted voice test doubles ---
+
+priv layer ScriptVad: VadOracle {
+    fn probability(frame: [f32]) -> f32 {
+        if !frame.is_empty() && frame[0u64] >= 1.0 { 1.0 } else { 0.0 }
+    }
+}
+
+priv layer ScriptTranscriber(words_list: Vec<str>): Transcriber {
+    fn transcribe(pcm: [f32], _language: Language) -> str fails { TranscribeError } {
+        let out: Vec<str> = []
+        let last: u64 = 0u64
+        let n_frames = pcm.len() / SEG_FRAME
+        for i in 0u64..n_frames {
+            let v = pcm[i * SEG_FRAME]
+            let w: u64 = if v >= 1.0 { v.to_u64() } else { 0u64 }
+            if w != last && w > 0u64 && w <= words_list.len() {
+                out.push(words_list[w - 1u64].clone())
+            }
+            last = w
+        }
+        std.text.join(out, " ")
+    }
+    fn glance_ms() -> u64 { 0u64 }
+}
+
+priv fn make_frame(val: f32) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for _i in 0u64..SEG_FRAME {
+        out.push(val)
+    }
+    out
+}
+
+priv fn feed_engine(mut e: VoiceEngine, word_ix: u64, frames: u64) -> Vec<VoiceEvent>
+    needs { Transcriber, VadOracle }
+{
+    let seen: Vec<VoiceEvent> = []
+    let f = make_frame(word_ix.to_f32())
+    for _i in 0u64..frames {
+        e.push_audio(f.view_of())
+        e.glance()
+        let evs = e.take_events()
+        for ev in move evs {
+            seen.push(move ev)
+        }
+    }
+    seen
+}
+
+priv fn run_script(busy: Busy, script: Vec<str>, gaps: [u64]) -> Vec<VoiceEvent> {
+    let n = script.len()
+    provide { ScriptVad, ScriptTranscriber(script) } {
+        let e = VoiceEngine.new(busy, .Auto, true)
+        let seen = feed_engine(mut e, 0u64, 40u64)
+        for w in 1u64..=n {
+            let gap = if w - 1u64 < gaps.len() { gaps[w - 1u64] } else { 0u64 }
+            if gap > 0u64 {
+                let g = feed_engine(mut e, 0u64, gap)
+                for ev in move g { seen.push(move ev) }
+            }
+            let sp = feed_engine(mut e, w, 10u64)
+            for ev in move sp { seen.push(move ev) }
+        }
+        let tail = feed_engine(mut e, 0u64, 70u64)
+        for ev in move tail { seen.push(move ev) }
+        seen
+    }
+}
+
+// =========================================================================
+// Test #1: wake_word_de_en_after_name
+// =========================================================================
+test "wake_word_de_en_after_name" {
+    assert after_name("Stoop, öffne Firefox") == .Some("öffne Firefox")
+    assert after_name("Hey Stoop! Open the calculator.") == .Some("Open the calculator.")
+    assert after_name("Okay, hey, stoop open it") == .Some("open it")
+    assert after_name("Tube scroll down a bit.") == .Some("scroll down a bit.")
+    assert after_name("Soup tell Gemini that this is working.") == .Some("tell Gemini that this is working.")
+    assert after_name("Stubscroll weiter nach unten.") == .Some("scroll weiter nach unten.")
+    assert after_name("HeStoop macht den Browser auf.") == .Some("macht den Browser auf.")
+    assert after_name("Heißtoop macht den Browser auf.") == .Some("macht den Browser auf.")
+
+    // Negatives: NOT_NAME, LIKELY without ORDER, non-leading name
+    assert after_name("Tube strikes are back tomorrow.") is .None
+    assert after_name("Stupide Idee") is .None
+    assert after_name("Stupid idea") is .None
+    assert after_name("Stubborn cat") is .None
+    assert after_name("Das Programm heißt Stoop.") is .None
+    assert after_name("Zoopark ist heute geschlossen.") is .None
+    assert after_name("Stupsnasen sind süß.") is .None
+
+    assert is_clear_name("Stoop")
+    assert is_clear_name("Hey Stoop, open")
+    assert is_clear_name("Stoopöffne den Browser")
+    assert !is_clear_name("Stup")
+    assert !is_clear_name("Stub")
+    assert !is_clear_name("Soup")
+    assert !is_clear_name("Zoopark")
+
+    let evs = run_script(.No, ["Stoop", "öffne", "Firefox"], [])
+    assert evs.len() == 3u64
+    assert evs[0u64] == .Hearing(true)
+    assert evs[1u64] == .Heard("öffne Firefox")
+    assert evs[2u64] == .Hearing(false)
+}
+
+// =========================================================================
+// Test #2: misheard_single_word_stop
+// =========================================================================
+test "misheard_single_word_stop" {
+    let misheard: [str; 7] = ["Shop.", "sep", "Heißt", "Oppression.", "Chopstop", "Council.", "Top."]
+    for i in 0u64..misheard.len() {
+        assert meaning(misheard[i]) == .Stop
+        let evs = run_script(.Agent, [misheard[i].clone()], [])
+        assert evs.len() == 1u64
+        assert evs[0u64] == .Interrupt(misheard[i].clone())
+    }
+    assert meaning("Öffne den Shop") == .Command
+    assert meaning("Open the shop") == .Command
+    // While idle, a lone misheard word must NOT start or interrupt anything.
+    let idle_evs = run_script(.No, ["Shop."], [])
+    assert idle_evs.is_empty()
+}
+
+// =========================================================================
+// Test #3: trailing_and_comma_wait
+// =========================================================================
+test "trailing_and_comma_wait" {
+    assert is_unfinished("Stoop öffne und")
+    assert is_unfinished("Open the calculator and")
+    assert is_unfinished("Schreib Anna,")
+    assert is_unfinished("Öffne den")
+    assert is_unfinished("Öffne")
+    assert !is_unfinished("Öffne den Rechner.")
+    assert !is_unfinished("Open the settings")
+    assert !is_unfinished("")
+
+    // Engine patience must be VOICE_UNFINISHED (60) for trailing "und" / comma draft.
+    let e = VoiceEngine.new(.No, .Auto, true)
+    e.sentence = .Mine
+    e.draft = .Some("Stoop öffne und")
+    assert e.patience() == VOICE_UNFINISHED
+    e.draft = .Some("Stoop öffne Firefox,")
+    assert e.patience() == VOICE_UNFINISHED
+    e.draft = .Some("Stoop öffne Firefox.")
+    assert e.patience() == VOICE_PATIENT
+
+    // Mid-sentence pause of 45 frames (< 60 UNFINISHED, > 28 PATIENT) keeps sentence intact!
+    let evs = run_script(.No, ["Stoop", "öffne", "Firefox", "und", "schreib", "Hallo"], [0u64, 0u64, 20u64, 0u64, 45u64])
+    assert evs.len() == 3u64
+    assert evs[1u64] == .Heard("öffne Firefox und schreib Hallo")
+}
+
+// =========================================================================
+// Test #4: spoken_yes_never_approves
+// =========================================================================
+test "spoken_yes_never_approves" {
+    let ja_evs = run_script(.Asking, ["Ja"], [])
+    assert ja_evs == [.OnlyClicks]
+
+    let yes_evs = run_script(.Asking, ["Yes", "please"], [])
+    assert yes_evs == [.OnlyClicks]
+
+    let yeah_evs = run_script(.Asking, ["Yeah", "eleven"], [])
+    assert yeah_evs == [.OnlyClicks]
+
+    let named_yes = run_script(.Asking, ["Stoop", "ja", "mach", "das"], [])
+    assert named_yes == [.Hearing(true), .OnlyClicks, .Hearing(false)]
+
+    // "Nein" interrupts cleanly.
+    let nein_evs = run_script(.Asking, ["Nein"], [])
+    assert nein_evs == [.Interrupt("Nein")]
+
+    // Busy.Speaking ignores normal speech and approvals, ONLY urgent stop interrupts!
+    assert run_script(.Speaking, ["The", "calculator", "is", "open"], []).is_empty()
+    assert run_script(.Speaking, ["Okay"], []).is_empty()
+    assert run_script(.Speaking, ["Stop"], []) == [.Interrupt("Stop")]
+}
+
+// =========================================================================
+// Test #5: stop_pause_resume_meaning_table
+// =========================================================================
+test "stop_pause_resume_meaning_table" {
+    assert meaning("Mach mal kurz Pause.") == .Pause
+    assert meaning("Wait a second.") == .Pause
+    assert meaning("Hold on.") == .Pause
+
+    assert meaning("Du kannst weitermachen.") == .Resume
+    assert meaning("Continue please.") == .Resume
+    assert meaning("Go on.") == .Resume
+
+    assert meaning("Hör jetzt bitte auf damit.") == .Stop
+    assert meaning("Mach Schluss!") == .Stop
+    assert meaning("Stopp, öffne stattdessen Firefox.") == .Stop
+    assert meaning("Brich das ab!") == .Stop
+    assert is_urgent("Nicht weitermachen!")
+    assert is_urgent("Don't go on.")
+    assert is_urgent("Das ist falsch – stopp!")
+
+    // Command exclusions
+    assert meaning("Klick auf Abbrechen.") == .Command
+    assert meaning("Show me the nearest bus stop.") == .Command
+    assert meaning("Mach Bluetooth aus.") == .Command
+    assert meaning("Play Don't Stop.") == .Command
+    assert meaning("Schreib Anna: Hast du Zeit? Nein.") == .Command
+    assert !is_urgent("Where is the next stop?")
+    assert !is_urgent("The bus did not stop")
+
+    // Clear resume rules
+    assert is_clear_resume("Weiter.")
+    assert is_clear_resume("Continue please.")
+    assert !is_clear_resume("Und weiter?")
+    assert !is_clear_resume("Go on.")
+    assert !is_clear_resume("Mach du mal weiter.")
+    assert !is_clear_resume("Nicht weitermachen.")
+}
+
+// =========================================================================
+// Test #6: piper_argv_and_player_argv
+// =========================================================================
+test "piper_argv_and_player_argv" {
+    let kerstin = voice_by_index(0u64)
+    let pcmd = piper_command("/opt/piper/piper", "/data/models", kerstin)
+    assert pcmd.program == "/opt/piper/piper"
+    assert pcmd.args == [
+        "--model",
+        "/data/models/de_DE-kerstin-low.onnx",
+        "--config",
+        "/data/models/de_DE-kerstin-low.onnx.json",
+        "--output_raw",
+    ]
+
+    let pw = player_command("/usr/bin/pw-play", 22_050u32)
+    assert pw.program == "/usr/bin/pw-play"
+    assert pw.args == ["--raw", "--format", "s16", "--channels", "1", "--rate", "22050", "-"]
+
+    let pa = player_command("/usr/bin/paplay", 22_050u32)
+    assert pa.args == ["--raw", "--format=s16le", "--channels=1", "--rate=22050"]
+
+    let ap = player_command("/usr/bin/aplay", 22_050u32)
+    assert ap.args == ["-q", "-t", "raw", "-f", "S16_LE", "-c", "1", "-r", "22050", "-"]
+
+    let pw16 = player_command("/usr/bin/pw-play", 16_000u32)
+    assert pw16.args == ["--raw", "--format", "s16", "--channels", "1", "--rate", "16000", "-"]
+
+    // Verify sample rate reading from voice config JSON override (16000 vs default 22050)
+    provide { std.sys.SystemFs } {
+        let dir = "/tmp/bloody-stoop-voice-rate-${std.perf.now_ns()}"
+        std.sys.Fs.make_dir_all(dir)?
+        let cfg16 = "$dir/v16.onnx.json"
+        let cfg_empty = "$dir/empty.onnx.json"
+        let b16 = std.bytes.Bytes.new()
+        b16.push_str("{\"audio\":{\"sample_rate\":16000,\"quality\":\"low\"}}")
+        std.sys.Fs.write(cfg16, b16.into_vec())?
+        let be = std.bytes.Bytes.new()
+        be.push_str("{}")
+        std.sys.Fs.write(cfg_empty, be.into_vec())?
+        assert read_voice_sample_rate(cfg16) == 16_000u32
+        assert read_voice_sample_rate(cfg_empty) == 22_050u32
+        let _ = try std.sys.Fs.remove_tree(dir)
+    }
+}
+
+// =========================================================================
+// Test #7: spd_say_fallback_chain
+// =========================================================================
+priv fn append_log_line(path: str, line: str) needs { std.sys.Fs } {
+    let existing_opt: Option<str> = try std.sys.Fs.read_text(path)
+    let existing = match existing_opt {
+        .Some(s) => s,
+        .None => "",
+    }
+    let b = std.bytes.Bytes.new()
+    b.push_str(existing)
+    b.push_str(line)
+    b.push_byte(10u8)
+    let _ = try std.sys.Fs.write(path, b.into_vec())
+}
+
+priv layer FailingPiperRunner(fail_piper: bool, fail_first_player: bool, fail_all_players: bool, log_path: str): SpeechRunner needs { std.sys.Fs } {
+    fn run_piper(_cmd: std.sys.Command, _stdin_line: str, _timeout_ns: u64) -> Vec<u8> fails { SpeakError } {
+        append_log_line(log_path, "piper")
+        if fail_piper {
+            fail .PiperFailed { detail: "synthetic piper error" }
+        }
+        [1u8, 2u8, 3u8, 4u8]
+    }
+    fn run_player(cmd: std.sys.Command, _pcm: [u8]) fails { SpeakError } {
+        let prev_opt: Option<str> = try std.sys.Fs.read_text(log_path)
+        let prev = match prev_opt {
+            .Some(s) => s,
+            .None => "",
+        }
+        let first = !prev.contains("player:")
+        append_log_line(log_path, "player:${cmd.program}")
+        if fail_all_players || (fail_first_player && first) {
+            fail .PlayerFailed { detail: "player broke" }
+        }
+    }
+    fn run_system(cmd: std.sys.Command) fails { SpeakError } {
+        append_log_line(log_path, "system:${std.text.join(cmd.args, "|")}")
+    }
+    fn run_system_cancel(_cmd: std.sys.Command) {
+        append_log_line(log_path, "cancel")
+    }
+}
+
+test "spd_say_fallback_chain" {
+    provide { std.sys.SystemFs } {
+        let dir = "/tmp/bloody-stoop-speak-test-${std.perf.now_ns()}"
+        std.sys.Fs.make_dir_all(dir)?
+        let bin = "$dir/piper"
+        let onnx = "$dir/de_DE-kerstin-low.onnx"
+        let json = "$dir/de_DE-kerstin-low.onnx.json"
+        std.sys.Fs.write(bin, [1u8])?
+        std.sys.Fs.write(onnx, [1u8])?
+        let jb = std.bytes.Bytes.new()
+        jb.push_str("{\"audio\":{\"sample_rate\":16000}}")
+        std.sys.Fs.write(json, jb.into_vec())?
+
+        let cfg = SpeakerConfig {
+            piper_bin: .Some(bin.clone()),
+            models_dir: dir.clone(),
+            system_bin: .Some("/usr/bin/spd-say"),
+            players: ["/usr/bin/aplay", "/usr/bin/pw-play"],
+            speech_engine: .Piper,
+            speech_language: .Auto,
+            ui_language: .Auto,
+        }
+
+        // Case 1: Piper fails -> spd-say fallback with --cancel + whole DE text
+        let log1 = "$dir/log1.txt"
+        provide { FailingPiperRunner(true, false, false, log1.clone()) } {
+            let err = speak_utterance(cfg, "Der Rechner ist offen.")
+            assert err is .Some(_)
+        }
+        let s1 = std.sys.Fs.read_text(log1)?
+        assert s1.contains("piper\n")
+        assert s1.contains("cancel\n")
+        assert s1.contains("system:--wait|--language|de|--|Der Rechner ist offen.\n")
+
+        // Case 2: First player fails -> retries second player from start, NO spd-say!
+        let log2 = "$dir/log2.txt"
+        provide { FailingPiperRunner(false, true, false, log2.clone()) } {
+            let err = speak_utterance(cfg, "Der Rechner ist offen.")
+            assert err is .None
+        }
+        let s2 = std.sys.Fs.read_text(log2)?
+        assert s2.contains("player:/usr/bin/aplay\nplayer:/usr/bin/pw-play\n")
+        assert !s2.contains("cancel")
+
+        // Case 3: All players fail -> spd-say fallback with whole text
+        let log3 = "$dir/log3.txt"
+        let en_cfg = SpeakerConfig {
+            piper_bin: .Some(bin.clone()),
+            models_dir: dir.clone(),
+            system_bin: .Some("/usr/bin/spd-say"),
+            players: ["/usr/bin/aplay"],
+            speech_engine: .Piper,
+            speech_language: .De,
+            ui_language: .Auto,
+        }
+        provide { FailingPiperRunner(false, false, true, log3.clone()) } {
+            let err = speak_utterance(en_cfg, "Hello world")
+            assert err is .Some(_)
+        }
+        let s3 = std.sys.Fs.read_text(log3)?
+        assert s3.contains("cancel\n")
+        assert s3.contains("system:--wait|--language|de|--|Hello world\n")
+
+        // Case 4: No system + no Piper -> error string, zero spawns
+        let empty_cfg = SpeakerConfig {}
+        let log4 = "$dir/log4.txt"
+        provide { FailingPiperRunner(false, false, false, log4.clone()) } {
+            let err = speak_utterance(empty_cfg, "Hello")
+            assert err == .Some("There is no speech output, spd-say is missing.")
+        }
+        assert !std.sys.Fs.exists(log4)?
+
+        let _ = try std.sys.Fs.remove_tree(dir)
+    }
+}
+
+// =========================================================================
+// Test #8: piper_discovery_mouse_tool_rejected
+// =========================================================================
+test "piper_discovery_mouse_tool_rejected" {
+    let mouse_b = std.bytes.Bytes.new()
+    mouse_b.push_str("#!/usr/bin/env python3\nimport gi\ngi.require_version('Gtk', '3.0')\nfrom gi.repository import Gio, Gtk\n")
+    assert is_mouse_tool_bytes(mouse_b.view_of())
+
+    let elf_b = std.bytes.Bytes.new()
+    elf_b.push_byte(127u8)
+    elf_b.push_str("ELF")
+    assert !is_mouse_tool_bytes(elf_b.view_of())
+
+    let official_help = "usage: piper [options]\n  -m FILE --model FILE\n  -c FILE --config FILE\n  --output_raw output raw audio"
+    assert help_output_is_piper(official_help)
+    assert !help_output_is_piper("Configure your gaming mouse")
+    assert !help_output_is_piper("usage: piper --model FILE --config FILE --output_raw_file")
+
+    // Session environment scrubbing removes all 5 GUI session variables
+    let vars: Vec<(str, str)> = [
+        ("PATH", "/usr/bin"),
+        ("DISPLAY", ":0"),
+        ("WAYLAND_DISPLAY", "wayland-0"),
+        ("WAYLAND_SOCKET", "3"),
+        ("XDG_RUNTIME_DIR", "/run/user/1000"),
+        ("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/user/1000/bus"),
+    ]
+    let scrubbed = scrub_session_env(vars.view_of())
+    assert scrubbed == ["PATH=/usr/bin"]
+
+    // Real probe test with temp executable scripts (valid piper vs mouse tool vs silent)
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let dir = "/tmp/bloody-stoop-probe-${std.perf.now_ns()}"
+        std.sys.Fs.make_dir_all(dir)?
+        let good = "$dir/good_piper"
+        let mouse = "$dir/mouse_piper"
+        let bad = "$dir/bad_piper"
+
+        let g_b = std.bytes.Bytes.new()
+        g_b.push_str("#!/bin/sh\necho '--model --config --output_raw'\n")
+        std.sys.Fs.write(good, g_b.into_vec())?
+        let g_fd = std.sys.Fs.open(good, .Read)?
+        let g_r = try std.sys.set_file_mode(g_fd, 493u32)
+        std.sys.Fs.close_quiet(move g_fd)
+        g_r?
+
+        let m_b = std.bytes.Bytes.new()
+        m_b.push_str("#!/usr/bin/env python3\nfrom gi.repository import Gtk\nprint('--model --config --output_raw')\n")
+        std.sys.Fs.write(mouse, m_b.into_vec())?
+        let m_fd = std.sys.Fs.open(mouse, .Read)?
+        let m_r = try std.sys.set_file_mode(m_fd, 493u32)
+        std.sys.Fs.close_quiet(move m_fd)
+        m_r?
+
+        let b_b = std.bytes.Bytes.new()
+        b_b.push_str("#!/bin/sh\nexit 1\n")
+        std.sys.Fs.write(bad, b_b.into_vec())?
+        let b_fd = std.sys.Fs.open(bad, .Read)?
+        let b_r = try std.sys.set_file_mode(b_fd, 493u32)
+        std.sys.Fs.close_quiet(move b_fd)
+        b_r?
+
+        assert probe_piper_binary(good, 2_000_000_000u64)
+        assert !probe_piper_binary(mouse, 2_000_000_000u64)
+        assert !probe_piper_binary(bad, 2_000_000_000u64)
+        assert !probe_piper_binary("$dir/nonexistent", 2_000_000_000u64)
+
+        let _ = try std.sys.Fs.remove_tree(dir)
+    }
+}
+
+// =========================================================================
+// Test #9: de_en_auto_language_and_voice_pick
+// =========================================================================
+test "de_en_auto_language_and_voice_pick" {
+    assert is_german("Der Taschenrechner zeigt 69.104.")
+    assert is_german("Erledigt, Bluetooth ist aus.")
+    assert !is_german("The calculator shows 69,104.")
+    assert !is_german("Done.")
+
+    // (Auto, Auto) chooses by text
+    assert spoken_language(.Auto, .Auto, "Der Taschenrechner zeigt 69.104.") == .De
+    assert spoken_language(.Auto, .Auto, "The calculator shows 69,104.") == .En
+    // Fixed UI language respected when speech_language == Auto
+    assert spoken_language(.Auto, .De, "The calculator shows 69,104.") == .De
+    // Fixed speech_language overrides everything
+    assert spoken_language(.En, .De, "Der Taschenrechner zeigt 69.104.") == .En
+
+    // Voice pick defaults: Kerstin for DE, Amy for EN
+    assert pick_voice(.De, "", "").id == "de_DE-kerstin-low"
+    assert pick_voice(.En, "", "").id == "en_US-amy-medium"
+    assert pick_voice(.De, "de_DE-ramona-low", "").id == "de_DE-ramona-low"
+    assert pick_voice(.De, "en_US-amy-medium", "").id == "de_DE-kerstin-low"
+
+    // Preview samples must trigger NO stop, NO urgent, NO wake-word name, and match language!
+    let all = voice_pins()
+    assert all.len() == 6u64
+    for i in 0u64..all.len() {
+        let v = all[i].clone()
+        let txt = preview_text_for_voice(v.clone())
+        assert !is_urgent(txt)
+        assert !is_stop(txt)
+        assert after_name(txt) is .None
+        assert is_german(txt) == (v.language == .De)
+    }
+    let sys_de = preview_text_for_system(.De)
+    let sys_en = preview_text_for_system(.En)
+    assert is_german(sys_de) && !is_urgent(sys_de) && !is_stop(sys_de) && after_name(sys_de) is .None
+    assert !is_german(sys_en) && !is_urgent(sys_en) && !is_stop(sys_en) && after_name(sys_en) is .None
+}
+
+// =========================================================================
+// Test #10: symlink_readonly_refusal
+// =========================================================================
+priv layer StaticFetcher(status: u16, payload: Vec<u8>): ByteFetcher {
+    fn fetch_range(_url: str, from_byte: u64) -> FetchReply fails { DownloadError } {
+        if status == 206u16 && from_byte <= payload.len() {
+            let slice: Vec<u8> = []
+            for i in from_byte..payload.len() {
+                slice.push(payload[i])
+            }
+            return FetchReply { status: 206u16, body: move slice }
+        }
+        FetchReply { status, body: payload.clone() }
+    }
+}
+
+test "symlink_readonly_refusal" {
+    provide { std.sys.SystemFs, std.os.Libc } {
+        let root = "/tmp/bloody-stoop-symlink-test-${std.perf.now_ns()}"
+        let models = "$root/models"
+        std.sys.Fs.make_dir_all(models)?
+
+        let payload: Vec<u8> = [103u8, 111u8, 111u8, 100u8] // "good"
+        let good_sha = sha256_hex(payload.view_of())
+        let external = "$root/external.gguf"
+        std.sys.Fs.write(external, payload.clone())?
+
+        // 1. Symlink target -> Verify ONLY; Download, Repair, Remove refuse and leave target untouched
+        let sym_path = "$models/sym.gguf"
+        std.os.symlink(external, sym_path)?
+        let sym_part = Part {
+            name: "Parakeet",
+            url: "https://example.invalid/sym.gguf",
+            path: sym_path.clone(),
+            bytes: 4u64,
+            sha256: good_sha.clone(),
+            allow_link: true,
+            is_archive: false,
+        }
+        let (st1, snap1) = inspect_part(sym_part)
+        assert st1 == .Installed
+        assert snap1.linked
+        assert allows_action(st1, snap1.linked, .Verify)
+        assert !allows_action(st1, snap1.linked, .Download)
+        assert !allows_action(st1, snap1.linked, .Repair)
+        assert !allows_action(st1, snap1.linked, .Remove)
+        assert verify_part(sym_part) == .Verified
+
+        provide { StaticFetcher(200u16, payload.clone()) } {
+            let dl = try part_download(sym_part, false)
+            assert dl == .Err(.ReadOnlyLink)
+            let rep = try part_download(sym_part, true)
+            assert rep == .Err(.ReadOnlyLink)
+        }
+        let rm_sym = try part_remove(sym_part)
+        assert rm_sym == .Err(.ReadOnlyLink)
+        assert std.sys.Fs.read(external)? == payload
+
+        // 2. Hard-link target (nlink == 2) -> Verify ONLY; Download, Repair, Remove refuse
+        let hl_path = "$models/hard.gguf"
+        std.sys.Fs.link_os(std.path.OsPath.from_str(external), std.path.OsPath.from_str(hl_path))?
+        let hl_part = Part {
+            name: "Parakeet",
+            url: "https://example.invalid/hard.gguf",
+            path: hl_path.clone(),
+            bytes: 4u64,
+            sha256: good_sha.clone(),
+            allow_link: true,
+            is_archive: false,
+        }
+        let (st2, snap2) = inspect_part(hl_part)
+        assert st2 == .Installed
+        assert snap2.linked
+        assert verify_part(hl_part) == .Verified
+        provide { StaticFetcher(200u16, payload.clone()) } {
+            assert (try part_download(hl_part, false)) == .Err(.ReadOnlyLink)
+            assert (try part_download(hl_part, true)) == .Err(.ReadOnlyLink)
+        }
+        assert (try part_remove(hl_part)) == .Err(.ReadOnlyLink)
+        assert std.sys.Fs.read(external)? == payload
+
+        // 3. Regular nlink==1 file -> allowed and removable
+        let reg_path = "$models/reg.onnx"
+        let reg_part = Part {
+            name: "Kerstin",
+            url: "https://example.invalid/reg.onnx",
+            path: reg_path.clone(),
+            bytes: 4u64,
+            sha256: good_sha.clone(),
+            allow_link: false,
+            is_archive: false,
+        }
+        provide { StaticFetcher(200u16, payload.clone()) } {
+            part_download(reg_part, false)?
+        }
+        assert verify_part(reg_part) == .Verified
+        part_remove(reg_part)?
+        let (st3, _) = inspect_part(reg_part)
+        assert st3 == .NotInstalled
+
+        // 4. Writing under stoop data dir is ALWAYS refused
+        assert is_forbidden_stoop_write_path("/home/user/.local/share/stoop/models/x.onnx")
+        let bad_stoop = Part {
+            name: "Bad",
+            url: "https://example.invalid/x.onnx",
+            path: "/home/user/.local/share/stoop/models/x.onnx",
+            bytes: 4u64,
+            sha256: good_sha,
+            allow_link: false,
+            is_archive: false,
+        }
+        provide { StaticFetcher(200u16, payload) } {
+            assert (try part_download(bad_stoop, false)) == .Err(.ForbiddenStoopPath)
+        }
+
+        let _ = try std.sys.Fs.remove_tree(root)
+    }
+}
+
+// =========================================================================
+// Test #11: atomic_download_publish
+// =========================================================================
+test "atomic_download_publish" {
+    provide { std.sys.SystemFs, std.os.Libc } {
+        let root = "/tmp/bloody-stoop-dl-test-${std.perf.now_ns()}"
+        let models = "$root/models"
+        std.sys.Fs.make_dir_all(models)?
+
+        let full: Vec<u8> = [97u8, 98u8, 99u8, 100u8, 101u8, 102u8] // "abcdef"
+        let good_sha = sha256_hex(full.view_of())
+        let target = "$models/voice.onnx"
+        let stg = part_staging_path(target)
+
+        // 1. Interrupted .part-only state inspects as Partial
+        std.sys.Fs.write(stg, [97u8, 98u8])? // "ab"
+        let part = Part {
+            name: "Kerstin",
+            url: "https://example.invalid/voice.onnx",
+            path: target.clone(),
+            bytes: 6u64,
+            sha256: good_sha.clone(),
+            allow_link: false,
+            is_archive: false,
+        }
+        let (st_partial, _) = inspect_part(part)
+        assert st_partial == .Partial
+
+        // 2. Wrong SHA-256 refuses and keeps final name absent
+        let wrong_part = Part {
+            name: "Kerstin",
+            url: "https://example.invalid/voice.onnx",
+            path: target.clone(),
+            bytes: 6u64,
+            sha256: "0000000000000000000000000000000000000000000000000000000000000000",
+            allow_link: false,
+            is_archive: false,
+        }
+        provide { StaticFetcher(206u16, full.clone()) } {
+            let bad_res = try part_download(wrong_part, false)
+            assert bad_res == .Err(.ChecksumMismatch)
+        }
+        assert !std.sys.Fs.exists(target)?
+
+        // 3. Resume from .part prefix ("ab") with HTTP 206 -> atomic rename -> Verified
+        std.sys.Fs.write(stg, [97u8, 98u8])?
+        provide { StaticFetcher(206u16, full.clone()) } {
+            part_download(part, false)?
+        }
+        assert verify_part(part) == .Verified
+        assert std.sys.Fs.read(target)? == full
+        assert !std.sys.Fs.exists(stg)?
+
+        let _ = try std.sys.Fs.remove_tree(root)
+    }
+}
+
+// =========================================================================
+// Test #12: instant_de_en_exact_match
+// =========================================================================
+test "instant_de_en_exact_match" {
+    assert instant("runter") == .Some(Instant { action: .Scroll { direction: .Down, amount: 5u64 }, said: "Nach unten gescrollt." })
+    assert instant("eine Seite nach unten") == .Some(Instant { action: .Scroll { direction: .Down, amount: 10u64 }, said: "Eine Seite nach unten." })
+    assert instant("nächster Tab") == .Some(Instant { action: .Key { keys: "ctrl+PageDown" }, said: "Nächster Tab." })
+    assert instant("suchen") == .Some(Instant { action: .Key { keys: "ctrl+f" }, said: "Suche geöffnet." })
+    assert instant("scroll down") == .Some(Instant { action: .Scroll { direction: .Down, amount: 5u64 }, said: "Scrolled down." })
+    assert instant("page down") == .Some(Instant { action: .Scroll { direction: .Down, amount: 10u64 }, said: "One page down." })
+    assert instant("next tab") == .Some(Instant { action: .Key { keys: "ctrl+PageDown" }, said: "Next tab." })
+    assert instant("reload") == .Some(Instant { action: .Key { keys: "F5" }, said: "Reloaded." })
+    assert instant("Strg+F") == .Some(Instant { action: .Key { keys: "ctrl+f" }, said: "ctrl+f gedrückt." })
+
+    // Compact Latin NFC composition for decomposed German umlauts: "ru\u0308ckga\u0308ngig" -> "rückgängig"
+    let nfd = std.text.Builder.new()
+    nfd.push_str("ru")
+    nfd.push_scalar(0x0308u32)
+    nfd.push_str("ckga")
+    nfd.push_scalar(0x0308u32)
+    nfd.push_str("ngig")
+    assert instant(nfd.finish()) == .Some(Instant { action: .Key { keys: "ctrl+z" }, said: "Rückgängig gemacht." })
+
+    // Longer sentences stay model tasks
+    assert instant("scroll down and tell me what you see") is .None
+    assert instant("scroll runter und klick auf Einstellungen") is .None
+    assert instant("rm -rf /") is .None
+}
+
+// =========================================================================
+// Test #13: instant_interactive_terminal_scroll_only
+// =========================================================================
+test "instant_interactive_terminal_scroll_only" {
+    assert at_once("next tab", .Scroll) is .None
+    assert at_once("Strg+F", .Scroll) is .None
+    assert at_once("scroll down", .Scroll) == .Some(Instant { action: .Scroll { direction: .Down, amount: 5u64 }, said: "Scrolled down." })
+
+    assert at_once("next tab", .All) == .Some(Instant { action: .Key { keys: "ctrl+PageDown" }, said: "Next tab." })
+    assert at_once("Strg+F", .All) == .Some(Instant { action: .Key { keys: "ctrl+f" }, said: "ctrl+f gedrückt." })
+    assert at_once("scroll down", .All) == .Some(Instant { action: .Scroll { direction: .Down, amount: 5u64 }, said: "Scrolled down." })
+}
+
+// =========================================================================
+// Test #14: instant_leaves_and_chord_rules
+// =========================================================================
+test "instant_leaves_and_chord_rules" {
+    // Session-leaving / locking chords ALWAYS blocked
+    assert instant("ctrl+alt+t") is .None
+    assert instant("press ctrl+alt+F3") is .None
+    assert instant("drücke Strg+Alt+Entf") is .None
+    assert instant("super+l") is .None
+    assert instant("press super+l") is .None
+
+    // Single letters and duplicated modifiers rejected
+    assert instant("f") is .None
+    assert instant("press f") is .None
+    assert instant("ctrl+ctrl+f") is .None
+    assert instant("press ctrl+ctrl+a") is .None
+    assert instant("press ctrl+a+b") is .None
+
+    // Allowed non-leaves chords & canonical modifier order
+    assert instant("press ctrl+l") == .Some(Instant { action: .Key { keys: "ctrl+l" }, said: "Pressed ctrl+l." })
+    assert instant("shift+ctrl+z") == .Some(Instant { action: .Key { keys: "ctrl+shift+z" }, said: "Pressed ctrl+shift+z." })
+    assert instant("ctrl++") == .Some(Instant { action: .Key { keys: "ctrl+plus" }, said: "Pressed ctrl+plus." })
+    assert instant("press super") == .Some(Instant { action: .Key { keys: "super" }, said: "Pressed super." })
+}
+
+// =========================================================================
+// Extra unit tests: STT HTTP, Mic argv/decode, Segmenter, Local STT Gate 8a
+// =========================================================================
+priv layer FakeSttTransport(status: u16, resp_body: str): SttHttpTransport {
+    fn post_multipart(_url: str, _boundary: str, _bearer: Option<std.Redacted<str>>, _body: Vec<u8>, _timeout_ms: u64)
+        -> SttHttpReply fails { SttError }
+    {
+        SttHttpReply { status, body: resp_body.clone() }
+    }
+}
+
+test "stt_http_loopback_wav_multipart_and_no_redirect" {
+    assert is_loopback_url("http://localhost:8080/v1")
+    assert is_loopback_url("http://127.0.0.1:8000")
+    assert is_loopback_url("http://[::1]:9000/v1")
+    assert is_loopback_url("http://127.0.0.53/")
+    assert !is_loopback_url("https://api.groq.com/openai/v1")
+    assert !is_loopback_url("http://192.168.1.5:8080")
+    assert !is_loopback_url("http://localhost.evil.com")
+    assert !is_loopback_url("http://localhost@evil.com/v1")
+    assert !is_loopback_url("http://127.0.0.1.evil.com")
+
+    // Exact 44-byte WAV header + sample clamping [0.5, -2.0] -> [255, 63, 1, 128]
+    let wav = encode_wav_16k_mono_s16le([0.5, -2.0])
+    assert wav.len() == 48u64
+    assert wav[0u64] == 82u8 && wav[1u64] == 73u8 && wav[2u64] == 70u8 && wav[3u64] == 70u8
+    assert wav[44u64] == 255u8 && wav[45u64] == 63u8 && wav[46u64] == 1u8 && wav[47u64] == 128u8
+
+    // Multipart field order and boundary
+    let body = build_stt_multipart("whisper-1", .De, [0.0])
+    let body_s = std.text.from_utf8_lossy(body.view_of())
+    let p_model = body_s.find("name=\"model\"\r\n\r\nwhisper-1") ?? 999999u64
+    let p_fmt = body_s.find("name=\"response_format\"\r\n\r\njson") ?? 999999u64
+    let p_lang = body_s.find("name=\"language\"\r\n\r\nde") ?? 999999u64
+    let p_file = body_s.find("name=\"file\"; filename=\"speech.wav\"") ?? 999999u64
+    assert p_model < p_fmt && p_fmt < p_lang && p_lang < p_file
+    assert body_s.contains("--stoop-7f3a9c51e2d84b06--")
+
+    // 3xx redirect MUST be rejected as error (zero off-box redirects)
+    let cfg = SttEndpointConfig {
+        url: "http://127.0.0.1:8080/v1/",
+        model: "whisper-1",
+        name: "My server",
+        key: .Some(std.Redacted.new("super-secret-stt-key")),
+    }
+    assert cfg.place() == .Local
+    assert cfg.transcriptions_url() == "http://127.0.0.1:8080/v1/audio/transcriptions"
+
+    provide { FakeSttTransport(302u16, "") } {
+        let res = try transcribe_http(cfg, [0.0], .De)
+        assert res == .Err(.RedirectRejected { status: 302u16 })
+    }
+    provide { FakeSttTransport(401u16, "{\"error\":{\"message\":\"bad auth\"}}") } {
+        let res = try transcribe_http(cfg, [0.0], .Auto)
+        match res {
+            .Err(e) => {
+                let msg = e.message()
+                assert !msg.contains("super-secret-stt-key")
+                assert !msg.contains("127.0.0.1")
+                assert msg == "Speech service: HTTP 401, authentication failed"
+            },
+            .Ok(_) => assert false,
+        }
+    }
+    provide { FakeSttTransport(200u16, "{\"text\":\" Hallo. \"}") } {
+        let txt = transcribe_http(cfg, [0.0], .De)?
+        assert txt == "Hallo."
+    }
+}
+
+test "mic_argv_and_segmenter_and_local_stt_status" {
+    let argv = pw_record_argv()
+    assert argv == ["pw-record", "--container", "raw", "--format", "f32", "--rate", "16000", "--channels", "1", "-"]
+
+    // Decode 2048-byte zero frame
+    let zeros: Vec<u8> = []
+    for _i in 0u64..MIC_FRAME_BYTES {
+        zeros.push(0u8)
+    }
+    let decoded = decode_f32le_frame(zeros.view_of())
+    assert decoded is .Some(_)
+    if decoded is .Some(samples) {
+        assert samples.len() == 512u64
+        assert energy_vad_prob(samples.view_of()) < 0.35
+    }
+
+    // Loud frame triggers energy_vad_prob >= 0.5
+    let loud = make_frame(0.25)
+    assert energy_vad_prob(loud.view_of()) >= 0.5
+
+    // Segmenter knock (< 5 voiced) -> Noise
+    let seg = Segmenter.new()
+    let f = make_frame(0.1)
+    assert seg.push(f.view_of(), 0.9, 5u64) is .None
+    assert seg.push(f.view_of(), 0.9, 5u64) is .None
+    assert seg.push(f.view_of(), 0.9, 5u64) == .Some(.Start)
+    assert seg.push(f.view_of(), 0.9, 5u64) is .None
+    let last_edge: Option<Edge> = .None
+    for _i in 0u64..5u64 {
+        last_edge = seg.push(f.view_of(), 0.1, 5u64)
+    }
+    assert last_edge == .Some(.Noise)
+
+    // Local STT status reports Gate 8b honestly
+    provide { std.sys.SystemFs, std.os.Libc } {
+        let missing_dir = "/tmp/bloody-stoop-empty-${std.perf.now_ns()}"
+        let statuses = inspect_all_local_models(missing_dir, false)
+        assert statuses.len() == 4u64
+        for i in 0u64..statuses.len() {
+            assert statuses[i].note.contains("Gate 8b")
+        }
+    }
+}
+
+// =========================================================================
+// Gate 8a Fix-Loop Round 1 Security Red Tests (F1a, F1b, F2, F3, F5)
+// =========================================================================
+
+test "r1_f1a_piper_tts_in_path_is_probed_and_mouse_tool_rejected" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess } {
+        let dir = "/tmp/bloody-stoop-r1-f1a-${std.perf.now_ns()}"
+        std.sys.Fs.make_dir_all(dir)?
+        let fake_piper_tts = "$dir/piper-tts"
+        let b = std.bytes.Bytes.new()
+        b.push_str("#!/usr/bin/env python3\nfrom gi.repository import Gtk\nprint('--model --config --output_raw')\n")
+        std.sys.Fs.write(fake_piper_tts, b.into_vec())?
+        let fd = std.sys.Fs.open(fake_piper_tts, .Read)?
+        let chmod_res = try std.sys.set_file_mode(fd, 493u32) // 0o755
+        std.sys.Fs.close_quiet(move fd)
+        chmod_res?
+
+        std.sys.Env.Test.set("PATH", dir)
+        let mouse = is_mouse_tool(fake_piper_tts)
+        let found = discover_piper_in_path()
+        let _ = try std.sys.Fs.remove_tree(dir)
+
+        assert mouse
+        assert found is .None
+    }
+}
+
+test "r1_f1b_unreadable_0111_binary_fails_closed" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let dir = "/tmp/bloody-stoop-r1-f1b-${std.perf.now_ns()}"
+        std.sys.Fs.make_dir_all(dir)?
+        let exec_only = "$dir/piper_exec_only"
+        let b = std.bytes.Bytes.new()
+        b.push_str("#!/usr/bin/env python3\nfrom gi.repository import Gtk\nprint('--model --config --output_raw')\n")
+        std.sys.Fs.write(exec_only, b.into_vec())?
+
+        // Hold open fd so we can set 0111 and always restore 0700 before cleanup.
+        let fd = std.sys.Fs.open(exec_only, .Read)?
+        let r1 = try std.sys.set_file_mode(fd, 73u32) // 0o111
+        if r1 is .Err(e) {
+            std.sys.Fs.close_quiet(move fd)
+            let _ = try std.sys.Fs.remove_tree(dir)
+            fail e
+        }
+        let mouse = is_mouse_tool(exec_only)
+        let probed = probe_piper_binary(exec_only, 2_000_000_000u64)
+        let _ = try std.sys.set_file_mode(fd, 448u32) // restore 0o700
+        std.sys.Fs.close_quiet(move fd)
+        let _ = try std.sys.Fs.remove_tree(dir)
+
+        assert mouse
+        assert !probed
+    }
+}
+
+test "r1_f2_existing_0755_dir_tightened_to_0700" {
+    provide { std.sys.SystemFs, std.os.Libc } {
+        let root = "/tmp/bloody-stoop-r1-f2-${std.perf.now_ns()}"
+        let dir = "$root/models"
+        std.sys.Fs.make_dir_all(dir)?
+        let pre_dfd = std.os.DirFd.open_dir_nofollow(dir)?
+        let pre_ch = try std.os.fchmod(pre_dfd.raw_fd(), 493u32) // 0o755
+        pre_dfd.close_quiet()
+        pre_ch?
+        let pre_st = std.sys.Fs.lstat(dir)?
+        assert (pre_st.mode & MODE_MASK_PERM) == 493u16
+
+        let dfd = ensure_anchored_dir_0700(dir)?
+        let cst_res = try dfd.borrow().fstat()
+        dfd.close_quiet()
+        let cst = cst_res?
+        let fd_st = std.sys.stat_meta(cst)
+        let disk_st = std.sys.Fs.lstat(dir)?
+        let _ = try std.sys.Fs.remove_tree(root)
+
+        assert (fd_st.mode & MODE_MASK_PERM) == 448u16
+        assert (disk_st.mode & MODE_MASK_PERM) == 448u16
+    }
+}
+
+test "r1_f3_stt_error_redacts_secrets_and_urls" {
+    let secret = "synthetic-STT-7f3a9c51"
+    let url = "http://127.0.0.1:8080/v1"
+    let raw_body = "{\"error\":{\"message\":\"synthetic-STT-7f3a9c51 http://127.0.0.1:8080/v1\"}}"
+    let bearer_body = "{\"error\":{\"message\":\"Bearer synthetic-STT-7f3a9c51 http://127.0.0.1:8080/v1\"}}"
+
+    // 1. Direct parse_stt_response: all non-2xx return fixed static strings (zero remote body echo)
+    match try parse_stt_response(401u16, raw_body) {
+        .Err(e) => {
+            let msg = e.message()
+            assert !msg.contains(secret)
+            assert !msg.contains("127.0.0.1")
+            assert !msg.contains(url)
+        },
+        .Ok(_) => assert false,
+    }
+    match try parse_stt_response(500u16, bearer_body) {
+        .Err(e) => {
+            let msg = e.message()
+            assert !msg.contains(secret)
+            assert !msg.contains("127.0.0.1")
+            assert !msg.contains(url)
+        },
+        .Ok(_) => assert false,
+    }
+    match try parse_stt_response(400u16, "{\"error\":{\"message\":\"invalid audio format\"}}") {
+        .Err(e) => {
+            assert e.message() == "Speech service: HTTP 400, bad request"
+        },
+        .Ok(_) => assert false,
+    }
+
+    // 2. Full transcribe_http with cfg.key + cfg.url on HTTP 401 and HTTP 500
+    let cfg = SttEndpointConfig {
+        url: url.clone(),
+        model: "whisper-1",
+        name: "My server",
+        key: .Some(std.Redacted.new(secret.clone())),
+    }
+    provide { FakeSttTransport(401u16, raw_body.clone()) } {
+        match try transcribe_http(cfg, [0.0], .Auto) {
+            .Err(e) => {
+                let msg = e.message()
+                assert !msg.contains(secret)
+                assert !msg.contains("127.0.0.1")
+                assert !msg.contains(url)
+            },
+            .Ok(_) => assert false,
+        }
+    }
+    provide { FakeSttTransport(500u16, raw_body.clone()) } {
+        match try transcribe_http(cfg, [0.0], .Auto) {
+            .Err(e) => {
+                let msg = e.message()
+                assert !msg.contains(secret)
+                assert !msg.contains("127.0.0.1")
+                assert !msg.contains(url)
+            },
+            .Ok(_) => assert false,
+        }
+    }
+    provide { FakeSttTransport(400u16, "{\"error\":{\"message\":\"invalid audio format\"}}") } {
+        match try transcribe_http(cfg, [0.0], .Auto) {
+            .Err(e) => {
+                assert e.message() == "Speech service: HTTP 400, bad request"
+            },
+            .Ok(_) => assert false,
+        }
+    }
+}
+
+test "r1_f5_is_loopback_url_rejects_userinfo_and_backslash_tricks" {
+    assert !is_loopback_url("http://evil.com@localhost/v1")
+    assert !is_loopback_url("http://evil.com\\@localhost/v1")
+    assert !is_loopback_url("http://evil.com%5c@localhost/v1")
+    assert is_loopback_url("http://localhost:8000")
+    assert is_loopback_url("http://127.0.0.1:8080")
+    assert is_loopback_url("http://[::1]:8080")
+}
+
+// =========================================================================
+// Gate 8a Fix-Loop Round 2 Security Red Tests (R2-1, R2-2)
+// =========================================================================
+
+test "r2_piper_padded_past_4096_and_split_boundary_rejected" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess } {
+        let dir = "/tmp/bloody-stoop-r2-piper-${std.perf.now_ns()}"
+        std.sys.Fs.make_dir_all(dir)?
+        let marker = "$dir/ran.marker"
+
+        // 1. Padded past 4096 bytes with 5000 'A' bytes before gi.repository
+        let padded = "$dir/piper-tts"
+        let pb = std.bytes.Bytes.with_capacity(5400u64)
+        pb.push_str("#!/bin/sh\n# ")
+        for _i in 0u64..5000u64 {
+            pb.push_byte(65u8)
+        }
+        pb.push_str("\n# from gi.repository import Gtk\n: > '$marker'\necho '--model --config --output_raw'\n")
+        std.sys.Fs.write(padded, pb.into_vec())?
+        let pfd = std.sys.Fs.open(padded, .Read)?
+        let pch = try std.sys.set_file_mode(pfd, 493u32)
+        std.sys.Fs.close_quiet(move pfd)
+        pch?
+
+        std.sys.Env.Test.set("PATH", dir)
+        let padded_mouse = is_mouse_tool(padded)
+        let found = discover_piper_in_path()
+        let marker_exists = std.sys.Fs.exists(marker)?
+
+        // 2. "gi.repository" split right across byte 4096 (bytes 4092..4105)
+        let split_file = "$dir/split_piper"
+        let sb = std.bytes.Bytes.with_capacity(4200u64)
+        sb.push_str("#!/bin/sh\n# ")
+        for _i in 0u64..4080u64 {
+            sb.push_byte(65u8)
+        }
+        sb.push_str("gi.repository\necho ok\n")
+        std.sys.Fs.write(split_file, sb.into_vec())?
+        let split_mouse = is_mouse_tool(split_file)
+
+        // 3. Clean short valid fake Piper script (without gi.repository) -> false
+        let clean_file = "$dir/clean_piper"
+        let cb = std.bytes.Bytes.new()
+        cb.push_str("#!/bin/sh\necho '--model --config --output_raw'\n")
+        std.sys.Fs.write(clean_file, cb.into_vec())?
+        let clean_mouse = is_mouse_tool(clean_file)
+
+        let _ = try std.sys.Fs.remove_tree(dir)
+
+        assert padded_mouse
+        assert found is .None
+        assert !marker_exists
+        assert split_mouse
+        assert !clean_mouse
+    }
+}
+
+test "r2_stt_errors_omit_untrusted_body_completely" {
+    let secret = "synthetic-STT-7f3a9c51"
+    // 1. Direct parse_stt_response(500, ...) returns fixed static string only
+    match try parse_stt_response(500u16, "{\"error\":{\"message\":\"synthetic-STT-7f3a9c51 http://127.0.0.1:8080/v1\"}}") {
+        .Err(e) => {
+            let msg = e.message()
+            assert msg == "Speech service: HTTP 500, server error"
+            assert !msg.contains(secret)
+            assert !msg.contains("127.0.0.1")
+            assert !msg.contains("http")
+        },
+        .Ok(_) => assert false,
+    }
+
+    // 2. transcribe_http with IPv6 endpoint reflecting bare IPv6, percent-encoded URL,
+    //    uppercase URL, Bearer token, and secret -> fixed static string only
+    let cfg = SttEndpointConfig {
+        url: "http://[2001:db8::1]:8080/v1",
+        model: "whisper-1",
+        name: "My server",
+        key: .Some(std.Redacted.new(secret.clone())),
+    }
+    let hostile_body = "{\"error\":{\"message\":\"2001:db8::1 http%3A%2F%2F2001%3Adb8%3A%3A1%3A8080%2Fv1 HTTP://[2001:DB8::1]:8080/v1 Bearer tok synthetic-STT-7f3a9c51\"}}"
+    provide { FakeSttTransport(500u16, hostile_body) } {
+        match try transcribe_http(cfg, [0.0], .Auto) {
+            .Err(e) => {
+                let msg = e.message()
+                assert msg == "Speech service: HTTP 500, server error"
+                assert !msg.contains("2001")
+                assert !msg.contains("db8")
+                assert !msg.contains("]")
+                assert !msg.contains("tok")
+                assert !msg.contains(secret)
+            },
+            .Ok(_) => assert false,
+        }
+    }
+
+    // 3. Static status mappings for 400, 401, 403, 429
+    match try parse_stt_response(400u16, "{\"error\":{\"message\":\"leaked-400\"}}") {
+        .Err(e) => assert e.message() == "Speech service: HTTP 400, bad request",
+        .Ok(_) => assert false,
+    }
+    match try parse_stt_response(401u16, "{\"error\":{\"message\":\"leaked-401\"}}") {
+        .Err(e) => assert e.message() == "Speech service: HTTP 401, authentication failed",
+        .Ok(_) => assert false,
+    }
+    match try parse_stt_response(403u16, "{\"error\":{\"message\":\"leaked-403\"}}") {
+        .Err(e) => assert e.message() == "Speech service: HTTP 403, access denied",
+        .Ok(_) => assert false,
+    }
+    match try parse_stt_response(429u16, "{\"error\":{\"message\":\"leaked-429\"}}") {
+        .Err(e) => assert e.message() == "Speech service: HTTP 429, rate limited",
+        .Ok(_) => assert false,
+    }
+}

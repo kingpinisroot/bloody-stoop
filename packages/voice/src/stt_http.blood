@@ -1,0 +1,354 @@
+namespace bloody_stoop_voice
+
+// OpenAI-compatible HTTP STT endpoint (BLOODY_STOOP_STT_* with read-only fallback to STOOP_STT_*).
+// - Multipart boundary: stoop-7f3a9c51e2d84b06
+// - Exact field order: model, response_format=json, language (optional), file=speech.wav
+// - 44-byte 16 kHz mono s16le WAV encoder
+// - 10 s timeout, ZERO redirects (any 3xx rejected as error), pure-Blood TLS (http.tls.Live)
+// - ZERO key or URL leakage in any error or diagnostic
+
+pub const STT_BOUNDARY: str = "stoop-7f3a9c51e2d84b06"
+pub const STT_TIMEOUT_MS: u64 = 10_000u64
+pub const STT_GLANCE_ENDPOINT_MS: u64 = 700u64
+pub const STT_GLANCE_LOCAL_MS: u64 = 120u64
+
+@derive(Copy, Eq, Show)
+pub enum Place {
+    Local,
+    Cloud,
+}
+
+@derive(Eq, Show)
+pub enum SttError {
+    InvalidUrl,
+    RedirectRejected { status: u16 },
+    HttpStatus { status: u16, reason: str },
+    NetworkFailed,
+    LocalEnginePending,
+}
+
+pub fn SttError.message(e: SttError) -> str {
+    match e {
+        .InvalidUrl => "Speech service: invalid URL",
+        .RedirectRejected { status } => "Speech service: HTTP $status, redirects are not allowed",
+        .HttpStatus { status, reason } => "Speech service: HTTP $status, $reason",
+        .NetworkFailed => "Speech service: connection failed",
+        .LocalEnginePending => "Local STT engine pending Gate 8b",
+    }
+}
+
+priv fn authority_has_forbidden_bytes(url: str) -> bool {
+    let rest: view str = match try url.find("://") {
+        .Ok(ix) => url[ix + 3u64..url.len()],
+        .Err(_) => return true,
+    }
+    let end = rest.len()
+    for i in 0u64..rest.len() {
+        let b = rest.byte(i)
+        if b == 47u8 || b == 63u8 || b == 35u8 {
+            end = i
+            break
+        }
+    }
+    let authority: view str = rest[0..end]
+    if authority.is_empty() {
+        return true
+    }
+    for i in 0u64..authority.len() {
+        let b = authority.byte(i)
+        if b == 64u8 || b == 92u8 || b <= 32u8 || b == 127u8 {
+            return true
+        }
+        // Reject percent-encoded backslash %5c / %5C
+        if b == 37u8 && i + 2u64 < authority.len() {
+            let b1 = authority.byte(i + 1u64)
+            let b2 = authority.byte(i + 2u64)
+            if b1 == 53u8 && (b2 == 99u8 || b2 == 67u8) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+pub fn is_loopback_url(url: str) -> bool {
+    if authority_has_forbidden_bytes(url) {
+        return false
+    }
+    let parsed = http.parse_url(url) catch {
+        http.BadUrl { .. } => return false,
+    }
+    let host_raw = parsed.host
+    if host_raw.is_empty() {
+        return false
+    }
+    let host: str = if host_raw.len() >= 2u64 && host_raw.byte(0u64) == 91u8 && host_raw.byte(host_raw.len() - 1u64) == 93u8 {
+        host_raw[1u64..host_raw.len() - 1u64].clone()
+    } else {
+        host_raw.clone()
+    }
+    if host.lower() == "localhost" {
+        return true
+    }
+    let ip_res = try std.sys.IpAddr.parse(host)
+    match ip_res {
+        .Ok(.V4(v4)) => {
+            let octs = v4.octets()
+            octs[0u64] == 127u8
+        },
+        .Ok(.V6(v6)) => v6.hi == 0u64 && v6.lo == 1u64,
+        .Err(_) => false,
+    }
+}
+
+priv fn push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 255u32).to_u8())
+    out.push(((v >> 8u32) & 255u32).to_u8())
+    out.push(((v >> 16u32) & 255u32).to_u8())
+    out.push(((v >> 24u32) & 255u32).to_u8())
+}
+
+priv fn push_i16_le(mut out: Vec<u8>, v: i16) {
+    let bits: u16 = if v >= 0i16 {
+        v.to_u16()
+    } else {
+        let mag = (-(v.to_i32())).to_u32()
+        ((65536u32 - mag) & 65535u32).to_u16()
+    }
+    out.push((bits & 255u16).to_u8())
+    out.push(((bits >> 8u16) & 255u16).to_u8())
+}
+
+// Exact 44-byte 16 kHz mono s16le WAV encoder matching oracle stt.rs wav().
+pub fn encode_wav_16k_mono_s16le(pcm: [f32]) -> Vec<u8> {
+    let data_bytes: u32 = (pcm.len() * 2u64).to_u32()
+    let out: Vec<u8> = []
+    // "RIFF"
+    out.push(82u8)
+    out.push(73u8)
+    out.push(70u8)
+    out.push(70u8)
+    push_u32_le(mut out, 36u32 + data_bytes)
+    // "WAVEfmt "
+    let wavefmt: [u8; 8] = [87u8, 65u8, 86u8, 69u8, 102u8, 109u8, 116u8, 32u8]
+    for i in 0u64..8u64 {
+        out.push(wavefmt[i])
+    }
+    push_u32_le(mut out, 16u32)
+    // PCM (1), Mono (1)
+    out.push(1u8)
+    out.push(0u8)
+    out.push(1u8)
+    out.push(0u8)
+    // Sample rate 16000, byte rate 32000
+    push_u32_le(mut out, 16_000u32)
+    push_u32_le(mut out, 32_000u32)
+    // Block align 2, bits per sample 16
+    out.push(2u8)
+    out.push(0u8)
+    out.push(16u8)
+    out.push(0u8)
+    // "data"
+    out.push(100u8)
+    out.push(97u8)
+    out.push(116u8)
+    out.push(97u8)
+    push_u32_le(mut out, data_bytes)
+
+    for i in 0u64..pcm.len() {
+        let s = pcm[i]
+        let clamped: f32 = if !std.f32.is_finite(s) {
+            0.0
+        } else if s < -1.0 {
+            -1.0
+        } else if s > 1.0 {
+            1.0
+        } else {
+            s
+        }
+        let scaled = (clamped * 32767.0).to_i16()
+        push_i16_le(mut out, scaled)
+    }
+    out
+}
+
+priv fn push_str_bytes(mut out: std.bytes.Bytes, s: str) {
+    out.push_str(s)
+}
+
+pub fn build_stt_multipart(model: str, language: Language, pcm: [f32]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    push_str_bytes(mut out, "--$STT_BOUNDARY\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n$model\r\n")
+    push_str_bytes(mut out, "--$STT_BOUNDARY\r\nContent-Disposition: form-data; name=\"response_format\"\r\n\r\njson\r\n")
+    if language.code() is .Some(code) {
+        push_str_bytes(mut out, "--$STT_BOUNDARY\r\nContent-Disposition: form-data; name=\"language\"\r\n\r\n$code\r\n")
+    }
+    push_str_bytes(mut out, "--$STT_BOUNDARY\r\nContent-Disposition: form-data; name=\"file\"; filename=\"speech.wav\"\r\nContent-Type: audio/wav\r\n\r\n")
+    let wav = encode_wav_16k_mono_s16le(pcm)
+    out.push_bytes(wav.view_of())
+    push_str_bytes(mut out, "\r\n--$STT_BOUNDARY--\r\n")
+    out.into_vec()
+}
+
+pub struct SttEndpointConfig {
+    url: str,
+    model: str = "whisper-1",
+    name: str = "My server",
+    key: Option<std.Redacted<str>> = .None,
+}
+
+priv fn trim_trailing_slashes(s: str) -> str {
+    let end = s.len()
+    while end > 0u64 && s.byte(end - 1u64) == 47u8 {
+        end -= 1u64
+    }
+    s[0..end].clone()
+}
+
+pub fn SttEndpointConfig.transcriptions_url(cfg: SttEndpointConfig) -> str {
+    let base = trim_trailing_slashes(cfg.url.trim())
+    "$base/audio/transcriptions"
+}
+
+pub fn SttEndpointConfig.place(cfg: SttEndpointConfig) -> Place {
+    if is_loopback_url(cfg.url) { .Local } else { .Cloud }
+}
+
+pub fn SttEndpointConfig.has_key(cfg: SttEndpointConfig) -> bool {
+    match cfg.key {
+        .Some(k) => !k.eq_str(""),
+        .None => false,
+    }
+}
+
+priv fn env_with_fallback(primary: str, fallback: str) -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty(primary) is .Some(v) {
+        return .Some(move v)
+    }
+    std.sys.Env.var_non_empty(fallback)
+}
+
+pub fn load_stt_endpoint_from_env() -> Option<SttEndpointConfig> needs { std.sys.Env } {
+    let .Some(url) = env_with_fallback("BLOODY_STOOP_STT_URL", "STOOP_STT_URL") else { return .None }
+    let model = env_with_fallback("BLOODY_STOOP_STT_MODEL", "STOOP_STT_MODEL") ?? "whisper-1"
+    let name = env_with_fallback("BLOODY_STOOP_STT_NAME", "STOOP_STT_NAME") ?? "My server"
+    let key: Option<std.Redacted<str>> = match env_with_fallback("BLOODY_STOOP_STT_KEY", "STOOP_STT_KEY") {
+        .Some(k) => .Some(std.Redacted.new(move k)),
+        .None => .None,
+    }
+    .Some(SttEndpointConfig { url: move url, model: move model, name: move name, key: move key })
+}
+
+pub struct SttHttpReply {
+    status: u16,
+    body: str,
+}
+
+pub service SttHttpTransport {
+    fn post_multipart(url: str, boundary: str, bearer: Option<std.Redacted<str>>, body: Vec<u8>, timeout_ms: u64)
+        -> SttHttpReply fails { SttError };
+}
+
+pub layer SttHttpTransport.Live: SttHttpTransport
+    needs { http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+{
+    fn post_multipart(url: str, boundary: str, bearer: Option<std.Redacted<str>>, body: Vec<u8>, timeout_ms: u64)
+        -> SttHttpReply fails { SttError }
+    {
+        let _parsed = http.parse_url(url) catch {
+            http.BadUrl { .. } => fail .InvalidUrl,
+        }
+        let loopback = is_loopback_url(url)
+        let req = http.ClientRequest.post(url)
+            .with_bytes_body(body.clone())
+            .with_timeout(http.ClientTimeout { connect_ms: timeout_ms, headers_ms: timeout_ms, total_ms: timeout_ms, idle_ms: timeout_ms })
+        req = req.with_header("Content-Type", "multipart/form-data; boundary=$boundary") catch {
+            _ => fail .InvalidUrl,
+        }
+        req = req.with_header("User-Agent", "bloody-stoop") catch {
+            _ => fail .InvalidUrl,
+        }
+        if bearer is .Some(k) {
+            if !k.eq_str("") {
+                req = req.with_bearer(k.expose().to_owned()) catch {
+                    _ => fail .InvalidUrl,
+                }
+            }
+        }
+        let cfg = http.StreamConfig {
+            allow_http: loopback,
+            allow_private_ips: loopback,
+            max_body_bytes: .Some(1_048_576u64),
+        }
+        provide { http.tls.Live } {
+            let stream = http.HttpStream.open(req, cfg) catch {
+                _ => fail .NetworkFailed,
+            }
+            let status = stream.status()
+            // Never follow off-box audio redirects: reject any 3xx immediately before reading body.
+            if stream.is_redirect() || (status >= 300u16 && status < 400u16) {
+                stream.close()
+                fail .RedirectRejected { status }
+            }
+            let text_res = try stream.read_all_text()
+            stream.close()
+            let text = match move text_res {
+                .Ok(t) => move t,
+                .Err(_) => fail .NetworkFailed,
+            }
+            SttHttpReply { status, body: move text }
+        }
+    }
+}
+
+// Gate 8a security adjudication (matching Gate 6 packages/providers):
+// Untrusted remote HTTP error bodies are NEVER echoed into SttError diagnostics.
+// Non-2xx statuses map exclusively to fixed static strings.
+priv fn stt_status_reason(status: u16) -> str {
+    if status >= 500u16 && status <= 599u16 {
+        return "server error"
+    }
+    match status {
+        400u16 => "bad request",
+        401u16 => "authentication failed",
+        403u16 => "access denied",
+        404u16 => "endpoint not found",
+        408u16 => "request timed out",
+        413u16 => "audio payload too large",
+        429u16 => "rate limited",
+        _ => "request failed",
+    }
+}
+
+pub fn parse_stt_response(status: u16, body: str) -> str fails { SttError } {
+    if status >= 300u16 && status < 400u16 {
+        fail .RedirectRejected { status }
+    }
+    if status >= 200u16 && status < 300u16 {
+        let doc_res = try std.json.Doc.parse(body)
+        if doc_res is .Ok(doc) {
+            let root = doc.root()
+            if root.get("text") is .Some(t_node) {
+                if t_node.as_str() is .Some(t) {
+                    return t.trim()
+                }
+            }
+        }
+        fail .HttpStatus { status, reason: "no text in the answer" }
+    }
+    fail .HttpStatus { status, reason: stt_status_reason(status) }
+}
+
+pub fn transcribe_http(cfg: SttEndpointConfig, pcm: [f32], language: Language) -> str
+    needs { SttHttpTransport }
+    fails { SttError }
+{
+    let target = cfg.transcriptions_url()
+    let body = build_stt_multipart(cfg.model, language, pcm)
+    let key_copy: Option<std.Redacted<str>> = match cfg.key {
+        .Some(k) => .Some(std.Redacted.new(k.expose().to_owned())),
+        .None => .None,
+    }
+    let reply = SttHttpTransport.post_multipart(target, STT_BOUNDARY, key_copy, body, STT_TIMEOUT_MS)?
+    parse_stt_response(reply.status, reply.body)?
+}

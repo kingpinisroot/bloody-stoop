@@ -1,0 +1,128 @@
+namespace bloody_stoop_app
+
+// Unified bloody-stoop-app entry point.
+// ALWAYS enforces bloody_stoop.HardGuard.Strict (NEVER provides any weaker HardGuard layer).
+// Routes:
+//   (none)        -> GUI default via bloody_stoop_gui.run_app() with VoiceBackendLive
+//   --stdio       -> byte-identical Etappe-1 NDJSON core via bloody_stoop.serve_stdio()
+//   mcp [--yes]   -> 6-tool MCP server on stdio (--yes = screenshots only, NO unlock tool)
+//   doctor/status/providers/kill/unlock/demo/--help/--version/<task...>
+
+priv fn collect_args() -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+    loop {
+        match std.sys.Env.arg(i) {
+            .Some(a) => {
+                out.push(move a)
+                i += 1u64
+            },
+            .None => break,
+        }
+    }
+    out
+}
+
+priv fn write_line(text: str) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_out("$text\n")
+}
+
+pub fn run_cli_args(args: [str]) -> u8
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, ui.WindowHost, bloody_stoop.HardGuard }
+{
+    let cmd = parse_cli(args) catch {
+        CliUsageError { message } => {
+            std.sys.Stdio.eprintln(message)
+            return 1u8
+        },
+    }
+    match cmd.kind {
+        .Gui => {
+            provide { bloody_stoop_gui.ModelBackend.Stub, bloody_stoop_gui.DesktopBackend.Stub, VoiceBackendLive, bloody_stoop_gui.ConfigStore.Fs } {
+                bloody_stoop_gui.run_app()
+            }
+        },
+        .Stdio => {
+            provide { bloody_stoop.AccessPolicy.Safe } {
+                try {
+                    bloody_stoop.serve_stdio()?
+                    0u8
+                } catch {
+                    std.sys.IoError { .. } => {
+                        std.sys.Stdio.eprintln("bloody-stoop: stdio failure")
+                        1u8
+                    },
+                }
+            }
+        },
+        .Help => {
+            write_line(HELP_TEXT)
+            0u8
+        },
+        .Version => {
+            write_line("bloody-stoop $APP_VERSION")
+            0u8
+        },
+        .Demo => {
+            write_line("bloody-stoop demo: dry run ready (no key, no network, no mouse, no screenshot).")
+            0u8
+        },
+        .Doctor => {
+            let rep = control_doctor(cmd.json)
+            write_line(rep.text)
+            rep.exit_code
+        },
+        .Status => {
+            let rep = control_status(cmd.json)
+            write_line(rep.text)
+            rep.exit_code
+        },
+        .Providers => {
+            let rep = control_providers(cmd.json)
+            write_line(rep.text)
+            rep.exit_code
+        },
+        .Kill => {
+            let rep = control_kill(false)
+            write_line(rep.text)
+            rep.exit_code
+        },
+        .Unlock => {
+            let rep = if !std.sys.Stdio.is_tty(0i32) {
+                run_interactive_unlock(true, "kill switch")
+            } else {
+                ControlReply { text: "bloody-stoopd is not running.", exit_code: 1u8 }
+            }
+            write_line(rep.text)
+            rep.exit_code
+        },
+        .Mcp => serve_mcp_stdio(cmd.yes),
+        .Run => {
+            let is_tty = std.sys.Stdio.is_tty(0i32)
+            let scope = instant_scope_for_terminal(is_tty)
+            let home = std.sys.Env.var_non_empty("HOME") ?? "/home/user"
+            let mgr = JobManager.new(cmd.yes, home)
+            let req = TaskRequest {
+                task: cmd.task.clone(),
+                access: cmd.access.clone(),
+                provider: cmd.provider.clone(),
+                turbo: cmd.turbo,
+                monitor: cmd.monitor,
+                window: cmd.window,
+                wait: true,
+            }
+            let res = mgr.run_task(req, scope)
+            write_line(res.json)
+            if res.is_error { 1u8 } else { 0u8 }
+        },
+    }
+}
+
+pub fn main() -> u8
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process }
+{
+    let args = collect_args()
+    provide { bloody_stoop.HardGuard.Strict, std.os.Libc, ui.WindowHost } {
+        run_cli_args(args.view_of())
+    }
+}

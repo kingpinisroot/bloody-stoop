@@ -1,0 +1,109 @@
+namespace bloody_stoop_app
+
+// Live VoiceBackend layer implementing bloody_stoop_gui.VoiceBackend by delegating to bloody_stoop_voice.
+// Spike §4b.5 verified: Blood 0.0.26 allows packages/app to provide a layer for bloody_stoop_gui.VoiceBackend
+// without modifying packages/gui/src/services.blood and without introducing any gui -> voice cycle.
+
+priv fn map_gui_lang(l: bloody_stoop_gui.Language) -> bloody_stoop_voice.Language {
+    match l {
+        .Auto => .Auto,
+        .De => .De,
+        .En => .En,
+    }
+}
+
+priv fn build_live_speaker_config(voice_ix: u64, force_system: bool, lang: bloody_stoop_voice.Language)
+    -> bloody_stoop_voice.SpeakerConfig
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process }
+{
+    let models_dir = match try bloody_stoop_voice.bloody_stoop_models_dir() {
+        .Ok(d) => move d,
+        .Err(_) => "",
+    }
+    let piper_dir = match try bloody_stoop_voice.bloody_stoop_piper_dir() {
+        .Ok(d) => move d,
+        .Err(_) => "",
+    }
+    let piper_bin: Option<str> = match bloody_stoop_voice.discover_piper_in_path() {
+        .Some(p) => .Some(move p),
+        .None => if !piper_dir.is_empty() { .Some("$piper_dir/piper") } else { .None },
+    }
+    let chosen = bloody_stoop_voice.voice_by_index(voice_ix)
+    let de_id = if chosen.language == .De { chosen.id.clone() } else { "de_DE-kerstin-low" }
+    let en_id = if chosen.language == .En { chosen.id.clone() } else { "en_US-amy-medium" }
+    bloody_stoop_voice.SpeakerConfig {
+        piper_bin: move piper_bin,
+        models_dir: move models_dir,
+        system_bin: bloody_stoop_voice.discover_system_speaker(),
+        players: bloody_stoop_voice.discover_players(),
+        speech_engine: if force_system { .System } else { .Piper },
+        speech_language: lang,
+        ui_language: .Auto,
+        german_voice: move de_id,
+        english_voice: move en_id,
+    }
+}
+
+pub layer VoiceBackendLive: bloody_stoop_gui.VoiceBackend
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process }
+{
+    fn backends() -> Vec<str> {
+        let out: Vec<str> = []
+        if bloody_stoop_voice.load_stt_endpoint_from_env() is .Some(ep) {
+            out.push(ep.name.clone())
+        }
+        if bloody_stoop_voice.discover_piper_in_path() is .Some(_) {
+            out.push("Piper TTS")
+        }
+        if bloody_stoop_voice.discover_system_speaker() is .Some(_) {
+            out.push("System TTS (spd-say)")
+        }
+        out
+    }
+
+    fn speak(text: str, voice_ix: u64) -> bool {
+        let cfg = build_live_speaker_config(voice_ix, false, .Auto)
+        provide { bloody_stoop_voice.SpeechRunner.Live } {
+            bloody_stoop_voice.speak_utterance(cfg, text) is .None
+        }
+    }
+
+    fn stop_speaking() {
+        let cfg = bloody_stoop_voice.SpeakerConfig {
+            system_bin: bloody_stoop_voice.discover_system_speaker(),
+        }
+        provide { bloody_stoop_voice.SpeechRunner.Live } {
+            bloody_stoop_voice.stop_system_speech(cfg)
+        }
+    }
+
+    fn preview(sample: bloody_stoop_gui.Sample) -> bool {
+        match sample {
+            .Voice { ix } => {
+                let v = bloody_stoop_voice.voice_by_index(ix)
+                let text = bloody_stoop_voice.preview_text_for_voice(v.clone())
+                let cfg = build_live_speaker_config(ix, false, v.language)
+                provide { bloody_stoop_voice.SpeechRunner.Live } {
+                    bloody_stoop_voice.speak_utterance(cfg, text) is .None
+                }
+            },
+            .System { lang } => {
+                let vl = map_gui_lang(lang)
+                let text = bloody_stoop_voice.preview_text_for_system(vl)
+                let cfg = build_live_speaker_config(0u64, true, vl)
+                provide { bloody_stoop_voice.SpeechRunner.Live } {
+                    bloody_stoop_voice.speak_utterance(cfg, text) is .None
+                }
+            },
+        }
+    }
+
+    fn stop_preview() {
+        let cfg = bloody_stoop_voice.SpeakerConfig {
+            system_bin: bloody_stoop_voice.discover_system_speaker(),
+        }
+        provide { bloody_stoop_voice.SpeechRunner.Live } {
+            bloody_stoop_voice.stop_system_speech(cfg)
+        }
+    }
+}
