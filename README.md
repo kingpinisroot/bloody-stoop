@@ -2,21 +2,29 @@
 
 # bloody-stoop
 
-**Don't Skydive, stoop — a GNOME Wayland agent written in Blood.**
+**A desktop agent for GNOME on Wayland, written in Blood.**
 
-Give the agent a task and the app can ask a model for a list of actions. A
-headless core checks where each click or keystroke would go and which steps
-need approval. A separate desktop daemon handles screen capture and input.
+Give bloody-stoop a task in plain language. The app asks a model to propose
+actions, the core checks each step against your access policy, and a separate
+desktop daemon handles screenshots and input. You can also run the planner
+offline to see what it would do without moving your mouse.
 
-**Experimental · Gate 8b remains open.** The text CLI connects the live
-components. Tests have verified status and emergency stop between the real
-app and daemon in isolation. A complete task with GNOME portals, real input
-and an external model provider still needs verification. Starting the app
-without arguments opens a GUI with simulated model and desktop backends.
+<p align="center">
+  <a href="#desktop-test-package"><img alt="Platform: Linux amd64" src="https://img.shields.io/badge/Platform-Linux%20amd64-FCC624?style=for-the-badge&amp;logo=linux&amp;logoColor=black"></a>
+  <a href="#which-program-do-i-run"><img alt="Desktop: GNOME Wayland" src="https://img.shields.io/badge/Desktop-GNOME%20Wayland-4A86CF?style=for-the-badge&amp;logo=gnome&amp;logoColor=white"></a>
+  <a href="#quickstart"><img alt="Written in Blood" src="https://img.shields.io/badge/Written%20in-Blood-B91C35?style=for-the-badge"></a>
+  <br>
+  <a href="#desktop-test-package"><img alt="App version: 0.1.0-blood" src="https://img.shields.io/badge/Version-0.1.0--blood-007EC6?style=for-the-badge"></a>
+  <a href="https://github.com/kingpinisroot/bloody-stoop/archive/refs/heads/main.zip"><img alt="Download source code as ZIP" src="https://img.shields.io/badge/Download-Source%20ZIP-238636?style=for-the-badge&amp;logo=github&amp;logoColor=white"></a>
+  <a href="https://kingpinisroot.github.io/bloody-stoop/"><img alt="Website: bloody-stoop" src="https://img.shields.io/badge/Website-bloody--stoop-0F766E?style=for-the-badge&amp;logo=githubpages&amp;logoColor=white"></a>
+</p>
 
-[Try the browser demo](https://kingpinisroot.github.io/bloody-stoop/) ·
-[Build the core](#quickstart) · [Test the desktop connection](#desktop-test-package) ·
-[Run the checks](#tests)
+> **Experimental.** Use the text CLI for live tasks. The GUI currently
+> simulates model and desktop interactions. The full path from GNOME portal
+> access through an external model to real input still needs verification.
+
+[Quickstart](#quickstart) · [Desktop setup](#desktop-test-package) ·
+[Security](#security) · [Protocol](#ndjson-v1-stdio-protocol) · [Tests](#tests)
 
 <p align="center"><img src="assets/control-center.png" alt="The control center in the browser demo, from ready to locked by the kill switch" width="820"></p>
 <p align="center"><em>The browser demo uses scripted replies and simulated input.</em></p>
@@ -51,7 +59,9 @@ flock /tmp/bloody-stoop-build.lock bash -ec '
 '
 ```
 
-**Plan a click.** Start a Safe session and give the planner the position of Calculator:
+### Plan a click
+
+Start a Safe session and give the planner the coordinates of the Calculator icon.
 
 ```bash
 printf '%s\n' \
@@ -62,7 +72,9 @@ printf '%s\n' \
 
 The second reply contains `step.at: [120,80]` and an `input.pointer` click in `step.run`. Your mouse stays put.
 
-**Try the Hard Guard.** The single quotes keep `$HOME` literal. Only the guard reads the command.
+### Try the Hard Guard
+
+The single quotes keep `$HOME` literal. Only the guard reads the command.
 
 ```bash
 printf '%s\n' \
@@ -142,7 +154,7 @@ One valid UTF-8 JSON object per line. Send `v: 1`, a unique string `id` and an `
 | Guard | `guard_reset`, `guard_check_text`, `guard_check_stroke` |
 | Loop | `loop_init`, `loop_prepare_turn`, `loop_ingest_reply` |
 
-End each request with LF. The **1 MiB** limit counts bytes before the line ending. A bad line gets one error reply. EOF exits **0**; an unterminated final line gets an error first. `stdout` carries only JSON. `stderr` is reserved for minimal, redacted diagnostics.
+End each request with LF. The **1 MiB** limit counts bytes before the line ending. A bad line gets one error reply. At EOF, the core reports any unterminated final line as an error before exiting with code **0**. `stdout` carries only JSON. `stderr` is reserved for minimal, redacted diagnostics.
 
 See the [wire contract](docs/STDIO_PROTOCOL.md) for request fields, error codes and the order in which to report completed steps.
 
@@ -166,7 +178,7 @@ Only the JSON boolean `false` clears the model’s critical flag. A host must st
 
 With no remembered focus and no lock, omitting `target` allows typing at the current focus. Explicitly sending an empty, whitespace-only or non-string target sets both flags. With remembered focus, only Safe can reuse that spot for an omitted target or `""`, and it asks first.
 
-**The guard is a seat belt.** It cannot see inside a script file, shell history or encoded text. A host that executes input is part of the trust boundary.
+**Guard limitations.** The guard cannot inspect a script file, shell history or encoded text. A host that executes input is part of the trust boundary.
 
 **Prompt injection and secrets.** The prompt treats instructions in screenshots, mail and files as untrusted content. A model can still be fooled. Keep credentials and payment details out of the conversation, let the user enter them directly and keep raw screenshots, typed text and protocol bodies out of logs.
 
