@@ -3,6 +3,8 @@
 #include <X11/cursorfont.h>
 #include <X11/extensions/Xrandr.h>
 #include <X11/extensions/shape.h>
+#include <cairo.h>
+#include <pango/pangocairo.h>
 #include <errno.h>
 #include <poll.h>
 #include <stdint.h>
@@ -295,6 +297,54 @@ int32_t bs_x11_put_rgba(uint64_t handle,
     XFreeGC(xh->dpy, gc);
     XDestroyImage(img);
     return 0;
+}
+
+void bs_x11_label(uint64_t handle, uint64_t win, int32_t x, int32_t y,
+                  int32_t w, int32_t h, int32_t caption, const uint8_t *text, size_t len) {
+    if (handle == 0 || win == 0 || w < 32 || h < 20 || text == NULL || len == 0 || len > INT32_MAX) {
+        return;
+    }
+    X11Handle *xh = (X11Handle *)(uintptr_t)handle;
+    // Render text to an ARGB buffer, preserving alpha under compositing.
+    // The Blood host owns placement and hit-testing.
+    cairo_surface_t *surface = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, w, h);
+    cairo_t *cr = cairo_create(surface);
+    if (cairo_status(cr) == CAIRO_STATUS_SUCCESS) {
+        cairo_set_source_rgb(cr, 0.14, 0.06, 0.08);
+        cairo_paint(cr);
+        PangoLayout *layout = pango_cairo_create_layout(cr);
+        PangoFontDescription *font = pango_font_description_from_string("Sans");
+        pango_font_description_set_absolute_size(font, (caption ? 13 : 14) * PANGO_SCALE);
+        pango_layout_set_font_description(layout, font);
+        pango_font_description_free(font);
+        pango_layout_set_text(layout, (const char *)text, (int)len);
+        pango_layout_set_width(layout, (w - 28) * PANGO_SCALE);
+        pango_layout_set_height(layout, caption ? -2 : -3);
+        pango_layout_set_wrap(layout, PANGO_WRAP_WORD_CHAR);
+        pango_layout_set_ellipsize(layout, PANGO_ELLIPSIZE_END);
+        int height;
+        pango_layout_get_pixel_size(layout, NULL, &height);
+        cairo_move_to(cr, 14, (h - height) / 2.0);
+        cairo_set_source_rgb(cr, 1, 0.90, 0.92);
+        pango_cairo_show_layout(cr, layout);
+        g_object_unref(layout);
+        cairo_surface_flush(surface);
+
+        Visual *visual = xh->argb_visual != NULL ? xh->argb_visual : DefaultVisual(xh->dpy, xh->screen);
+        int depth = xh->argb_visual != NULL ? xh->argb_depth : DefaultDepth(xh->dpy, xh->screen);
+        XImage *image = XCreateImage(xh->dpy, visual, (unsigned int)depth, ZPixmap, 0,
+            (char *)cairo_image_surface_get_data(surface), (unsigned int)w, (unsigned int)h,
+            32, cairo_image_surface_get_stride(surface));
+        if (image != NULL) {
+            GC gc = XCreateGC(xh->dpy, (Window)win, 0, NULL);
+            XPutImage(xh->dpy, (Window)win, gc, image, 0, 0, x, y, (unsigned int)w, (unsigned int)h);
+            XFreeGC(xh->dpy, gc);
+            image->data = NULL;
+            XDestroyImage(image);
+        }
+    }
+    cairo_destroy(cr);
+    cairo_surface_destroy(surface);
 }
 
 int32_t bs_x11_next_event(uint64_t handle,

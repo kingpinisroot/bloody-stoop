@@ -1,0 +1,281 @@
+namespace bloody_stoop_app
+
+// Authenticated local daemon RPC client (Gate 8b host path).
+//
+// Desktop MAX_RPC_LINE limits requests, MAX_PENDING_OUTPUT limits replies.
+// One outstanding call per socket. No retry after an ambiguous send.
+priv extern service HostSocket {
+    fn connect(runtime: [u8]) -> i32 = "bsa_connect"
+    fn now() -> u64 = "bsa_now"
+    fn send(fd: i32, buf: [u8], deadline: u64) -> i64 = "bsa_send"
+    fn recv(fd: i32, mut buf: [u8], deadline: u64) -> i64 = "bsa_recv"
+}
+
+priv const HOST_REPLY_MAX: u64 = 33_554_432
+pub const HOST_RPC_MAX_LINE: u64 = 1_048_576u64
+pub const HOST_RPC_SOCK_DIR: str = "bloody-stoopd"
+pub const HOST_RPC_SOCK_NAME: str = "daemon.sock"
+priv const HOST_RPC_MAX_METHOD: u64 = 64u64
+priv const HOST_RPC_MAX_PATH: u64 = 100u64
+
+priv const HOST_RPC_READ_CHUNK: u64 = 8192u64
+
+@derive(Eq, Show)
+pub enum HostRpcError {
+    NotConnected,
+    BadPath,
+    BadRequest,
+    TooLong,
+    BadReply,
+    Io,
+    Denied(i64, str),
+}
+
+pub struct DaemonConn {
+    priv fd: Option<std.os.Fd> = .None,
+    priv raw: i32 = -1i32,
+    priv next_id: u64 = 1u64,
+    pub connect_calls: u64 = 0u64,
+    pub call_calls: u64 = 0u64,
+    pub session_calls: u64 = 0u64,
+    pub session_stop_calls: u64 = 0u64,
+    pub screenshot_calls: u64 = 0u64,
+}
+
+pub fn DaemonConn.new() -> DaemonConn {
+    DaemonConn {}
+}
+
+pub service DaemonRpc default DaemonRpc.Unconnected {
+    fn connect(mut c: DaemonConn, path: str) -> Result<(), HostRpcError>;
+    fn call(mut c: DaemonConn, method: str, params_json: str) -> Result<str, HostRpcError>;
+    fn close(move c: DaemonConn);
+}
+
+// Default layer never pretends to talk to a daemon.
+pub layer DaemonRpc.Unconnected: DaemonRpc needs { std.sys.Fs, std.os.Libc } {
+    fn connect(mut _c: DaemonConn, _path: str) -> Result<(), HostRpcError> {
+        .Err(.NotConnected)
+    }
+    fn call(mut _c: DaemonConn, _method: str, _params_json: str) -> Result<str, HostRpcError> {
+        .Err(.NotConnected)
+    }
+    fn close(move c: DaemonConn) {
+        let DaemonConn { fd, .. } = move c
+        if move fd is .Some(f) {
+            std.sys.Fs.close_quiet(move f)
+        }
+    }
+}
+
+priv fn path_has_bad_chars(path: str) -> bool {
+    if path.is_empty() || path.byte(0u64) != 47u8 || path.contains("//") {
+        return true
+    }
+    for part in path.split("/") {
+        if part == "." || part == ".." {
+            return true
+        }
+        for ch in part.chars() {
+            if ch < 32u32 || ch == 127u32 {
+                return true
+            }
+        }
+    }
+    false
+}
+
+// Pure: $runtime/bloody-stoopd/daemon.sock for a sane runtime dir.
+pub fn host_socket_path(runtime_dir: str) -> Option<str> {
+    if runtime_dir.len() > HOST_RPC_MAX_PATH || path_has_bad_chars(runtime_dir) || runtime_dir.ends_with("/") {
+        return .None
+    }
+    let path = "$runtime_dir/$HOST_RPC_SOCK_DIR/$HOST_RPC_SOCK_NAME"
+    if path.len() > HOST_RPC_MAX_PATH {
+        return .None
+    }
+    .Some(move path)
+}
+
+// Pure: a connect target is only ever our daemon socket shape.
+pub fn host_rpc_path_ok(path: str) -> bool {
+    if path.len() > HOST_RPC_MAX_PATH || path_has_bad_chars(path) {
+        return false
+    }
+    path.ends_with("/$HOST_RPC_SOCK_DIR/$HOST_RPC_SOCK_NAME")
+}
+
+priv fn method_ok(method: str) -> bool {
+    if method.is_empty() || method.len() > HOST_RPC_MAX_METHOD {
+        return false
+    }
+    for ch in method.chars() {
+        if ch < 33u32 || ch == 127u32 {
+            return false
+        }
+    }
+    true
+}
+
+// Pure request builder. Params must be a JSON object; the whole line
+// including its newline must fit the daemon cap.
+pub fn host_rpc_request(id: u64, method: str, params_json: str) -> Option<str> {
+    if !method_ok(method) || params_json.contains("\n") || params_json.contains("\r") {
+        return .None
+    }
+    let doc = try std.json.Doc.parse(params_json)
+    let .Ok(parsed) = doc else { return .None }
+    if !parsed.root().is_object() {
+        return .None
+    }
+    let line = "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":${std.json.encode(method)},\"params\":$params_json}"
+    if line.len() + 1u64 > HOST_RPC_MAX_LINE {
+        return .None
+    }
+    .Some(move line)
+}
+
+// Pure reply parser: strict version + id correlation, error replies
+// become Denied without daemon-provided text, anything else is BadReply.
+pub fn host_rpc_parse_reply(line: str, want_id: u64) -> Result<str, HostRpcError> {
+    if line.len() >= HOST_REPLY_MAX {
+        return .Err(.TooLong)
+    }
+    let doc = try std.json.Doc.parse(line)
+    let .Ok(parsed) = doc else { return .Err(.BadReply) }
+    let root = parsed.root()
+    if !root.is_object() {
+        return .Err(.BadReply)
+    }
+    let version_ok = match root.get("jsonrpc") {
+        .Some(vn) => vn.is_str() && (vn.as_str() ?? "") == "2.0",
+        .None => false,
+    }
+    if !version_ok {
+        return .Err(.BadReply)
+    }
+    let id_ok = match root.get("id") {
+        .Some(idn) => idn.as_u64() == .Some(want_id),
+        .None => false,
+    }
+    if !id_ok {
+        return .Err(.BadReply)
+    }
+    if root.get("result") is .Some(res) {
+        if root.get("error") is .Some(_) {
+            return .Err(.BadReply)
+        }
+        return .Ok(res.encode())
+    }
+    let .Some(err) = root.get("error") else { return .Err(.BadReply) }
+    if !err.is_object() { return .Err(.BadReply) }
+    let .Some(cn) = err.get("code") else { return .Err(.BadReply) }
+    let .Some(code) = cn.as_i64() else { return .Err(.BadReply) }
+    let .Some(message) = err.get("message") else { return .Err(.BadReply) }
+    if !message.is_str() { return .Err(.BadReply) }
+    .Err(.Denied(code, "Daemon request failed."))
+}
+
+priv fn close_conn(mut c: DaemonConn) needs { std.sys.Fs, std.os.Libc } {
+    if std.mem.take(mut c.fd) is .Some(fd) {
+        if c.raw >= 0i32 {
+            // Best-effort wakeup of a blocked reader before close;
+            // the close itself is the authoritative teardown.
+            let sd = try std.os.Libc.shutdown(c.raw, 2i32)
+            match sd {
+                .Ok(_) => {},
+                .Err(_) => {},
+            }
+            c.raw = -1i32
+        }
+        std.sys.Fs.close_quiet(move fd)
+    }
+
+}
+
+pub layer DaemonRpc.Live: DaemonRpc needs { HostSocket, std.sys.Fs, std.os.Libc } {
+    fn connect(mut c: DaemonConn, path: str) -> Result<(), HostRpcError> {
+        if c.raw >= 0 || !host_rpc_path_ok(path) { return .Err(.BadPath) }
+        let end = path.len() - HOST_RPC_SOCK_NAME.len() - HOST_RPC_SOCK_DIR.len() - 2
+        let rt = std.bytes.Bytes.new()
+        rt.push_str(path[0..end])
+        let raw = HostSocket.connect(rt.view_of())
+        if raw < 0 { return .Err(.Io) }
+        c.raw = raw
+        let previous = move c.fd
+        if move previous is .Some(old) { std.sys.Fs.close_quiet(move old) }
+        c.fd = .Some(std.os.from_raw(raw))
+        .Ok(())
+    }
+
+    fn call(mut c: DaemonConn, method: str, params_json: str) -> Result<str, HostRpcError> {
+        if c.raw < 0i32 {
+            return .Err(.NotConnected)
+        }
+        if c.next_id == std.u64.MAX {
+            close_conn(mut c)
+            return .Err(.Io)
+        }
+        let id = c.next_id
+        c.next_id += 1u64
+        let .Some(line0) = host_rpc_request(id, method, params_json) else {
+            return .Err(.BadRequest)
+        }
+        let line = line0
+        line.push("\n")
+        let bytes = std.bytes.Bytes.new()
+        bytes.push_str(line)
+        let raw = c.raw
+        let budget: u64 = if method == "safety.confirm" || method == "session.start" { 90000 }
+            else if method.starts_with("safety.") || method == "daemon.status" || method == "daemon.reset" { 3000 }
+            else { 15000 }
+        let deadline = HostSocket.now() + budget
+        let sent: u64 = 0
+        while sent < bytes.len() {
+            let n = HostSocket.send(raw, bytes.view_of()[sent..bytes.len()], deadline)
+            if n <= 0 {
+                close_conn(mut c)
+                return .Err(.Io)
+            }
+            sent += n.to_u64()
+        }
+        let buf = Vec.zeroed_u8(HOST_RPC_READ_CHUNK)
+        let reply = std.bytes.Bytes.new()
+        loop {
+            let n = HostSocket.recv(raw, mut buf.slice_mut(0, HOST_RPC_READ_CHUNK), deadline)
+            if n <= 0 {
+                close_conn(mut c)
+                return .Err(.Io)
+            }
+            let count = n.to_u64()
+            let cap = if method == "capture.screenshot" { HOST_REPLY_MAX } else { HOST_RPC_MAX_LINE }
+            if reply.len() + count > cap {
+                close_conn(mut c)
+                return .Err(.TooLong)
+            }
+            for i in 0u64..count {
+                if buf[i] == 10 {
+                    if i + 1 != count {
+                        close_conn(mut c)
+                        return .Err(.BadReply)
+                    }
+                    let .Ok(text) = try reply.to_str() else {
+                        close_conn(mut c)
+                        return .Err(.BadReply)
+                    }
+                    let parsed = host_rpc_parse_reply(text, id)
+                    if parsed is .Err(.BadReply) { close_conn(mut c) }
+                    return parsed
+                }
+                reply.push_byte(buf[i])
+            }
+        }
+    }
+
+    fn close(move c: DaemonConn) {
+        let DaemonConn { fd, .. } = move c
+        if move fd is .Some(f) {
+            std.sys.Fs.close_quiet(move f)
+        }
+    }
+}

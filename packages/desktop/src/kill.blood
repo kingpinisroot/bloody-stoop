@@ -17,12 +17,14 @@ pub enum SignalAction {
 pub enum KillError {
     Busy(str),
     UnlockHold(str),
+    StaleUnlock(str),
 }
 
 pub fn KillError.code(e: KillError) -> i64 {
     match e {
         .Busy(_) => -32007,
         .UnlockHold(_) => -32007,
+        .StaleUnlock(_) => -32010,
     }
 }
 
@@ -30,6 +32,7 @@ pub fn KillError.message(e: KillError) -> str {
     match e {
         .Busy(m) => m.clone(),
         .UnlockHold(m) => m.clone(),
+        .StaleUnlock(m) => m.clone(),
     }
 }
 
@@ -39,6 +42,8 @@ pub struct KillLatch {
     last_monotonic_ms: u64 = 0,
     closing: bool = false,
     cancelled_watermark: u64 = 0,
+    generation: u64 = 0,
+    generation_exhausted: bool = false,
 }
 
 pub fn KillLatch.new() -> KillLatch {
@@ -76,11 +81,23 @@ pub fn KillLatch.unlock_deadline_ms(k: KillLatch) -> u64 {
     sat_add_u64(k.killed_at_ms, UNLOCK_HOLD_MS)
 }
 
+pub fn KillLatch.kill_generation(k: KillLatch) -> u64 {
+    k.generation
+}
+
 // First-wins latch: only the first trigger changes reason and timestamp.
+// Each new lock advances the generation so a stale unlock confirmation
+// cannot lift a later latch.
 pub fn KillLatch.trigger(mut k: KillLatch, reason: str, now_ms: u64) -> bool {
     let eff_now = advance_monotonic(mut k, now_ms)
     if k.reason is .Some(_) {
         return false
+    }
+    // MAX is usable exactly once. Exhaustion survives even legacy resets.
+    if k.generation == std.u64.MAX {
+        k.generation_exhausted = true
+    } else {
+        k.generation += 1u64
     }
     k.killed_at_ms = eff_now
     k.reason = .Some(reason.clone())
@@ -104,6 +121,10 @@ pub fn KillLatch.is_client_cancelled(k: KillLatch, client_id: u64) -> bool {
     client_id < k.cancelled_watermark
 }
 
+priv fn kill_cancelled_before(k: KillLatch) -> u64 {
+    k.cancelled_watermark
+}
+
 pub fn KillLatch.set_closing(mut k: KillLatch, closing: bool) {
     k.closing = closing
 }
@@ -118,7 +139,7 @@ pub fn KillLatch.can_reset(mut k: KillLatch, now_ms: u64) -> bool {
     if k.reason is .None {
         return true
     }
-    if eff_now < k.killed_at_ms {
+    if eff_now < k.unlock_deadline_ms() {
         return false
     }
     (eff_now - k.killed_at_ms) >= UNLOCK_HOLD_MS
@@ -131,9 +152,27 @@ pub fn KillLatch.reset(mut k: KillLatch, now_ms: u64) fails { KillError } {
         fail .Busy("The session is still closing")
     }
     if k.reason is .Some(_) {
-        if eff_now < k.killed_at_ms || (eff_now - k.killed_at_ms) < UNLOCK_HOLD_MS {
+        if !k.can_reset(eff_now) {
             fail .UnlockHold("Wait 1.5s after kill before unlocking")
         }
+    }
+    k.reason = .None
+    k.killed_at_ms = 0u64
+}
+
+// Bound daemon.reset: the human confirmation names the exact lock
+// generation it was shown for. Check and clear happen in one dispatcher
+// turn, so a reset cannot cross a newer kill.
+pub fn KillLatch.reset_bound(mut k: KillLatch, now_ms: u64, expected_generation: u64) fails { KillError } {
+    let eff_now = advance_monotonic(mut k, now_ms)
+    if k.closing {
+        fail .Busy("The session is still closing")
+    }
+    if k.generation_exhausted || k.reason is .None || k.generation != expected_generation {
+        fail .StaleUnlock("The kill lock changed. Check daemon status and confirm again.")
+    }
+    if !k.can_reset(eff_now) {
+        fail .UnlockHold("Wait 1.5s after kill before unlocking")
     }
     k.reason = .None
     k.killed_at_ms = 0u64

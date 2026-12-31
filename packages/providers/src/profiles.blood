@@ -51,15 +51,22 @@ priv fn local(host: str) -> bool {
     true
 }
 
+priv fn custom_origin_host(base: str) -> Option<str> fails { ProviderError } {
+    let u = http.parse_url(base) catch { _ => fail bad_url() }
+    if local(u.host) { return .None }
+    let origin = http.origin(u)
+    let start = (origin.find("://") ?? fail bad_url()) + 3
+    .Some(origin[start..origin.len()].clone())
+}
+
+pub fn custom_host(input: str) -> Option<str> fails { ProviderError } {
+    custom_origin_host(address(input)?)?
+}
+
 pub fn custom(url: str, model: str, move key: std.Redacted<str>) -> Chat fails { ProviderError } {
     if model.trim().is_empty() { fail .Refused("STOOP_CUSTOM_MODEL is missing") }
     let base = address(url)?
-    let u = http.parse_url(base) catch { _ => fail bad_url() }
-    let host: Option<str> = if local(u.host) { .None } else {
-        let origin = http.origin(u)
-        let start = (origin.find("://") ?? fail bad_url()) + 3
-        .Some(origin[start..origin.len()].clone())
-    }
+    let host = custom_origin_host(base)?
     Chat { profile: .Custom, base: move base, model: model.trim(), key: std.Redacted.new(key.expose().trim()), host: move host, silence_ms: 90_000 }
 }
 

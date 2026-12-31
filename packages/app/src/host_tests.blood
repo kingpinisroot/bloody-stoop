@@ -1,0 +1,954 @@
+namespace bloody_stoop_app
+
+// Gate 8b host-path tests: pure RPC framing, planner-descriptor
+// execution gating, and the bounded capture -> prepare/submit ->
+// confirm -> execute -> feedback orchestration over fake services.
+// Fakes are pub layers so every *_tests.blood file in this package
+// can provide them (the GUI Stub precedent).
+
+// Real daemon session.start success payload (desktop runtime.blood
+// start_info). Synthetic daemon fixtures must answer session.start with
+// exactly this shape; the host validates it fail-closed before any
+// capture, approval or input (Gate 8b bundled finding 2).
+pub const FAKE_START_INFO_CAPTURE: str = "{\"width\":1600,\"height\":900,\"monitors\":[{\"x\":0,\"width\":1600,\"height\":900,\"desktop\":{\"x\":0,\"y\":0,\"width\":1600,\"height\":900}}],\"token_used\":false,\"clipboard\":false,\"portal_ms\":10,\"start_ms\":5}"
+pub const FAKE_START_INFO_INPUT: str = "{\"width\":1600,\"height\":900,\"monitors\":[],\"token_used\":false,\"clipboard\":false,\"portal_ms\":10,\"start_ms\":5}"
+
+priv fn fake_start_reply(params_json: str) -> str {
+    if params_json.contains(r#""capture":true"#) {
+        FAKE_START_INFO_CAPTURE
+    } else {
+        FAKE_START_INFO_INPUT
+    }
+}
+
+priv fn fake_input_reply(method: str) -> str {
+    if method == "input.release" { return r#"{"released":false,"input_ms":0}"# }
+    if method == "input.text" { return r#"{"delivered":true,"clipboard_lost":false,"input_ms":3}"# }
+    if method == "input.key" || method == "input.pointer" { return r#"{"input_ms":1}"# }
+    "{}"
+}
+
+pub layer FakeDaemonRpcOk: DaemonRpc needs { std.sys.Fs } {
+    fn connect(mut _c: DaemonConn, _path: str) -> Result<(), HostRpcError> {
+        .Ok(())
+    }
+    fn call(mut _c: DaemonConn, method: str, _params_json: str) -> Result<str, HostRpcError> {
+        _c.call_calls += 1u64
+        if method == "session.start" || method.starts_with("input.") || method == "safety.confirm" {
+            _c.next_id += 1
+        }
+        if method == "session.start" { _c.session_calls += 1u64 }
+        if method == "session.stop" { _c.session_stop_calls += 1u64 }
+        if method == "capture.screenshot" { _c.screenshot_calls += 1u64 }
+        if method == "session.start" { return .Ok(fake_start_reply(_params_json)) }
+        if method == "safety.kill" { return .Ok(r#"{"state":"killed"}"#) }
+        if method == "safety.cancel" { return .Ok(r#"{"stopped":true}"#) }
+        if method == "daemon.status" { return .Ok(r#"{"state":"idle"}"#) }
+        if method == "input.text" { return .Ok(r#"{"delivered":false,"clipboard_lost":false,"input_ms":3}"#) }
+        if method == "capture.screenshot" && _c.next_id > 2 {
+            return .Ok(r#"{"mime":"image/jpeg","data":"Yg==","width":1600,"height":900,"image_width":1600,"image_height":900}"#)
+        }
+        if method == "capture.screenshot" {
+            return .Ok("{\"mime\":\"image/jpeg\",\"data\":\"Zg==\",\"width\":1600,\"height\":900,\"image_width\":1600,\"image_height\":900}")
+        }
+        if method == "safety.confirm" {
+            if _params_json.contains("nonempty") { return .Ok(r#"{"allowed":true,"changed":false,"held":["shift"]}"#) }
+            if _params_json.contains("malformed") { return .Ok(r#"{"allowed":true,"changed":false,"held":false}"#) }
+            if !_params_json.contains("Also: abc") { return .Err(.Io) }
+            return .Ok("{\"allowed\":true,\"changed\":false,\"held\":[]}")
+        }
+        .Ok(fake_input_reply(method))
+    }
+    fn close(move c: DaemonConn) {
+        let DaemonConn { fd, .. } = move c
+        if move fd is .Some(f) {
+            std.sys.Fs.close_quiet(move f)
+        }
+    }
+}
+
+pub layer FakeDaemonRpcDeny: DaemonRpc needs { std.sys.Fs } {
+    fn connect(mut _c: DaemonConn, _path: str) -> Result<(), HostRpcError> {
+        .Ok(())
+    }
+    fn call(mut c: DaemonConn, method: str, params_json: str) -> Result<str, HostRpcError> {
+        if method == "session.stop" { c.session_stop_calls += 1u64 }
+        if method == "session.start" && (!params_json.contains(r#""capture":true"#) || !params_json.contains(r#""input":true"#)) { return .Err(.Io) }
+        if method == "session.start" { return .Ok(fake_start_reply(params_json)) }
+        if method == "safety.confirm" {
+            return .Ok("{\"allowed\":false,\"changed\":false,\"held\":[]}")
+        }
+        if method == "capture.screenshot" {
+            return .Ok("{\"mime\":\"image/jpeg\",\"data\":\"Zg==\",\"width\":1600,\"height\":900,\"image_width\":1600,\"image_height\":900}")
+        }
+        .Ok(fake_input_reply(method))
+    }
+    fn close(move c: DaemonConn) {
+        let DaemonConn { fd, .. } = move c
+        if move fd is .Some(f) {
+            std.sys.Fs.close_quiet(move f)
+        }
+    }
+}
+
+pub layer FakeDaemonRpcChanged: DaemonRpc needs { std.sys.Fs } {
+    fn connect(mut _c: DaemonConn, _path: str) -> Result<(), HostRpcError> {
+        .Ok(())
+    }
+    fn call(mut c: DaemonConn, method: str, params_json: str) -> Result<str, HostRpcError> {
+        if method == "session.stop" { c.session_stop_calls += 1u64 }
+        if method == "session.start" && (!params_json.contains(r#""capture":true"#) || !params_json.contains(r#""input":true"#)) { return .Err(.Io) }
+        if method == "session.start" { return .Ok(fake_start_reply(params_json)) }
+        if method == "safety.confirm" {
+            return .Ok("{\"allowed\":true,\"changed\":true,\"held\":[]}")
+        }
+        if method == "capture.screenshot" {
+            return .Ok("{\"mime\":\"image/jpeg\",\"data\":\"Zg==\",\"width\":1600,\"height\":900,\"image_width\":1600,\"image_height\":900}")
+        }
+        .Ok(fake_input_reply(method))
+    }
+    fn close(move c: DaemonConn) {
+        let DaemonConn { fd, .. } = move c
+        if move fd is .Some(f) {
+            std.sys.Fs.close_quiet(move f)
+        }
+    }
+}
+
+pub layer FakeDaemonRpcNoShot: DaemonRpc needs { std.sys.Fs } {
+    fn connect(mut _c: DaemonConn, _path: str) -> Result<(), HostRpcError> {
+        .Ok(())
+    }
+    fn call(mut _c: DaemonConn, method: str, params_json: str) -> Result<str, HostRpcError> {
+        if method == "session.start" { return .Ok(fake_start_reply(params_json)) }
+        if method == "capture.screenshot" {
+            return .Err(.Io)
+        }
+        .Ok(fake_input_reply(method))
+    }
+    fn close(move c: DaemonConn) {
+        let DaemonConn { fd, .. } = move c
+        if move fd is .Some(f) {
+            std.sys.Fs.close_quiet(move f)
+        }
+    }
+}
+
+pub layer FakeDaemonRpcFailInput: DaemonRpc needs { std.sys.Fs } {
+    fn connect(mut _c: DaemonConn, _path: str) -> Result<(), HostRpcError> {
+        .Ok(())
+    }
+    fn call(mut _c: DaemonConn, _method: str, _params_json: str) -> Result<str, HostRpcError> {
+        .Err(.Io)
+    }
+    fn close(move c: DaemonConn) {
+        let DaemonConn { fd, .. } = move c
+        if move fd is .Some(f) {
+            std.sys.Fs.close_quiet(move f)
+        }
+    }
+}
+
+pub layer FakeDaemonRpcPartialInput: DaemonRpc needs { std.sys.Fs } {
+    fn connect(mut _c: DaemonConn, _path: str) -> Result<(), HostRpcError> {
+        .Ok(())
+    }
+    fn call(mut c: DaemonConn, method: str, params_json: str) -> Result<str, HostRpcError> {
+        if method == "session.stop" { c.session_stop_calls += 1u64 }
+        if method == "session.start" || method.starts_with("input.") || method == "safety.confirm" {
+            c.next_id += 1
+        }
+        if method == "session.start" { return .Ok(fake_start_reply(params_json)) }
+        if method == "capture.screenshot" {
+            return .Ok("{\"mime\":\"image/jpeg\",\"data\":\"Zg==\",\"width\":1600,\"height\":900,\"image_width\":1600,\"image_height\":900}")
+        }
+        if method == "input.release" { return .Err(.NotConnected) }
+        if method == "input.text" {
+            return .Err(.Io)
+        }
+        .Ok(fake_input_reply(method))
+    }
+    fn close(move c: DaemonConn) {
+        let DaemonConn { fd, .. } = move c
+        if move fd is .Some(f) {
+            std.sys.Fs.close_quiet(move f)
+        }
+    }
+}
+
+// Gate 8b finding 2 red fake: the daemon answers session.start with a
+// JSON-RPC Ok that is NOT the start_info success payload.
+pub layer FakeDaemonRpcKilledStart: DaemonRpc needs { std.sys.Fs } {
+    fn connect(mut _c: DaemonConn, _path: str) -> Result<(), HostRpcError> {
+        .Ok(())
+    }
+    fn call(mut c: DaemonConn, method: str, _params_json: str) -> Result<str, HostRpcError> {
+        c.call_calls += 1u64
+        if method == "session.start" {
+            c.session_calls += 1u64
+            return .Ok(r#"{"state":"killed","closed":false,"kill_ms":1}"#)
+        }
+        if method == "session.stop" { c.session_stop_calls += 1u64 }
+        if method == "safety.confirm" { return .Ok(r#"{"allowed":true,"changed":false,"held":[]}"#) }
+        .Ok(fake_input_reply(method))
+    }
+    fn close(move c: DaemonConn) {
+        let DaemonConn { fd, .. } = move c
+        if move fd is .Some(f) {
+            std.sys.Fs.close_quiet(move f)
+        }
+    }
+}
+
+// Gate 8b finding 3 red fake: the session starts, then the input request
+// is sent and the connection breaks with .Io.
+pub layer FakeDaemonRpcIoAfterStart: DaemonRpc needs { std.sys.Fs } {
+    fn connect(mut _c: DaemonConn, _path: str) -> Result<(), HostRpcError> {
+        .Ok(())
+    }
+    fn call(mut c: DaemonConn, method: str, params_json: str) -> Result<str, HostRpcError> {
+        c.call_calls += 1u64
+        if method == "session.start" {
+            c.session_calls += 1u64
+            return .Ok(fake_start_reply(params_json))
+        }
+        if method == "session.stop" {
+            c.session_stop_calls += 1u64
+            return .Ok(r#"{"stopped":false}"#)
+        }
+        if method.starts_with("input.") { return .Err(.Io) }
+        .Ok(fake_input_reply(method))
+    }
+    fn close(move c: DaemonConn) {
+        let DaemonConn { fd, .. } = move c
+        if move fd is .Some(f) {
+            std.sys.Fs.close_quiet(move f)
+        }
+    }
+}
+
+// Scripted by ModelConn.script: 1 = plain step then done,
+// 2 = ask step then done, 3 = blocked plan. Later submits -> done.
+pub layer FakeHostModel: HostModel {
+    fn open(mut s: ModelConn, _task: str, _full: bool) -> Result<(), HostModelError> {
+        s.started = true
+        .Ok(())
+    }
+    fn prepare(mut s: ModelConn, _shot_json: str, results_json: str) -> Result<str, HostModelError> {
+        s.prepare_calls += 1u64
+        s.last_results = results_json.clone()
+        if s.prepare_calls > 1u64 {
+            if s.final_prepare_error == 1u64 { return .Err(.Protocol) }
+            if s.final_prepare_error == 2u64 { return .Err(.Cancelled) }
+            if s.final_prepare_error == 3u64 { return .Err(.Unavailable) }
+        }
+        .Ok("{\"turns\":[]}")
+    }
+    fn submit(mut s: ModelConn, _turn_json: str) -> Result<HostModelOutcome, HostModelError> {
+        s.submit_calls += 1u64
+        if s.script == 11 {
+            if s.submit_calls == 1u64 {
+                return .Ok(.Steps(r#"{"status":"act","steps":[{"step_index":1,"hard_guard_blocked":false,"run":[["input.key",{"keys":"a"}]]}]}"#))
+            }
+            if s.submit_calls == 2u64 {
+                return .Ok(.Steps(r#"{"status":"act","steps":[{"step_index":1,"hard_guard_blocked":false,"run":[["input.key",{"keys":"b"}]]}]}"#))
+            }
+            return .Ok(.Steps(r#"{"status":"done","outcome":{"done":true,"text":"Complete."}}"#))
+        }
+        if s.script == 12 {
+            if s.submit_calls == 1u64 {
+                return .Ok(.Steps(r#"{"status":"act","steps":[{"step_index":1,"hard_guard_blocked":false,"run":[["input.key",{"keys":"a"}]]},{"step_index":3,"hard_guard_blocked":false,"run":[["input.key",{"keys":"c"}]]}]}"#))
+            }
+            return .Ok(.Steps(r#"{"status":"done","outcome":{"done":true,"text":"Unexpected."}}"#))
+        }
+        if s.script == 13 {
+            if s.submit_calls == 1u64 { return .Ok(.Refresh) }
+            if s.submit_calls == 2u64 {
+                return .Ok(.Steps(r#"{"status":"act","steps":[{"step_index":1,"hard_guard_blocked":false,"run":[["input.key",{"keys":"a"}]]}]}"#))
+            }
+            if s.submit_calls == 3u64 {
+                return .Ok(.Steps(r#"{"status":"act","steps":[{"step_index":1,"hard_guard_blocked":false,"run":[["input.key",{"keys":"b"}]]}]}"#))
+            }
+            return .Ok(.Steps(r#"{"status":"done","outcome":{"done":true,"text":"Complete."}}"#))
+        }
+        if s.script == 14 {
+            if s.submit_calls == 1u64 {
+                return .Ok(.Steps(r#"{"status":"act","steps":[{"step_index":1,"hard_guard_blocked":false,"run":[["input.key",{"keys":"a"}]]},{"step_index":2,"hard_guard_blocked":false,"run":[["input.text",{"text":"b"}]]}]}"#))
+            }
+            return .Ok(.Steps(r#"{"status":"done","outcome":{"done":true,"text":"Unexpected."}}"#))
+        }
+        if s.script == 15 {
+            if s.submit_calls == 1u64 {
+                return .Ok(.Steps(r#"{"status":"act","steps":[{"step_index":1,"hard_guard_blocked":false,"run":[["input.key",{"keys":"a"}]]}]}"#))
+            }
+            if s.submit_calls == 2u64 {
+                return .Ok(.Steps(r#"{"status":"act","steps":[{"step_index":2,"hard_guard_blocked":false,"run":[["input.key",{"keys":"b"}]]}]}"#))
+            }
+            return .Ok(.Steps(r#"{"status":"done","outcome":{"done":true,"text":"Unexpected."}}"#))
+        }
+        if s.submit_calls == 1u64 {
+            if s.script == 7 {
+                return .Ok(.Steps(r#"{"status":"ask","ask_prompt":{"title":"Approval","text":"Also: abc"},"steps":[{"step_index":1,"ask":"confirm","hard_guard_blocked":false,"run":[["input.key",{"keys":"a"}]]},{"step_index":2,"hard_guard_blocked":false,"seconds":2}]}"#))
+            }
+            if s.script == 8 {
+                return .Ok(.Steps(r#"{"status":"act","steps":[{"step_index":1,"hard_guard_blocked":false,"run":[["input.key",{"keys":"a"}],["shell.run",{}]]}]}"#))
+            }
+            if s.script == 6 {
+                return .Ok(.Steps(r#"{"status":"done","outcome":{"done":true,"text":"image Zg== Z g = = previous-image-fragment"}}"#))
+            }
+            if s.script == 4u64 {
+                return .Ok(.Steps(r#"{"status":"act","steps":[{"step_index":1,"waits":true,"run":[["input.key",{"keys":"a","down":true}]],"hard_guard_blocked":false}]}"#))
+            }
+            if s.script == 5u64 {
+                return .Ok(.Steps(r#"{"status":"act","steps":[{"step_index":1,"run":[["input.key",{"keys":"a"}],["input.text",{"text":"a"}]],"hard_guard_blocked":false}]}"#))
+            }
+            if s.script == 10 {
+                return .Ok(.Steps(r#"{"status":"ask","ask_prompt":{"title":"Approval","text":"Also: abc"},"steps":[{"step_index":2,"ask":"confirm","hard_guard_blocked":false,"run":[["input.key",{"keys":"a"}]]}]}"#))
+            }
+            if s.script == 2u64 {
+                return .Ok(.Steps("{\"status\":\"ask\",\"steps\":[{\"step_index\":1,\"label\":\"Press Delete\",\"ask\":\"This often deletes something.\",\"at\":[10,20],\"run\":[[\"input.key\",{\"keys\":\"Delete\"}]],\"critical_flags\":[\"delete\"],\"hard_guard_blocked\":false}],\"ask_prompt\":{\"title\":\"Approval\",\"text\":\"Press Delete. Also: abc\",\"at\":[10,20]}}"))
+            }
+            if s.script == 3u64 {
+                return .Ok(.Steps("{\"status\":\"blocked\",\"outcome\":{\"done\":false,\"text\":\"Blocked by the hard guard: test\"}}"))
+            }
+            return .Ok(.Steps("{\"status\":\"act\",\"steps\":[{\"step_index\":1,\"label\":\"Press a\",\"run\":[[\"input.key\",{\"keys\":\"a\"}]],\"critical_flags\":[],\"hard_guard_blocked\":false}],\"ask_prompt\":\"\"}"))
+        }
+        if s.script == 9 {
+            return .Ok(.Steps(r#"{"status":"done","outcome":{"done":true,"text":"Zg== Y g = ="}}"#))
+        }
+        .Ok(.Steps("{\"status\":\"done\",\"outcome\":{\"done\":true,\"text\":\"All done.\"}}"))
+    }
+    fn kill(mut s: ModelConn) {
+        s.kill_calls += 1u64
+    }
+}
+
+test "host_rpc_pure_framing" {
+    let req = host_rpc_request(7u64, "input.key", "{\"keys\":\"a\"}") ?? ""
+    assert req.contains("\"jsonrpc\":\"2.0\"")
+    assert req.contains("\"id\":7")
+    assert req.contains("\"method\":\"input.key\"")
+    assert (host_rpc_request(1u64, "", "{}")) is .None
+    assert (host_rpc_request(1u64, "input.key", "[]")) is .None
+    assert (host_rpc_request(1u64, "input.key", "not json")) is .None
+    assert (host_rpc_request(1u64, "bad method", "{}")) is .None
+
+    let ok = host_rpc_parse_reply("{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"held\":[]}}", 7u64)
+    assert ok == .Ok("{\"held\":[]}")
+    let denied = host_rpc_parse_reply("{\"jsonrpc\":\"2.0\",\"id\":7,\"error\":{\"code\":-32000,\"message\":\"denied here\"}}", 7u64)
+    assert denied == .Err(.Denied(-32000i64, "Daemon request failed."))
+    assert (host_rpc_parse_reply("{\"jsonrpc\":\"2.0\",\"id\":8,\"result\":{}}", 7u64)) == .Err(.BadReply)
+    assert (host_rpc_parse_reply("{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{},\"error\":{\"code\":1,\"message\":\"x\"}}", 7u64)) == .Err(.BadReply)
+    assert (host_rpc_parse_reply("{\"jsonrpc\":\"1.0\",\"id\":7,\"result\":{}}", 7u64)) == .Err(.BadReply)
+    assert (host_rpc_parse_reply("garbage", 7u64)) == .Err(.BadReply)
+
+    assert host_socket_path("/run/user/1000") == .Some("/run/user/1000/bloody-stoopd/daemon.sock")
+    assert (host_socket_path("relative/path")) is .None
+    assert (host_socket_path("/run/user/1000/")) is .None
+    assert (host_socket_path("/run/../etc")) is .None
+    assert host_rpc_path_ok("/run/user/1000/bloody-stoopd/daemon.sock")
+    assert !host_rpc_path_ok("/run/user/1000/other.sock")
+}
+
+test "host_execute_run_allowlist_and_gating" {
+    provide { std.sys.SystemFs, FakeDaemonRpcOk } {
+        let conn = DaemonConn.new()
+        assert execute_run(mut conn, "[[\"input.key\",{\"keys\":\"a\"}]]", false) == .Executed([])
+        assert execute_run(mut conn, "[[\"shell.run\",{}]]", false) == .BadPlan
+        assert execute_run(mut conn, "[]", false) == .BadPlan
+        assert execute_run(mut conn, "not json", false) == .BadPlan
+        assert execute_run(mut conn, "[[\"input.key\",{\"keys\":\"a\"}]]", true) == .Cancelled
+        DaemonRpc.close(move conn)
+    }
+    provide { std.sys.SystemFs, FakeDaemonRpcFailInput } {
+        let conn = DaemonConn.new()
+        assert execute_run(mut conn, "[[\"input.key\",{\"keys\":\"a\"}]]", false) == .Unconfirmed
+        DaemonRpc.close(move conn)
+    }
+}
+
+test "instant_done_only_after_daemon_execution" {
+    provide { bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.os.Libc, FakeDaemonRpcOk, HostModel.Unavailable } {
+        std.sys.Env.Test.set("XDG_RUNTIME_DIR", "/run/user/1000")
+        let mgr = JobManager.new(false, "/home/user")
+        let res = mgr.run_task(TaskRequest { task: "scroll down", wait: true }, .All)
+        assert !res.is_error
+        assert res.json.contains("\"state\":\"done\"")
+        assert res.json.contains("\"done\":true")
+    }
+}
+
+// Gate 8b bundled finding 2 red test: a session.start Ok reply that is
+// not the real daemon start_info success payload — here {"state":"killed"}
+// — must NOT count as a confirmed session; nothing may be captured,
+// approved or executed afterwards.
+test "gate8b_session_start_killed_ok_reply_is_not_a_confirmed_session" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Process.Test, FakeDaemonRpcKilledStart } {
+        std.sys.Env.Test.set("XDG_RUNTIME_DIR", "/run/user/1000")
+        let c = DaemonConn.new()
+        let res = host_ensure_session(mut c, false, true, "", false)
+        assert res is .Err(_)
+        assert c.session_calls == 1u64
+        // No capture, approval or input followed the unconfirmed start.
+        assert c.call_calls == 1u64
+        DaemonRpc.close(move c)
+    }
+    // The real start_info shape is accepted for both capture and
+    // input-only sessions (empty monitors are only valid without capture).
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Process.Test, FakeDaemonRpcIoAfterStart } {
+        std.sys.Env.Test.set("XDG_RUNTIME_DIR", "/run/user/1000")
+        let c = DaemonConn.new()
+        assert host_ensure_session(mut c, false, true, "", false) is .Ok(_)
+        assert c.session_calls == 1u64
+        DaemonRpc.close(move c)
+    }
+}
+
+// Gate 8b bundled finding 3 red test: after the input request was sent,
+// a broken connection leaves the execution state uncertain. The instant
+// job must report that honestly instead of claiming "Not executed".
+test "instant_connection_loss_after_send_is_unconfirmed_not_not_executed" {
+    provide { bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Process.Test, std.sys.Env.Test, std.os.Libc, FakeDaemonRpcIoAfterStart, HostModel.Unavailable } {
+        std.sys.Env.Test.set("XDG_RUNTIME_DIR", "/run/user/1000")
+        let mgr = JobManager.new(false, "/home/user")
+        let res = mgr.run_task(TaskRequest { task: "scroll down", wait: true }, .All)
+        assert res.is_error
+        assert res.json.contains("\"state\":\"stopped\"")
+        assert res.json.contains("Unconfirmed")
+        assert job_error_text(res.json) == "Unconfirmed. Some actions may have run."
+        assert res.json.contains("\"result\":\"Unconfirmed.\"")
+        assert !res.json.contains("Not executed")
+        assert !res.json.contains("\"done\":true")
+    }
+}
+
+test "host_model_happy_path" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, FakeDaemonRpcOk, FakeHostModel } {
+        std.sys.Env.Test.set("XDG_RUNTIME_DIR", "/run/user/1000")
+        let mgr = JobManager.new(true, "/home/user")
+        let conn = DaemonConn.new()
+        let model = ModelConn.new()
+        model.script = 1u64
+        let out = run_host_model_task(mut mgr, mut conn, mut model, "Press a and finish", false, "", false)
+        assert out.state == "done"
+        assert out.text == "Done."
+        assert out.steps_done == 1u64
+        assert model.prepare_calls == 2u64
+        assert model.last_results.contains("\"result\":\"Done.\"")
+        assert model.kill_calls == 1u64
+        assert !out.text.contains("Zg==")
+        host_consume_model(move model)
+        DaemonRpc.close(move conn)
+    }
+}
+
+test "host_model_rejects_first_step_index_two_before_approval_or_input" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, FakeDaemonRpcOk, FakeHostModel } {
+        std.sys.Env.Test.set("XDG_RUNTIME_DIR", "/run/user/1000")
+        let mgr = JobManager.new(true, "/home/user")
+        let conn = DaemonConn.new()
+        let model = ModelConn.new()
+        model.script = 10u64
+        let out = run_host_model_task(mut mgr, mut conn, mut model, "Press a", false, "", false)
+        assert conn.next_id == 2
+        assert out.state == "stopped"
+        assert out.steps_done == 0u64
+        assert model.submit_calls == 1u64
+        host_consume_model(move model)
+        DaemonRpc.close(move conn)
+    }
+}
+
+test "host_model_restarts_indexes_per_batch" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, FakeDaemonRpcOk, FakeHostModel } {
+        std.sys.Env.Test.set("XDG_RUNTIME_DIR", "/run/user/1000")
+        let mgr = JobManager.new(true, "/home/user")
+        let conn = DaemonConn.new()
+        let model = ModelConn.new()
+        model.script = 11u64
+        let out = run_host_model_task(mut mgr, mut conn, mut model, "Press a and b", false, "", false)
+        assert out.state == "done"
+        assert out.steps_done == 2u64
+        assert conn.next_id == 4
+        host_consume_model(move model)
+        DaemonRpc.close(move conn)
+    }
+}
+
+test "host_model_refresh_then_two_batches" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, FakeDaemonRpcOk, FakeHostModel } {
+        std.sys.Env.Test.set("XDG_RUNTIME_DIR", "/run/user/1000")
+        let mgr = JobManager.new(true, "/home/user")
+        let conn = DaemonConn.new()
+        let model = ModelConn.new()
+        model.script = 13u64
+        let out = run_host_model_task(mut mgr, mut conn, mut model, "Press a and b", false, "", false)
+        assert out.state == "done"
+        assert out.steps_done == 2u64
+        assert model.submit_calls == 4u64
+        assert model.prepare_calls == 4u64
+        assert conn.next_id == 4
+        host_consume_model(move model)
+        DaemonRpc.close(move conn)
+    }
+}
+
+test "host_model_partial_failure_keeps_prefix_and_stops" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, FakeDaemonRpcPartialInput, FakeHostModel } {
+        std.sys.Env.Test.set("XDG_RUNTIME_DIR", "/run/user/1000")
+        let mgr = JobManager.new(true, "/home/user")
+        let conn = DaemonConn.new()
+        let model = ModelConn.new()
+        model.script = 14u64
+        let out = run_host_model_task(mut mgr, mut conn, mut model, "Press a then b", false, "", false)
+        assert out.state == "error"
+        assert out.steps_done == 1u64
+        assert model.submit_calls == 1u64
+        assert model.prepare_calls == 2u64
+        assert model.last_results.contains("\"step_index\":1")
+        assert model.last_results.contains("\"step_index\":2")
+        assert model.last_results.contains("\"result\":\"Done.\"")
+        assert model.last_results.contains("Failed: Unconfirmed.")
+        host_consume_model(move model)
+        DaemonRpc.close(move conn)
+    }
+}
+
+test "host_model_final_feedback_error_preserves_input_warning" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, FakeDaemonRpcPartialInput, FakeHostModel } {
+        std.sys.Env.Test.set("XDG_RUNTIME_DIR", "/run/user/1000")
+        let mgr = JobManager.new(true, "/home/user")
+        let conn = DaemonConn.new()
+        let model = ModelConn.new()
+        model.script = 14u64
+        model.final_prepare_error = 1u64
+        let out = run_host_model_task(mut mgr, mut conn, mut model, "Press a then b", false, "", false)
+        assert out.state == "error"
+        assert out.text.contains("Unconfirmed. Some actions may have run.")
+        assert out.text.contains("Final model feedback could not be processed")
+        assert out.steps_done == 1u64
+        assert model.submit_calls == 1u64
+        assert model.prepare_calls == 2u64
+        assert model.kill_calls == 1u64
+        assert model.last_results.contains("Failed: Unconfirmed.")
+        assert conn.session_stop_calls == 1u64
+        host_consume_model(move model)
+        DaemonRpc.close(move conn)
+    }
+}
+
+test "host_model_final_feedback_error_preserves_cancellation" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, FakeDaemonRpcPartialInput, FakeHostModel } {
+        std.sys.Env.Test.set("XDG_RUNTIME_DIR", "/run/user/1000")
+        let mgr = JobManager.new(true, "/home/user")
+        let conn = DaemonConn.new()
+        let model = ModelConn.new()
+        model.script = 14u64
+        model.final_prepare_error = 2u64
+        let out = run_host_model_task(mut mgr, mut conn, mut model, "Press a then b", false, "", false)
+        assert out.state == "cancelled"
+        assert out.text.contains("Unconfirmed. Some actions may have run.")
+        assert out.text.contains("cancelled")
+        assert out.text.contains("Final model feedback")
+        assert out.steps_done == 1u64
+        assert model.submit_calls == 1u64
+        assert model.prepare_calls == 2u64
+        assert model.kill_calls == 1u64
+        assert model.last_results.contains("Failed: Unconfirmed.")
+        assert conn.session_stop_calls == 1u64
+        host_consume_model(move model)
+        DaemonRpc.close(move conn)
+    }
+}
+
+test "host_model_final_feedback_error_preserves_decline" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, FakeDaemonRpcDeny, FakeHostModel } {
+        std.sys.Env.Test.set("XDG_RUNTIME_DIR", "/run/user/1000")
+        let mgr = JobManager.new(true, "/home/user")
+        let conn = DaemonConn.new()
+        let model = ModelConn.new()
+        model.script = 2u64
+        model.final_prepare_error = 3u64
+        let out = run_host_model_task(mut mgr, mut conn, mut model, "Press delete", false, "", false)
+        assert out.state == "stopped"
+        assert out.text.contains("request was declined")
+        assert out.text.contains("Final model feedback could not be processed")
+        assert out.steps_done == 0u64
+        assert model.submit_calls == 1u64
+        assert model.prepare_calls == 2u64
+        assert model.kill_calls == 1u64
+        assert conn.session_stop_calls == 1u64
+        host_consume_model(move model)
+        DaemonRpc.close(move conn)
+    }
+}
+
+test "host_model_decline_then_final_feedback_cancelled_stays_stopped" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, FakeDaemonRpcDeny, FakeHostModel } {
+        std.sys.Env.Test.set("XDG_RUNTIME_DIR", "/run/user/1000")
+        let mgr = JobManager.new(true, "/home/user")
+        let conn = DaemonConn.new()
+        let model = ModelConn.new()
+        model.script = 2u64
+        model.final_prepare_error = 2u64
+        let out = run_host_model_task(mut mgr, mut conn, mut model, "Press delete", false, "", false)
+        assert out.state == "stopped"
+        assert out.text.contains("request was declined")
+        assert out.text.contains("cancelled")
+        assert out.text.contains("Final model feedback")
+        assert out.steps_done == 0u64
+        assert model.submit_calls == 1u64
+        assert model.prepare_calls == 2u64
+        assert model.kill_calls == 1u64
+        assert conn.session_stop_calls == 1u64
+        host_consume_model(move model)
+        DaemonRpc.close(move conn)
+    }
+}
+
+test "host_model_changed_then_final_feedback_cancelled_becomes_cancelled" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, FakeDaemonRpcChanged, FakeHostModel } {
+        std.sys.Env.Test.set("XDG_RUNTIME_DIR", "/run/user/1000")
+        let mgr = JobManager.new(true, "/home/user")
+        let conn = DaemonConn.new()
+        let model = ModelConn.new()
+        model.script = 2u64
+        model.final_prepare_error = 2u64
+        let out = run_host_model_task(mut mgr, mut conn, mut model, "Press delete", false, "", false)
+        assert out.state == "cancelled"
+        assert out.text.contains("Target changed")
+        assert out.text.contains("cancelled")
+        assert out.text.contains("Final model feedback")
+        assert out.steps_done == 0u64
+        assert model.submit_calls == 1u64
+        assert model.prepare_calls == 2u64
+        assert model.kill_calls == 1u64
+        assert conn.session_stop_calls == 1u64
+        host_consume_model(move model)
+        DaemonRpc.close(move conn)
+    }
+}
+
+test "host_model_rejects_index_two_across_batches_before_input" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, FakeDaemonRpcOk, FakeHostModel } {
+        std.sys.Env.Test.set("XDG_RUNTIME_DIR", "/run/user/1000")
+        let mgr = JobManager.new(true, "/home/user")
+        let conn = DaemonConn.new()
+        let model = ModelConn.new()
+        model.script = 15u64
+        let out = run_host_model_task(mut mgr, mut conn, mut model, "Press a then b", false, "", false)
+        assert out.state == "stopped"
+        assert out.steps_done == 1u64
+        assert model.submit_calls == 2u64
+        assert conn.next_id == 3
+        host_consume_model(move model)
+        DaemonRpc.close(move conn)
+    }
+}
+
+test "host_model_rejects_index_gap_within_batch" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, FakeDaemonRpcOk, FakeHostModel } {
+        std.sys.Env.Test.set("XDG_RUNTIME_DIR", "/run/user/1000")
+        let mgr = JobManager.new(true, "/home/user")
+        let conn = DaemonConn.new()
+        let model = ModelConn.new()
+        model.script = 12u64
+        let out = run_host_model_task(mut mgr, mut conn, mut model, "Press a and c", false, "", false)
+        assert out.state == "stopped"
+        assert out.steps_done == 0u64
+        assert model.submit_calls == 1u64
+        assert conn.next_id == 2
+        host_consume_model(move model)
+        DaemonRpc.close(move conn)
+    }
+}
+
+test "host_model_deny_never_executes" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, FakeDaemonRpcDeny, FakeHostModel } {
+        std.sys.Env.Test.set("XDG_RUNTIME_DIR", "/run/user/1000")
+        let mgr = JobManager.new(true, "/home/user")
+        let conn = DaemonConn.new()
+        let model = ModelConn.new()
+        model.script = 2u64
+        let out = run_host_model_task(mut mgr, mut conn, mut model, "Press delete", false, "", false)
+        assert out.state == "stopped"
+        assert out.steps_done == 0u64
+        assert model.submit_calls == 1
+        assert model.prepare_calls == 2
+        assert model.last_results.contains("user declined")
+        assert !model.last_results.contains("\"result\":\"Done.\"")
+        host_consume_model(move model)
+        DaemonRpc.close(move conn)
+    }
+}
+
+test "host_model_blocked_never_executes" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, FakeDaemonRpcOk, FakeHostModel } {
+        std.sys.Env.Test.set("XDG_RUNTIME_DIR", "/run/user/1000")
+        let mgr = JobManager.new(true, "/home/user")
+        let conn = DaemonConn.new()
+        let model = ModelConn.new()
+        model.script = 3u64
+        let out = run_host_model_task(mut mgr, mut conn, mut model, "rm -rf", false, "", false)
+        assert out.state == "stopped"
+        assert out.text.contains("Blocked by the hard guard")
+        assert out.steps_done == 0u64
+        assert model.prepare_calls == 1u64
+        host_consume_model(move model)
+        DaemonRpc.close(move conn)
+    }
+}
+
+test "host_model_cancel_before_execution" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, FakeDaemonRpcOk, FakeHostModel } {
+        std.sys.Env.Test.set("XDG_RUNTIME_DIR", "/run/user/1000")
+        let mgr = JobManager.new(true, "/home/user")
+        mgr.cancel_requested = true
+        let conn = DaemonConn.new()
+        let model = ModelConn.new()
+        model.script = 1u64
+        let out = run_host_model_task(mut mgr, mut conn, mut model, "Press a", false, "", false)
+        assert out.state == "cancelled"
+        assert out.steps_done == 0u64
+        assert model.prepare_calls == 0u64
+        assert model.kill_calls == 1u64
+        host_consume_model(move model)
+        DaemonRpc.close(move conn)
+    }
+}
+
+test "host_model_capture_error_fails_closed" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, FakeDaemonRpcNoShot, FakeHostModel } {
+        std.sys.Env.Test.set("XDG_RUNTIME_DIR", "/run/user/1000")
+        let mgr = JobManager.new(true, "/home/user")
+        let conn = DaemonConn.new()
+        let model = ModelConn.new()
+        model.script = 1u64
+        let out = run_host_model_task(mut mgr, mut conn, mut model, "Press a", false, "", false)
+        assert out.state == "error"
+        assert out.text.contains("Screenshot failed")
+        assert out.steps_done == 0u64
+        assert model.prepare_calls == 0u64
+        host_consume_model(move model)
+        DaemonRpc.close(move conn)
+    }
+}
+
+test "host_false_delivery" {
+    provide { std.sys.SystemFs, FakeDaemonRpcOk } {
+        let c = DaemonConn.new()
+        assert execute_run(mut c, r#"[["input.text",{"text":"a"}]]"#, false) == .Unconfirmed
+        DaemonRpc.close(move c)
+    }
+}
+
+test "host_large_reply" {
+    let data = "x"
+    for i in 0u64..20u64 { data = "$data$data" }
+    assert host_rpc_parse_reply("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"data\":\"$data\"}}",1) is .Ok(_)
+}
+
+test "host_no_fake_control" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, DaemonRpc.Unconnected } {
+        let mgr = JobManager.new()
+        assert mgr.kill().is_error
+        assert !mgr.killed
+    }
+}
+
+test "host_async_rejected_before_input" {
+    provide { bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.os.Libc, FakeDaemonRpcOk, HostModel.Unavailable } {
+        std.sys.Env.Test.set("XDG_RUNTIME_DIR", "/run/user/1000")
+        let mgr = JobManager.new()
+        for task in ["scroll down", "describe the desktop"] {
+            let result = mgr.run_task(TaskRequest { task: task.clone(), wait: false })
+            assert result.is_error && result.json.contains("Background jobs are unavailable")
+        }
+    }
+}
+
+test "host_denied_core_instant" {
+    provide { bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.os.Libc, FakeDaemonRpcDeny, HostModel.Unavailable } {
+        std.sys.Env.Test.set("XDG_RUNTIME_DIR", "/run/user/1000")
+        let mgr = JobManager.new(true)
+        let res = mgr.run_task(TaskRequest { task: "press delete" })
+        assert res.is_error && res.json.contains("declined") && !res.json.contains("Done.")
+    }
+}
+
+priv fn check_host_script(script: u64, expected: str) needs { std.sys.Env, std.sys.Process, DaemonRpc, HostModel } {
+        let mgr = JobManager.new(true)
+        let conn = DaemonConn.new()
+        let model = ModelConn.new()
+        model.script = script
+        let out = run_host_model_task(mut mgr, mut conn, mut model, "test", false, "", false)
+        if script == 4 || script == 7 || script == 8 { assert conn.next_id == 2 }
+        assert out.state == expected
+        if expected == "done" { assert out.steps_done == 1 }
+        if script == 9 { assert out.text == "Done." && model.prepare_calls == 2 }
+        if script == 5 {
+            assert model.last_results.contains("Failed: Unconfirmed.")
+            assert !model.last_results.contains("Done.")
+            assert model.submit_calls == 1
+        }
+        host_consume_model(move model)
+        DaemonRpc.close(move conn)
+}
+
+test "host_prompt_context" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, FakeDaemonRpcOk, FakeHostModel } {
+        std.sys.Env.Test.set("XDG_RUNTIME_DIR", "/run/user/1000")
+        check_host_script(2, "done")
+    }
+}
+
+test "host_hold_boundary" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, FakeDaemonRpcOk, FakeHostModel } {
+        std.sys.Env.Test.set("XDG_RUNTIME_DIR", "/run/user/1000")
+        check_host_script(4, "stopped")
+    }
+}
+
+test "host_partial_failure" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, FakeDaemonRpcOk, FakeHostModel } {
+        std.sys.Env.Test.set("XDG_RUNTIME_DIR", "/run/user/1000")
+        check_host_script(5, "error")
+    }
+}
+
+test "host_control_acknowledgements" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, FakeDaemonRpcOk } {
+        std.sys.Env.Test.set("XDG_RUNTIME_DIR", "/run/user/1000")
+        let mgr = JobManager.new()
+        assert mgr.daemon_status().json.contains("idle")
+        assert mgr.cancel(.None).is_error
+        mgr.active_id = .Some("job-2")
+        assert mgr.cancel(.Some("job-1")).is_error
+        assert !mgr.cancel_requested
+        let ack = mgr.cancel(.Some("job-2"))
+        assert !ack.is_error && ack.json.contains("stopped")
+        assert mgr.cancel_requested
+        assert !mgr.kill().is_error && mgr.killed
+    }
+}
+
+test "host_cancel_requires_daemon_ack" {
+    provide { std.sys.SystemFs, FakeDaemonRpcFailInput } {
+        let c = DaemonConn.new()
+        assert execute_run(mut c, r#"[["input.key",{"keys":"a"}]]"#, true) == .Failed
+        DaemonRpc.close(move c)
+    }
+}
+
+test "host_model_echo_redaction" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, FakeDaemonRpcOk, FakeHostModel } {
+        std.sys.Env.Test.set("XDG_RUNTIME_DIR", "/run/user/1000")
+        let mgr = JobManager.new(true)
+        let conn = DaemonConn.new()
+        let model = ModelConn.new()
+        model.script = 6
+        let out = run_host_model_task(mut mgr, mut conn, mut model, "test", false, "", false)
+        assert !out.text.contains("Zg==") && !out.text.contains("Z g") && !out.text.contains("previous-image")
+        assert out.text == "Done."
+        host_consume_model(move model)
+        DaemonRpc.close(move conn)
+    }
+}
+
+test "host_unavailable_skips_session" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, FakeDaemonRpcOk, HostModel.Unavailable } {
+        std.sys.Env.Test.set("XDG_RUNTIME_DIR", "/run/user/1000")
+        let mgr = JobManager.new(true)
+        let conn = DaemonConn.new()
+        let model = ModelConn.new()
+        let out = run_host_model_task(mut mgr, mut conn, mut model, "test", false, "", false)
+        assert out.state == "error" && conn.next_id == 1
+        host_consume_model(move model)
+        DaemonRpc.close(move conn)
+    }
+}
+
+test "host_reject_confirm_held" {
+    provide { std.sys.SystemFs, FakeDaemonRpcOk } {
+        let c = DaemonConn.new()
+        assert confirm_step(mut c, "title", "nonempty", "", "") == .Unavailable
+        assert confirm_step(mut c, "title", "malformed", "", "") == .Unavailable
+        DaemonRpc.close(move c)
+    }
+}
+
+test "host_wait_preflight" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, FakeDaemonRpcOk, FakeHostModel } {
+        std.sys.Env.Test.set("XDG_RUNTIME_DIR", "/run/user/1000")
+        check_host_script(7, "stopped")
+    }
+}
+
+test "host_descriptor_preflight" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, FakeDaemonRpcOk, FakeHostModel } {
+        std.sys.Env.Test.set("XDG_RUNTIME_DIR", "/run/user/1000")
+        check_host_script(8, "stopped")
+    }
+}
+
+test "host_voice_fixed_error" {
+    provide { std.sys.Env.Test } {
+        let msg = job_error_text(r#"{"error":"private-synthetic\u001b[31m\n\r"}"#)
+        assert msg == "Task failed."
+    }
+}
+
+test "host_invalid_late_params" {
+    provide { std.sys.SystemFs, FakeDaemonRpcOk } {
+        let c = DaemonConn.new()
+        assert execute_run(mut c, r#"[["input.key",{"keys":"a"}],["input.pointer",{"action":"click","x":1,"y":1,"count":0}]]"#, false) == .BadPlan
+        assert execute_run(mut c, r#"[["input.key",{"keys":"a","unknown":true}]]"#, false) == .BadPlan
+        assert c.next_id == 1
+        DaemonRpc.close(move c)
+    }
+}
+
+test "host_old_screenshot_not_returned" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, FakeDaemonRpcOk, FakeHostModel } {
+        std.sys.Env.Test.set("XDG_RUNTIME_DIR", "/run/user/1000")
+        check_host_script(9, "done")
+    }
+}
+
+test "host_input_only_positive_dimensions" {
+    assert !start_info_valid(r#"{"width":0,"height":0,"monitors":[],"token_used":false,"clipboard":false,"portal_ms":10,"start_ms":5}"#, false)
+    assert start_info_valid(FAKE_START_INFO_INPUT, false)
+}
+
+test "host_input_method_acknowledgements" {
+    for method in ["input.key","input.pointer","input.text","input.release"] {
+        assert !input_confirmed(method, r#"{"state":"killed"}"#)
+        assert !input_confirmed(method, r#"{"input_ms":-1}"#)
+        assert !input_confirmed(method, r#"{"input_ms":"1"}"#)
+        assert !input_confirmed(method, r#"{"input_ms":0,"state":"killed"}"#)
+        assert !input_confirmed(method, r#"{"input_ms":0,"held":["shift"]}"#)
+    }
+    assert input_confirmed("input.key", r#"{"input_ms":0}"#)
+    assert input_confirmed("input.pointer", r#"{"input_ms":12}"#)
+    assert !input_confirmed("input.key", r#"{"input_ms":0,"released":true}"#)
+    assert !input_confirmed("input.release", r#"{"input_ms":0}"#)
+    assert input_confirmed("input.release", r#"{"released":false,"input_ms":0}"#)
+    assert !input_confirmed("input.text", r#"{"input_ms":0,"delivered":true}"#)
+    assert input_confirmed("input.text", r#"{"input_ms":0,"delivered":true,"clipboard_lost":false}"#)
+}
+
+test "host_rpc_malformed_error_is_bad_reply" {
+    for err in ["null","{}",r#"{"message":"x"}"#,r#"{"code":"1","message":"x"}"#,r#"{"code":1.5,"message":"x"}"#,r#"{"code":1}"#,r#"{"code":1,"message":false}"#] {
+        assert host_rpc_parse_reply("{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":$err}", 1) == .Err(.BadReply)
+    }
+}
+
+
+test "host_local_failure_after_confirmed_descriptor_is_partial" {
+    provide { std.sys.SystemFs, FakeDaemonRpcPartialInput } {
+        let c = DaemonConn.new()
+        assert execute_run(mut c, r#"[["input.release",{}]]"#, false) == .Failed
+        assert execute_run(mut c, r#"[["input.key",{"keys":"a"}],["input.release",{}]]"#, false) == .Unconfirmed
+        DaemonRpc.close(move c)
+    }
+}

@@ -33,7 +33,6 @@ test "confirm_allow_represses_only_when_unchanged" {
     let k = KillLatch.new()
     let before: Vec<u8> = [1u8, 2u8, 3u8, 4u8]
     let after: Vec<Vec<u8>> = [[1u8, 2u8, 3u8, 4u8]]
-    let empty: Vec<Vec<u8>> = []
     let res = confirm_execute_policy(
         mut h, k, 1u64,
         before.view_of(), before.view_of(), .Allowed, false,
@@ -52,7 +51,7 @@ test "confirm_allow_represses_only_when_unchanged" {
     let res2 = confirm_execute_policy(
         mut h2, k2, 1u64,
         before.view_of(), before.view_of(), .Allowed, false,
-        after2.view_of(), empty.view_of(), 9000u64,
+        after2.view_of(), after2.view_of(), 9000u64,
     )?
     assert res2.allowed
     assert res2.changed
@@ -70,7 +69,7 @@ test "confirm_allow_without_real_snapshots_fails_closed" {
         before.view_of(), before.view_of(), .Allowed, false,
         empty.view_of(), empty.view_of(), 9000u64,
     )?
-    assert res.allowed
+    assert !res.allowed
     assert res.changed
     assert holding_is_empty(h)
 }
@@ -158,7 +157,7 @@ test "confirm_both_empty_snapshots_fail_closed" {
         before.view_of(), before.view_of(), .Allowed, false,
         attempts.view_of(), attempts.view_of(), 9000u64,
     )?
-    assert res.allowed
+    assert !res.allowed
     assert res.changed
     assert res.resnapshots_taken == 0u64
     assert holding_is_empty(h)
@@ -177,7 +176,7 @@ test "confirm_missing_before_patch_fails_closed" {
         empty.view_of(), before_to.view_of(), .Allowed, false,
         after_at.view_of(), after_to.view_of(), 9000u64,
     )?
-    assert res.allowed
+    assert !res.allowed
     assert res.changed
     assert holding_is_empty(h)
 }
@@ -194,7 +193,7 @@ test "confirm_missing_after_patch_fails_closed" {
         before.view_of(), before.view_of(), .Allowed, false,
         after_empty.view_of(), after_full.view_of(), 9000u64,
     )?
-    assert res.allowed
+    assert !res.allowed
     assert res.changed
     assert holding_is_empty(h)
 
@@ -207,7 +206,7 @@ test "confirm_missing_after_patch_fails_closed" {
         before.view_of(), before.view_of(), .Allowed, false,
         after_full.view_of(), after_none.view_of(), 9000u64,
     )?
-    assert res2.allowed
+    assert !res2.allowed
     assert res2.changed
     assert holding_is_empty(h2)
 }
@@ -295,7 +294,7 @@ test "confirm_non_drag_optional_to_restores_and_missing_to_fails_closed" {
         before_at.view_of(), empty_patch.view_of(), .Allowed, false,
         after_at_empty.view_of(), empty_attempts.view_of(), 9000u64,
     )?
-    assert res2.allowed
+    assert !res2.allowed
     assert res2.changed
     assert holding_is_empty(h2)
 
@@ -306,7 +305,7 @@ test "confirm_non_drag_optional_to_restores_and_missing_to_fails_closed" {
         before_at.view_of(), empty_patch.view_of(), .Allowed, false,
         empty_attempts.view_of(), empty_attempts.view_of(), 9000u64,
     )?
-    assert res2b.allowed
+    assert !res2b.allowed
     assert res2b.changed
     assert res2b.resnapshots_taken == 0u64
     assert holding_is_empty(h2b)
@@ -320,7 +319,7 @@ test "confirm_non_drag_optional_to_restores_and_missing_to_fails_closed" {
         before_at.view_of(), empty_patch.view_of(), .Allowed, false,
         after_at.view_of(), after_to.view_of(), 9000u64,
     )?
-    assert res3.allowed
+    assert !res3.allowed
     assert res3.changed
     assert res3.resnapshots_taken == 0u64
     assert holding_is_empty(h3)

@@ -13,6 +13,14 @@ priv fn print_usage() -> bool needs { std.sys.Stdio } {
     written is .Ok
 }
 
+priv fn orb_arg_position(args: [str]) -> Option<(i32,i32)> {
+    if args.len() < 3 { return .None }
+    let x = (try std.num.parse_i64(args[1])).ok()?
+    let y = (try std.num.parse_i64(args[2])).ok()?
+    if x < -32768 || x > 32767 || y < -32768 || y > 32767 { return .None }
+    .Some((x.to_i32(),y.to_i32()))
+}
+
 pub fn main() -> u8 needs {
     std.sys.Stdio,
     std.sys.Env,
@@ -30,15 +38,15 @@ pub fn main() -> u8 needs {
         return if written is .Ok { 0u8 } else { 1u8 }
     }
 
-    provide { DesktopShim } {
+    provide { DesktopShim, DesktopIO.Live } {
         provide { DesktopBackend.Live } {
             if mode == "orb" {
-                return run_orb_subprocess()
+                return provide { OrbHostIO.Live } { run_orb_subprocess(orb_arg_position(args.view_of())) }
             }
             if mode == "daemon" {
                 let runtime_dir = std.sys.Env.var_non_empty("XDG_RUNTIME_DIR") ?? "/tmp"
                 let home = std.sys.Env.var_non_empty("HOME") ?? "/tmp"
-                return run_daemon_server(runtime_dir, home)
+                return run_daemon_server(runtime_dir, home, std.sys.Env.var_non_empty("XDG_STATE_HOME") ?? "$home/.local/state")
             }
         }
     }

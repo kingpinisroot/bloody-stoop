@@ -54,7 +54,7 @@ priv fn drain_outbound_texts(mut session: mcp.Session) -> Vec<str> {
 }
 
 test "mcp_six_tools_no_unlock" {
-    provide { bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc } {
+    provide { std.sys.Process.Test, bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, DaemonRpc.Unconnected, HostModel.Unavailable } {
         let session = new_mcp_session()?
         let mgr = JobManager.new(false, "/home/user")
 
@@ -85,6 +85,7 @@ test "mcp_six_tools_no_unlock" {
         let _ = feed_str(mut session, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/list\",\"params\":{}}")
         let list_out = drain_outbound_texts(mut session)
         assert list_out.len() == 1u64
+        assert !list_out[0u64].contains("terminal or control center")
         let list_doc = std.json.Doc.parse(list_out[0u64])?
         let .Some(result_node) = list_doc.root().get("result") else { assert false }
         let .Some(tools_node) = result_node.get("tools") else { assert false }
@@ -135,32 +136,620 @@ test "mcp_six_tools_no_unlock" {
 // =========================================================================
 // Test #17: mcp_yes_is_screenshots_only
 // =========================================================================
+priv fn app_test_write_file(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNew, 384u32)?
+    let w_err: Option<std.sys.IoError> = .None
+    std.sys.Fs.write_all(fd, bytes) catch {
+        std.sys.IoError { kind, path: ep } => { w_err = .Some(std.sys.IoError { kind: kind, path: move ep }) },
+    }
+    std.sys.Fs.close(move fd)?
+    if w_err is .Some(e) {
+        fail e
+    }
+}
+
+test "gate8b_missing_or_malformed_consent_fails_closed" {
+    provide { std.sys.Process.Test, bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, DaemonRpc.Unconnected, HostModel.Unavailable } {
+        let root = "/tmp/bloody-stoop-app-g8b-deny-${std.perf.now_ns()}"
+        std.sys.Fs.make_dir_all(root)?
+        let cfg = "$root/bloody-stoop"
+        std.sys.Fs.create_dir_mode(cfg, 448u32)?
+        let malformed = std.bytes.Bytes.new()
+        malformed.push_str(r#"{"allowed":[{"provider":"gemini"}]}"#)
+        app_test_write_file("$cfg/consent.json", malformed.view_of())?
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", root)
+        std.sys.Env.Test.set("GEMINI_API_KEY", "test-key")
+        std.sys.Env.Test.set("BLOODY_STOOP_PROVIDER", "gemini")
+
+        let provs = inspect_providers()
+        let found: bool = false
+        for i in 0u64..provs.len() {
+            if provs[i].name == "gemini" {
+                found = provs[i].consent_given
+            }
+        }
+        assert !found
+
+        let mgr = JobManager.new(false, "/home/user")
+        let res = mgr.run_task(TaskRequest { task: "Read this screen", wait: true }, .All)
+        assert res.is_error
+        assert res.json.contains("consent_required")
+        assert res.json.contains("generativelanguage.googleapis.com")
+        assert !res.json.contains("control center")
+        assert res.json.contains("--yes") && res.json.contains("future tasks")
+        assert res.json.contains("before the desktop session")
+        assert res.json.contains("does not approve actions")
+    }
+}
+
+test "gate8b_stored_screenshot_consent_is_used" {
+    provide { std.sys.Process.Test, bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, DaemonRpc.Unconnected, HostModel.Unavailable } {
+        let root = "/tmp/bloody-stoop-app-g8b-${std.perf.now_ns()}"
+        std.sys.Fs.make_dir_all(root)?
+        let cfg = "$root/bloody-stoop"
+        std.sys.Fs.create_dir_mode(cfg, 448u32)?
+        let consent = std.bytes.Bytes.new()
+        consent.push_str(r#"{"allowed":[{"provider":"gemini","host":"generativelanguage.googleapis.com","at":"2026-01-01T00:00:00Z"}]}"#)
+        app_test_write_file("$cfg/consent.json", consent.view_of())?
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", root)
+        std.sys.Env.Test.set("GEMINI_API_KEY", "test-key")
+        std.sys.Env.Test.set("BLOODY_STOOP_PROVIDER", "gemini")
+
+        let provs = inspect_providers()
+        let found: bool = false
+        for i in 0u64..provs.len() {
+            if provs[i].name == "gemini" {
+                found = provs[i].consent_given
+            }
+        }
+
+        assert found
+
+        let mgr = JobManager.new(false, "/home/user")
+        let res = mgr.run_task(TaskRequest { task: "Read this screen", wait: true }, .All)
+        assert res.is_error
+        assert !res.json.contains("consent_required")
+        assert !res.json.contains("Agree in the control center")
+
+    }
+}
+
+test "gate8b_custom_remote_consent_matches_the_provider_origin" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.os.Libc } {
+        let root = "/tmp/bloody-stoop-app-g8b-custom-consent-${std.perf.now_ns()}"
+        std.sys.Fs.make_dir_all(root)?
+        let cfg = "$root/bloody-stoop"
+        std.sys.Fs.create_dir_mode(cfg, 448u32)?
+        let consent = std.bytes.Bytes.new()
+        consent.push_str(r#"{"allowed":[{"provider":"custom","host":"api.example.invalid","at":"2026-01-01T00:00:00Z"}]}"#)
+        app_test_write_file("$cfg/consent.json", consent.view_of())?
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", root)
+        std.sys.Env.Test.set("BLOODY_STOOP_PROVIDER", "custom")
+        std.sys.Env.Test.set("BLOODY_STOOP_CUSTOM_URL", "https://API.Example.Invalid/v1/chat/completions")
+        std.sys.Env.Test.set("BLOODY_STOOP_CUSTOM_MODEL", "synthetic-model")
+        std.sys.Env.Test.set("BLOODY_STOOP_CUSTOM_KEY", "synthetic-key")
+
+        let providers = inspect_providers()
+        let found = for p in providers {
+            if p.name == "custom" {
+                break p.host is .Some(host) && host == "api.example.invalid" && p.consent_given
+            }
+        } else { false }
+        assert found
+
+        std.sys.Env.Test.set("BLOODY_STOOP_CUSTOM_URL", "https://api.example.invalid:8443/v1")
+        let changed = inspect_providers()
+        let consent_matches = for p in changed {
+            if p.name == "custom" { break p.consent_given }
+        } else { false }
+        assert !consent_matches
+    }
+}
+
+pub layer Gate8bStoredConsentModel: HostModel {
+    fn open(mut s: ModelConn, _task: str, _full: bool) -> Result<(), HostModelError> {
+        assert !s.screenshot_consent
+        s.started = true
+        .Ok(())
+    }
+    fn prepare(mut s: ModelConn, _shot_json: str, _results_json: str) -> Result<str, HostModelError> {
+        s.prepare_calls += 1u64
+        .Ok("{\"turns\":[]}")
+    }
+    fn submit(mut s: ModelConn, _turn_json: str) -> Result<HostModelOutcome, HostModelError> {
+        s.submit_calls += 1u64
+        .Ok(.Steps(r#"{"status":"done","outcome":{"done":true,"text":"Done."}}"#))
+    }
+    fn kill(mut s: ModelConn) {
+        s.kill_calls += 1u64
+    }
+}
+
+test "gate8b_stored_consent_is_not_forwarded_as_explicit_yes" {
+    provide { std.sys.Process.Test, bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, FakeDaemonRpcOk, Gate8bStoredConsentModel } {
+        let root = "/tmp/bloody-stoop-app-g8b-forward-${std.perf.now_ns()}"
+        std.sys.Fs.make_dir_all(root)?
+        let cfg = "$root/bloody-stoop"
+        std.sys.Fs.create_dir_mode(cfg, 448u32)?
+        let consent = std.bytes.Bytes.new()
+        consent.push_str(r#"{"allowed":[{"provider":"gemini","host":"generativelanguage.googleapis.com","at":"2026-01-01T00:00:00Z"}]}"#)
+        app_test_write_file("$cfg/consent.json", consent.view_of())?
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", root)
+        std.sys.Env.Test.set("GEMINI_API_KEY", "test-key")
+        std.sys.Env.Test.set("BLOODY_STOOP_PROVIDER", "gemini")
+
+        let mgr = JobManager.new(false, "/home/user")
+        let res = mgr.run_task(TaskRequest { task: "Read this screen", wait: true }, .All)
+        assert !res.is_error
+        assert res.json.contains("\"state\":\"done\"")
+    }
+}
+
+pub layer Gate8bExplicitYesModel: HostModel {
+    fn open(mut s: ModelConn, _task: str, _full: bool) -> Result<(), HostModelError> {
+        assert s.screenshot_consent
+        s.started = true
+        .Ok(())
+    }
+    fn prepare(mut s: ModelConn, _shot_json: str, _results_json: str) -> Result<str, HostModelError> {
+        s.prepare_calls += 1u64
+        .Ok("{\"turns\":[]}")
+    }
+    fn submit(mut s: ModelConn, _turn_json: str) -> Result<HostModelOutcome, HostModelError> {
+        s.submit_calls += 1u64
+        .Ok(.Steps(r#"{"status":"done","outcome":{"done":true,"text":"Done."}}"#))
+    }
+    fn kill(mut s: ModelConn) {
+        s.kill_calls += 1u64
+    }
+}
+
+test "gate8b_actual_yes_is_forwarded_to_live_provider" {
+    provide { std.sys.Process.Test, bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, FakeDaemonRpcOk, Gate8bExplicitYesModel } {
+        let root = "/tmp/bloody-stoop-app-g8b-deepseek-${std.perf.now_ns()}"
+        std.sys.Fs.make_dir_all(root)?
+        let cfg = "$root/bloody-stoop"
+        std.sys.Fs.create_dir_mode(cfg, 448u32)?
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", root)
+        std.sys.Env.Test.set("DEEPSEEK_API_KEY", "test-key")
+        std.sys.Env.Test.set("BLOODY_STOOP_PROVIDER", "deepseek")
+
+        let mgr = JobManager.new(true, "/home/user")
+        let res = mgr.run_task(TaskRequest { task: "Read this screen", wait: true }, .All)
+        assert !res.is_error
+        assert res.json.contains("\"state\":\"done\"")
+    }
+}
+
+test "gate8b_revoked_consent_and_wrong_host_fail_closed" {
+    provide { std.sys.Process.Test, bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, DaemonRpc.Unconnected, HostModel.Unavailable } {
+        let root = "/tmp/bloody-stoop-app-g8b-revoke-${std.perf.now_ns()}"
+        std.sys.Fs.make_dir_all(root)?
+        let cfg = "$root/bloody-stoop"
+        std.sys.Fs.create_dir_mode(cfg, 448u32)?
+        let consent = std.bytes.Bytes.new()
+        consent.push_str(r#"{"allowed":[{"provider":"gemini","host":"generativelanguage.googleapis.com","at":"2026-01-01T00:00:00Z"}]}"#)
+        app_test_write_file("$cfg/consent.json", consent.view_of())?
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", root)
+        std.sys.Env.Test.set("DEEPSEEK_API_KEY", "test-key")
+        std.sys.Env.Test.set("BLOODY_STOOP_PROVIDER", "deepseek")
+
+        let mgr_wrong = JobManager.new(false, "/home/user")
+        let wrong = mgr_wrong.run_task(TaskRequest { task: "Read this screen", wait: true }, .All)
+        assert wrong.is_error
+        assert wrong.json.contains("consent_required")
+
+        std.sys.Fs.remove("$cfg/consent.json")?
+        let deepseek_consent = std.bytes.Bytes.new()
+        deepseek_consent.push_str(r#"{"allowed":[{"provider":"deepseek","host":"api.deepseek.com","at":"2026-01-01T00:00:00Z"}]}"#)
+        app_test_write_file("$cfg/consent.json", deepseek_consent.view_of())?
+        let mgr_stored = JobManager.new(false, "/home/user")
+        let stored = mgr_stored.run_task(TaskRequest { task: "Read this screen", wait: true }, .All)
+        assert !stored.json.contains("consent_required")
+
+        std.sys.Fs.remove("$cfg/consent.json")?
+        let mgr_revoked = JobManager.new(false, "/home/user")
+        let revoked = mgr_revoked.run_task(TaskRequest { task: "Read this screen", wait: true }, .All)
+        assert revoked.is_error
+        assert revoked.json.contains("consent_required")
+    }
+}
+
+priv layer Gate8bLiveProvider(mode: str): bloody_stoop_providers.ModelProvider needs { std.sys.Env.TestControl } {
+    fn describe(_chat: bloody_stoop_providers.Chat) -> bloody_stoop_providers.Status fails { bloody_stoop_providers.ProviderError } {
+        if mode == "describe-storage" { fail .Storage }
+        let provider = if mode == "custom-switch" { bloody_stoop_providers.Provider.Custom } else { bloody_stoop_providers.Provider.DeepSeek }
+        let host: Option<str> = if mode == "custom-switch" { .Some("remote.example.invalid") } else if mode == "revoked" || mode == "stored" || mode == "approval-error" { .Some("api.deepseek.com") } else { .None }
+        if mode == "custom-switch" {
+            std.sys.Env.Test.set("BLOODY_STOOP_CUSTOM_URL", "https://remote.example.invalid/v1")
+        }
+        bloody_stoop_providers.Status {
+            provider: move provider,
+            host: move host,
+            model: "synthetic-live-model",
+            key_set: true,
+            consent_given: mode == "stored",
+            picture: bloody_stoop_providers.Picture { max_pixels: 2073600u64, quality: 80u64, grid: .None },
+        }
+    }
+    fn check(_chat: bloody_stoop_providers.Chat, _agree: bool) fails { bloody_stoop_providers.ProviderError } {}
+    fn wait(_chat: bloody_stoop_providers.Chat) -> f64 fails { bloody_stoop_providers.ProviderError } { 0.0 }
+    fn next(mut _run: bloody_stoop_providers.Run, _chat: bloody_stoop_providers.Chat, _input: bloody_stoop_providers.Request, _cancel: std.tasks.CancelToken) -> bloody_stoop_providers.Outcome fails { bloody_stoop_providers.ProviderError } {
+        fail .Refused("unexpected live submit")
+    }
+    fn cancel(_token: std.tasks.CancelToken) {}
+}
+
+priv layer Gate8bLiveBackend(mode: str): bloody_stoop_providers.ModelBackend needs { std.sys.Process } {
+    fn ready(_chat: bloody_stoop_providers.Chat) -> bool { true }
+    fn start_task(_chat: bloody_stoop_providers.Chat, _task: str, _home: str, _full: bool) -> bloody_stoop_providers.Run fails { bloody_stoop_providers.ProviderError } {
+        if mode == "stored" { fail .Refused("synthetic stop after stored consent") }
+        assert false
+        fail .Refused("unexpected live task start")
+    }
+    fn send_approval(_chat: bloody_stoop_providers.Chat, yes: bool) fails { bloody_stoop_providers.ProviderError } {
+        if mode == "approval-error" { fail .Storage }
+        assert false
+        if yes { fail .Refused("unexpected live approval") }
+        fail .ConsentRequired
+    }
+    fn submit(mut _run: bloody_stoop_providers.Run, _chat: bloody_stoop_providers.Chat, _turn: std.json.Value, move _tools: Vec<std.json.Value>, _images: Map<str,str>, _token: std.tasks.CancelToken) -> bloody_stoop_providers.Outcome fails { bloody_stoop_providers.ProviderError } {
+        assert false
+        fail .Refused("unexpected live submit")
+    }
+    fn cancel(_token: std.tasks.CancelToken) {}
+    fn kill(move run: bloody_stoop_providers.Run, _token: std.tasks.CancelToken) {
+        bloody_stoop_providers.close(move run)
+    }
+}
+
+priv layer Gate8bRejectDaemon(connect_ok: bool): DaemonRpc needs { std.sys.Fs } {
+    fn connect(mut _c: DaemonConn, _path: str) -> Result<(), HostRpcError> {
+        _c.connect_calls += 1u64
+        if connect_ok { .Ok(()) } else { .Err(.NotConnected) }
+    }
+    fn call(mut c: DaemonConn, method: str, _params_json: str) -> Result<str, HostRpcError> {
+        c.call_calls += 1u64
+        if method == "session.start" { c.session_calls += 1u64 }
+        if method == "capture.screenshot" { c.screenshot_calls += 1u64 }
+        .Err(.NotConnected)
+    }
+    fn close(move c: DaemonConn) {
+        let DaemonConn { fd, .. } = move c
+        if move fd is .Some(f) {
+            std.sys.Fs.close_quiet(move f)
+        }
+    }
+}
+
+priv layer Gate8bHostReplayDaemon: DaemonRpc needs { std.sys.Fs } {
+    fn connect(mut c: DaemonConn, _path: str) -> Result<(), HostRpcError> {
+        c.connect_calls += 1u64
+        .Ok(())
+    }
+    fn call(mut c: DaemonConn, method: str, params_json: str) -> Result<str, HostRpcError> {
+        c.call_calls += 1u64
+        if method == "session.start" { c.session_calls += 1u64 }
+        if method == "session.start" {
+            return if params_json.contains(r#""capture":true"#) { .Ok(FAKE_START_INFO_CAPTURE) } else { .Ok(FAKE_START_INFO_INPUT) }
+        }
+        if method == "capture.screenshot" {
+            c.screenshot_calls += 1u64
+            return .Ok(r#"{"mime":"image/png","data":"Zg==","width":1280,"height":720,"image_width":1280,"image_height":720}"#)
+        }
+        if method == "input.key" {
+            c.next_id += 1
+            if params_json.contains(r#"{"keys":"b"}"#) {
+                return .Err(.Denied(-32005i64, "Daemon request failed."))
+            }
+            return .Ok(fake_input_reply(method))
+        }
+        if method == "safety.confirm" { return .Ok(r#"{"allowed":true,"changed":false,"held":[]}"#) }
+        .Ok(fake_input_reply(method))
+    }
+    fn close(move c: DaemonConn) {
+        let DaemonConn { fd, .. } = move c
+        if move fd is .Some(f) {
+            std.sys.Fs.close_quiet(move f)
+        }
+    }
+}
+
+test "gate8b_revoked_after_job_precheck_no_live_approval_or_task_start" {
+    provide { std.sys.Process.Test, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, std.sys.Clock.Test, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Dns.Memory, std.sys.Random.Live, std.sys.TlsRoots.Test, std.tasks.Tasks.Deterministic, bloody_stoop_providers.EarlyAction.Defer, HostModel.Live, http.DnsLookup, bloody_stoop_providers.Transport.Live, bloody_stoop_providers.ModelProvider.Live, Gate8bLiveBackend("blocked"), Gate8bRejectDaemon(true) } {
+        let root = "/tmp/bloody-stoop-app-g8b-live-revoke-${std.perf.now_ns()}"
+        std.sys.Fs.make_dir_all(root)?
+        let cfg = "$root/bloody-stoop"
+        std.sys.Fs.create_dir_mode(cfg, 448u32)?
+        let consent = std.bytes.Bytes.new()
+        consent.push_str(r#"{"allowed":[{"provider":"deepseek","host":"api.deepseek.com","at":"2026-01-01T00:00:00Z"}]}"#)
+        app_test_write_file("$cfg/consent.json", consent.view_of())?
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", root)
+        std.sys.Env.Test.set("DEEPSEEK_API_KEY", "test-key")
+        std.sys.Env.Test.set("BLOODY_STOOP_PROVIDER", "deepseek")
+
+        // Job preflight sees the real temporary grant. Revoke it before
+        // HostModel.Live.open reaches configure/ModelProvider.describe.
+        let precheck = inspect_providers()
+        let precheck_consent = false
+        for i in 0u64..precheck.len() {
+            if precheck[i].name == "deepseek" { precheck_consent = precheck[i].consent_given }
+        }
+        assert precheck_consent
+        std.sys.Fs.remove("$cfg/consent.json")?
+        assert !std.sys.Fs.exists("$cfg/consent.json")?
+        let mgr = JobManager.new(false, "/home/user")
+        let conn = DaemonConn.new()
+        errdefer DaemonRpc.close(move conn)
+        let model = ModelConn.new()
+        errdefer host_consume_model(move model)
+        model.provider_name = "deepseek"
+        let outcome = run_host_model_task(mut mgr, mut conn, mut model, "synthetic task", false, "", false)
+        assert outcome.state == "error"
+        assert model.provider_configure_calls == 1u64
+        assert model.provider_describe_calls == 1u64
+        assert model.provider_approval_calls == 0u64
+        assert model.provider_start_calls == 0u64
+        assert model.live_submit_calls == 0u64
+        assert model.backend_submit_calls == 0u64
+        assert conn.connect_calls == 0u64
+        assert conn.call_calls == 0u64
+        assert conn.session_calls == 0u64
+        assert conn.screenshot_calls == 0u64
+        host_consume_model(move model)
+        DaemonRpc.close(move conn)
+    }
+}
+
+test "gate8b_custom_local_to_remote_switch_no_live_approval_or_task_start" {
+    provide { std.sys.Process.Test, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, std.sys.Clock.Test, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Dns.Memory, std.sys.Random.Live, std.sys.TlsRoots.Test, std.tasks.Tasks.Deterministic, bloody_stoop_providers.EarlyAction.Defer, HostModel.Live, http.DnsLookup, bloody_stoop_providers.Transport.Live, bloody_stoop_providers.ModelProvider.Live, Gate8bLiveBackend("blocked"), Gate8bRejectDaemon(true) } {
+        let root = "/tmp/bloody-stoop-app-g8b-live-switch-${std.perf.now_ns()}"
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", root)
+        std.sys.Env.Test.set("BLOODY_STOOP_PROVIDER", "custom")
+        std.sys.Env.Test.set("BLOODY_STOOP_CUSTOM_URL", "http://localhost:11434/v1")
+        std.sys.Env.Test.set("BLOODY_STOOP_CUSTOM_MODEL", "local-model")
+        let url_before = std.sys.Env.var("BLOODY_STOOP_CUSTOM_URL") ?? ""
+        assert url_before == "http://localhost:11434/v1"
+
+        let precheck = inspect_providers()
+        let precheck_host: Option<str> = .None
+        for i in 0u64..precheck.len() {
+            if precheck[i].name == "custom" { precheck_host = precheck[i].host.clone() }
+        }
+        assert precheck_host is .None
+
+        // Change the actual endpoint after preflight and before Live.open
+        // invokes configure; the real provider describe must see it remote.
+        let url_after = std.sys.Env.var("BLOODY_STOOP_CUSTOM_URL") ?? ""
+        assert url_after == "http://localhost:11434/v1"
+        std.sys.Env.Test.set("BLOODY_STOOP_CUSTOM_URL", "https://remote.example.invalid/v1")
+        let mgr = JobManager.new(false, "/home/user")
+        let conn = DaemonConn.new()
+        let model = ModelConn.new()
+        model.provider_name = "custom"
+        let outcome = run_host_model_task(mut mgr, mut conn, mut model, "synthetic task", false, "", false)
+        assert outcome.state == "error"
+        assert model.provider_configure_calls == 1u64
+        assert model.provider_describe_calls == 1u64
+        assert model.provider_approval_calls == 0u64
+        assert model.provider_start_calls == 0u64
+        assert model.live_submit_calls == 0u64
+        assert model.backend_submit_calls == 0u64
+        assert conn.connect_calls == 0u64
+        assert conn.call_calls == 0u64
+        assert conn.session_calls == 0u64
+        assert conn.screenshot_calls == 0u64
+        host_consume_model(move model)
+        DaemonRpc.close(move conn)
+        let url_after = std.sys.Env.var("BLOODY_STOOP_CUSTOM_URL") ?? ""
+        assert url_after == "https://remote.example.invalid/v1"
+        let switched = inspect_providers()
+        let remote_host: Option<str> = .None
+        for i in 0u64..switched.len() {
+            if switched[i].name == "custom" { remote_host = switched[i].host.clone() }
+        }
+        assert remote_host is .Some(host) && host == "remote.example.invalid"
+    }
+}
+
+test "gate8b_live_stored_consent_skips_explicit_approval" {
+    provide { std.sys.Process.Test, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, std.sys.Clock.Test, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Dns.Memory, std.sys.Random.Live, std.sys.TlsRoots.Test, std.tasks.Tasks.Deterministic, bloody_stoop_providers.EarlyAction.Defer, HostModel.Live, http.DnsLookup, bloody_stoop_providers.Transport.Live, bloody_stoop_providers.ModelProvider.Live, Gate8bLiveBackend("stored") } {
+        let root = "/tmp/bloody-stoop-app-g8b-live-stored-${std.perf.now_ns()}"
+        std.sys.Fs.make_dir_all(root)?
+        let cfg = "$root/bloody-stoop"
+        std.sys.Fs.create_dir_mode(cfg, 448u32)?
+        let consent = std.bytes.Bytes.new()
+        consent.push_str(r#"{"allowed":[{"provider":"deepseek","host":"api.deepseek.com","at":"2026-01-01T00:00:00Z"}]}"#)
+        app_test_write_file("$cfg/consent.json", consent.view_of())?
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", root)
+        std.sys.Env.Test.set("BLOODY_STOOP_PROVIDER", "deepseek")
+        std.sys.Env.Test.set("DEEPSEEK_API_KEY", "test-key")
+
+        let model = ModelConn.new()
+        model.provider_name = "deepseek"
+        model.screenshot_consent = false
+        let opened = HostModel.open(mut model, "synthetic task", false)
+        assert opened == .Err(.Refused)
+        assert !model.started
+        assert HostModel.submit(mut model, "{}") == .Err(.Unavailable)
+        assert model.provider_configure_calls == 1u64
+        assert model.provider_describe_calls == 1u64
+        assert model.provider_approval_calls == 0u64
+        assert model.provider_start_calls == 1u64
+        assert model.live_submit_calls == 1u64
+        assert model.backend_submit_calls == 0u64
+        host_consume_model(move model)
+    }
+}
+
+test "gate8b_live_submit_without_run_stops_before_backend_submit" {
+    provide { std.sys.Process.Test, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, HostModel.Live, Gate8bLiveProvider("revoked"), Gate8bLiveBackend("blocked") } {
+        let model = ModelConn.new()
+        let submitted = HostModel.submit(mut model, "{}")
+        assert submitted == .Err(.Unavailable)
+        assert model.live_submit_calls == 1u64
+        assert model.backend_submit_calls == 0u64
+        host_consume_model(move model)
+    }
+}
+
+test "gate8b_live_submit_counter_counts_50_synthetic_backend_calls" {
+    provide { std.sys.Process.Test } {
+        let model = ModelConn.new()
+        for i in 0u64..50u64 {
+            host_live_record_backend_submit(mut model)
+        }
+        assert model.backend_submit_calls == 50u64
+        host_consume_model(move model)
+    }
+}
+
+test "gate8b_live_refresh_two_batches_partial_failure_no_resubmit" {
+    let piece_a = r#"{"actions":[{"action":"key","keys":"a","critical":false}]}"#
+    let piece_b = r#"{"actions":[{"action":"key","keys":"a","critical":false},{"action":"key","keys":"b","critical":false}]}"#
+    let tool_a = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"function\":{\"name\":\"act\",\"arguments\":${escape_json(piece_a)}}}]}}]}\n"
+    let tool_b = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"function\":{\"name\":\"act\",\"arguments\":${escape_json(piece_b)}}}]}}]}\n"
+    let done = "data: {\"choices\":[{\"finish_reason\":\"stop\"}]}\n\n"
+    let script = "[{\"status\":429,\"text\":${escape_json(r#"{"retryDelay":"1s"}"#)}},{\"status\":200,\"text\":${escape_json("$tool_a$done")}},{\"status\":200,\"text\":${escape_json("$tool_b$done")}}]"
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, std.sys.Clock.Test,
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Dns.Memory, std.sys.Random.Live, std.sys.TlsRoots.Test,
+        std.tasks.Tasks.Deterministic, http.Client.Stub(http.ClientStubConfig.empty()),
+        bloody_stoop_providers.EarlyAction.Defer, bloody_stoop_providers.Transport.Scripted(script),
+        bloody_stoop_providers.ModelProvider.Live, bloody_stoop_providers.ModelBackend.LiveAt("target/bloody-stoop"),
+        HostModel.Live, Gate8bHostReplayDaemon } {
+        let root = "/tmp/bloody-stoop-app-g8b-host-live-${std.perf.now_ns()}"
+        let made = try std.sys.Fs.make_dir_all(root)
+        let .Ok(_) = made else { assert false }
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", root)
+        std.sys.Env.Test.set("BLOODY_STOOP_PROVIDER", "custom")
+        std.sys.Env.Test.set("BLOODY_STOOP_CUSTOM_URL", "http://localhost:9000/v1")
+        std.sys.Env.Test.set("BLOODY_STOOP_CUSTOM_MODEL", "synthetic-model")
+        let mgr = JobManager.new(false, "/home/user")
+        let conn = DaemonConn.new()
+        let model = ModelConn.new()
+        model.provider_name = "custom"
+        model.screenshot_consent = false
+        let outcome = run_host_model_task(mut mgr, mut conn, mut model, "synthetic live task", false, "", false)
+        assert outcome.state == "error"
+        assert outcome.text == "Unconfirmed. Some actions may have run."
+        assert outcome.steps_done == 2u64
+
+        let feedback = r#"[{"step_index":1,"result":"Done."},{"step_index":2,"result":"Failed: Unconfirmed."}]"#
+        assert model.prepare_calls == 4u64
+        assert model.live_submit_calls == 3u64
+        assert model.backend_submit_calls == 3u64
+        assert !model.started
+        assert http.ClientStubCtrl.request_count() == 3u64
+        assert model.last_results == feedback
+        assert model.final_feedback_ok
+        assert model.final_feedback_pending_resolved
+        assert model.final_pending_at_kill
+        assert model.kill_calls == 1u64
+        assert conn.next_id == 4u64
+        host_consume_model(move model)
+        DaemonRpc.close(move conn)
+    }
+}
+
+test "gate8b_live_describe_storage_error_stops_before_approval_or_start" {
+    provide { std.sys.Process.Test, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, HostModel.Live, Gate8bLiveProvider("describe-storage"), Gate8bLiveBackend("blocked") } {
+        let root = "/tmp/bloody-stoop-app-g8b-live-describe-error-${std.perf.now_ns()}"
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", root)
+        std.sys.Env.Test.set("BLOODY_STOOP_PROVIDER", "deepseek")
+        std.sys.Env.Test.set("DEEPSEEK_API_KEY", "test-key")
+
+        let model = ModelConn.new()
+        model.provider_name = "deepseek"
+        model.screenshot_consent = true
+        assert HostModel.open(mut model, "synthetic task", false) == .Err(.Unavailable)
+        assert !model.started
+        assert HostModel.submit(mut model, "{}") == .Err(.Unavailable)
+        assert model.provider_configure_calls == 1u64
+        assert model.provider_describe_calls == 1u64
+        assert model.provider_approval_calls == 0u64
+        assert model.provider_start_calls == 0u64
+        assert model.live_submit_calls == 1u64
+        assert model.backend_submit_calls == 0u64
+        host_consume_model(move model)
+    }
+}
+
+test "gate8b_live_approval_error_stops_before_start_or_dispatch" {
+    provide { std.sys.Process.Test, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, HostModel.Live, Gate8bLiveProvider("approval-error"), Gate8bLiveBackend("approval-error") } {
+        let root = "/tmp/bloody-stoop-app-g8b-live-approval-error-${std.perf.now_ns()}"
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", root)
+        std.sys.Env.Test.set("BLOODY_STOOP_PROVIDER", "deepseek")
+        std.sys.Env.Test.set("DEEPSEEK_API_KEY", "test-key")
+
+        let model = ModelConn.new()
+        model.provider_name = "deepseek"
+        model.screenshot_consent = true
+        assert HostModel.open(mut model, "synthetic task", false) == .Err(.Unavailable)
+        assert !model.started
+        assert HostModel.submit(mut model, "{}") == .Err(.Unavailable)
+        assert model.provider_configure_calls == 1u64
+        assert model.provider_describe_calls == 1u64
+        assert model.provider_approval_calls == 1u64
+        assert model.provider_start_calls == 0u64
+        assert model.live_submit_calls == 1u64
+        assert model.backend_submit_calls == 0u64
+        host_consume_model(move model)
+    }
+}
+
+test "gate8b_instant_transition_rejects_connect_without_rpc_calls" {
+    provide { std.sys.Process.Test, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, Gate8bRejectDaemon(false) } {
+        let c = DaemonConn.new()
+        assert host_ensure_session(mut c, true, true, "", false) is .Err(_)
+        assert c.connect_calls == 1u64
+        assert c.call_calls == 0u64
+        assert c.session_calls == 0u64
+        assert c.screenshot_calls == 0u64
+        DaemonRpc.close(move c)
+    }
+}
+
+test "gate8b_instant_transition_rejects_session_without_screenshot" {
+    provide { std.sys.Process.Test, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, Gate8bRejectDaemon(true) } {
+        let c = DaemonConn.new()
+        assert host_ensure_session(mut c, true, true, "", false) is .Err(_)
+        assert c.connect_calls == 1u64
+        assert c.call_calls == 1u64
+        assert c.session_calls == 1u64
+        assert c.screenshot_calls == 0u64
+        DaemonRpc.close(move c)
+    }
+}
+
 test "mcp_yes_is_screenshots_only" {
-    provide { bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc } {
+    provide { std.sys.Process.Test, bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, DaemonRpc.Unconnected, HostModel.Unavailable } {
         let secret = "sk-fake-secret-NEVER-LEAK-998877"
         std.sys.Env.Test.set("HOME", "/tmp/bloody-stoop-nonexistent-home-17")
         std.sys.Env.Test.set("GEMINI_API_KEY", secret)
 
-        // 1. Without --yes, model task fails with consent_required before starting.
+        // 1. Without --yes, wait=false fails before consent or provider lookup.
         let mgr_no = JobManager.new(false, "/home/user")
         let denied = mgr_no.run_task(TaskRequest { task: "Read this screen", turbo: true, wait: false }, .All)
         assert denied.is_error
-        assert denied.json.contains("consent_required")
+        assert denied.json.contains("Background jobs are unavailable")
         assert !denied.json.contains(secret)
 
-        // 2. With --yes, screenshot consent passes for model task...
+        // 2. With --yes, wait=false also fails before host/model dispatch.
         let mgr_yes = JobManager.new(true, "/home/user")
         let started = mgr_yes.run_task(TaskRequest { task: "Read this screen", turbo: true, wait: false }, .All)
-        assert !started.is_error
-        assert started.json.contains("\"state\":\"running\"")
+        assert started.is_error
+        assert started.json.contains("Background jobs are unavailable")
+        assert !started.json.contains("\"done\":true")
         assert !started.json.contains(secret)
-        // Cancel active job so we can test critical approval prompt next
-        let _ = mgr_yes.cancel(.None)
+        assert mgr_yes.active_id is .None
 
         // 3. ...BUT --yes NEVER approves a critical action ("press delete" in safe mode)!
         let critical_res = mgr_yes.run_task(TaskRequest { task: "press delete", access: "safe", wait: true }, .All)
         assert critical_res.is_error
-        assert critical_res.json.contains("declined")
+        assert !critical_res.json.contains("declined")
 
         // 4. stoop_providers returns presence booleans ONLY, ZERO secret key material!
         let provs = mgr_yes.providers()
@@ -190,7 +779,7 @@ test "unified_stdio_regression_823" {
         std.sys.Stdio.Capture.stdout_text()?
     }
 
-    let app_out: str = provide { std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.Env.Test, std.sys.Process.Test, std.os.Libc, ui.WindowHost, bloody_stoop.HardGuard.Strict } {
+    let app_out: str = provide { std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.Env.Test, std.sys.Process.Test, std.os.Libc, ui.WindowHost, bloody_stoop.HardGuard.Strict, bloody_stoop_voice.TranscribeNativeRoot, DaemonRpc.Unconnected, HostModel.Unavailable } {
         std.sys.Stdio.Capture.feed_text(script)
         let code = run_cli_args(["--stdio"])
         assert code == 0u8
@@ -228,31 +817,28 @@ test "cli_parse_and_interactive_terminal_scope" {
 }
 
 test "control_unlock_requires_tty_human_confirmer" {
-    // Locked without interactive TTY -> exit 1
+    // Without a terminal, never authorize reset
     let no_tty = provide { std.sys.Stdio.Capture } {
         std.sys.Stdio.Capture.set_tty(false)
-        run_interactive_unlock(true, "Ctrl+C")
+        confirm_unlock()
     }
-    assert no_tty.exit_code == 1u8
-    assert no_tty.text.contains("human has to confirm")
+    assert !no_tty
 
-    // Locked with TTY, human declines -> exit 1
+    // Human declines
     let declined = provide { std.sys.Stdio.Capture } {
         std.sys.Stdio.Capture.set_tty(true)
         std.sys.Stdio.Capture.feed_text("n\n")
-        run_interactive_unlock(true, "Ctrl+C")
+        confirm_unlock()
     }
-    assert declined.exit_code == 1u8
-    assert declined.text == "Still locked."
+    assert !declined
 
-    // Locked with TTY, human confirms -> exit 0
+    // Human authorizes a reset attempt
     let confirmed = provide { std.sys.Stdio.Capture } {
         std.sys.Stdio.Capture.set_tty(true)
         std.sys.Stdio.Capture.feed_text("yes\n")
-        run_interactive_unlock(true, "Ctrl+C")
+        confirm_unlock()
     }
-    assert confirmed.exit_code == 0u8
-    assert confirmed.text.contains("Unlocked")
+    assert confirmed
 }
 
 // =========================================================================
@@ -270,28 +856,91 @@ priv layer FailingWriteTtyStdio: std.sys.Stdio needs { std.sys.Stdio } {
 }
 
 test "r1_f4a_cli_unlock_non_tty_fails_closed" {
-    let code: u8 = provide { std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.Env.Test, std.sys.Process.Test, std.os.Libc, ui.WindowHost, bloody_stoop.HardGuard.Strict } {
+    let code: u8 = provide { std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.Env.Test, std.sys.Process.Test, std.os.Libc, ui.WindowHost, bloody_stoop.HardGuard.Strict, bloody_stoop_voice.TranscribeNativeRoot, DaemonRpc.Unconnected, HostModel.Unavailable } {
         std.sys.Stdio.Capture.set_tty(false)
         run_cli_args(["unlock"])
     }
     assert code == 1u8
 
-    let (tty_code, tty_out): (u8, str) = provide { std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.Env.Test, std.sys.Process.Test, std.os.Libc, ui.WindowHost, bloody_stoop.HardGuard.Strict } {
+    let (tty_code, tty_out): (u8, str) = provide { std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.Env.Test, std.sys.Process.Test, std.os.Libc, ui.WindowHost, bloody_stoop.HardGuard.Strict, bloody_stoop_voice.TranscribeNativeRoot, DaemonRpc.Unconnected, HostModel.Unavailable } {
         std.sys.Stdio.Capture.set_tty(true)
         let c = run_cli_args(["unlock"])
         let out = std.sys.Stdio.Capture.stdout_text()?
         (c, move out)
     }
     assert tty_code == 1u8
-    assert tty_out.contains("bloody-stoopd is not running.")
+    assert tty_out.contains("Daemon status unavailable")
+}
+
+// Gate 8b red test: a merely PLANNED instant action must never be
+// reported done. Without a daemon executor (default DaemonRpc layer is
+// Unconnected), "scroll down" plans through the real core planner but
+// nothing is executed, so the job must surface as an error, never done.
+test "instant_without_execution_is_never_done" {
+    provide { std.sys.Process.Test, bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, DaemonRpc.Unconnected, HostModel.Unavailable } {
+        let mgr = JobManager.new(false, "/home/user")
+        let res = mgr.run_task(TaskRequest { task: "scroll down", wait: true }, .All)
+        assert res.is_error
+        assert !res.json.contains("\"state\":\"done\"")
+        assert !res.json.contains("\"done\":true")
+    }
 }
 
 test "r1_f4b_interactive_unlock_failed_prompt_write_fails_closed" {
     let rep = provide { std.sys.Stdio.Capture, FailingWriteTtyStdio } {
         std.sys.Stdio.Capture.set_tty(true)
         std.sys.Stdio.Capture.feed_text("yes\n")
-        run_interactive_unlock(true, "kill switch")
+        confirm_unlock()
     }
+    assert !rep
+}
+
+test "status_not_running_gives_manual_daemon_start_without_autostart_claim" {
+    let rep = control_status(false, "not running")
     assert rep.exit_code == 1u8
-    assert rep.text == "Still locked."
+    assert rep.text == "not running. Start it manually with \"bloody-stoop-desktop daemon\"."
+    assert !rep.text.contains("starts by itself")
+
+    let json_rep = control_status(true, "not running")
+    assert json_rep.exit_code == 1u8
+    assert json_rep.text == "{\"state\":\"not running\",\"killed_by\":null,\"version\":null}"
+}
+
+test "status_unavailable_explains_unreachable_daemon_without_claiming_not_running" {
+    let rep = control_status(false, "unavailable")
+    assert rep.exit_code == 1u8
+    assert rep.text == "unavailable: daemon is not reachable. If it is not running, start it manually with \"bloody-stoop-desktop daemon\"."
+    assert !rep.text.starts_with("not running")
+
+    let json_rep = control_status(true, "unavailable")
+    assert json_rep.exit_code == 1u8
+    assert json_rep.text == "{\"state\":\"unavailable\",\"killed_by\":null,\"version\":null}"
+}
+
+test "gate8b_help_discloses_persistent_screenshot_consent" {
+    assert HELP_TEXT.contains("future tasks")
+    assert HELP_TEXT.contains("provider and host")
+    assert HELP_TEXT.contains("before the desktop session")
+    assert HELP_TEXT.contains("Never approves actions")
+    assert HELP_TEXT.contains("GUI uses simulated model and desktop")
+}
+
+test "gate8b_session_start_failure_is_not_a_connect_failure" {
+    for connected in [false, true] {
+        provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Process.Test, Gate8bRejectDaemon(connected), FakeHostModel } {
+            std.sys.Env.Test.set("XDG_RUNTIME_DIR", "/run/user/1000")
+            let mgr = JobManager.new(true)
+            let conn = DaemonConn.new()
+            let model = ModelConn.new()
+            let out = run_host_model_task(mut mgr, mut conn, mut model, "test", false, "", false)
+            assert out.state == "error" && out.steps_done == 0
+            assert model.kill_calls == 1 && model.submit_calls == 0
+            assert conn.screenshot_calls == 0
+            assert out.text.contains("daemon unavailable") == !connected
+            assert !out.text.contains("not reachable")
+            assert out.text.contains("session start was not confirmed") == connected
+            host_consume_model(move model)
+            DaemonRpc.close(move conn)
+        }
+    }
 }

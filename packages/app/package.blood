@@ -1,11 +1,16 @@
 Package {
     name: "bloody_stoop_app"
     entry: "bloody_stoop_app.main"
-    ffi: Ffi {}
+    ffi: Ffi {
+        symbols: ["bsa_connect", "bsa_now", "bsa_send", "bsa_recv"]
+        linux: Link { c_sources: ["src/host_socket.c"] }
+    }
     caps: [.Stdio, .Env, .Clock, .Fs, .Net, .Process, .Random, .Scheduler]
     deps: [
         Dep { name: "bloody_stoop", source: .Path { path: "../.." }, caps: [.Stdio] }
         Dep { name: "bloody_stoop_voice", source: .Path { path: "../voice" }, caps: [.Stdio, .Env, .Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
+        Dep { name: "bloody_stoop_providers", source: .Path { path: "../providers" }, caps: [.Stdio, .Env, .Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "bloody_stoop_gui", source: .Path { path: "../gui" }, caps: [.Stdio, .Fs, .Env], allow_ffi: true }
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
         Dep { name: "ui.app", source: .Blood, allow_ffi: true }

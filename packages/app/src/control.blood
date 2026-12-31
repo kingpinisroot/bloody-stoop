@@ -111,6 +111,80 @@ priv fn env_or_saved_nonsecret(saved: [(str, str)], name: str) -> Option<str> ne
     .None
 }
 
+@derive(std.Json)
+priv struct ConsentRecipient {
+    provider: str,
+    host: str,
+    at: str,
+}
+
+@derive(std.Json)
+priv struct ConsentStore {
+    allowed: Vec<ConsentRecipient>,
+}
+
+priv fn provider_consent_given(provider: str, host: str) -> bool needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    let dir = match try bloody_stoop_voice.bloody_stoop_config_dir() {
+        .Ok(d) => move d,
+        .Err(_) => return false,
+    }
+    let dfd_opt = match try bloody_stoop_voice.open_anchored_dir_ro(dir) {
+        .Ok(opt) => move opt,
+        .Err(_) => return false,
+    }
+    let .Some(dfd) = move dfd_opt else { return false }
+    let name = std.bytes.Bytes.new()
+    name.push_str("consent.json")
+    let pre_res = dfd.fstatat("consent.json", std.os.AT_SYMLINK_NOFOLLOW) catch {
+        std.os.Errno { .. } => {
+            dfd.close_quiet()
+            return false
+        },
+    }
+    let pre = std.sys.stat_meta(pre_res)
+    if pre.kind != .File || pre.nlink != 1u64 || (pre.mode & 4095) != 384 {
+        dfd.close_quiet()
+        return false
+    }
+    let flags = std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.o_nofollow() | std.os.O_CLOEXEC
+    let fd = match try dfd.open_at_bytes(name.view_of(), flags, 0u32) {
+        .Ok(f) => move f,
+        .Err(_) => {
+            dfd.close_quiet()
+            return false
+        },
+    }
+    dfd.close_quiet()
+    let st_res = try std.sys.Fs.stat_fd(fd)
+    let ok_stat = match st_res {
+        .Ok(st) => st.kind == .File && st.nlink == 1u64 && (st.mode & 4095) == 384,
+        .Err(_) => false,
+    }
+    if !ok_stat {
+        std.os.close_quiet(move fd)
+        return false
+    }
+    let raw_res = try std.sys.Fs.read_regular_bounded_fd(fd, 1_048_576u64)
+    std.os.close_quiet(move fd)
+    let raw = match move raw_res {
+        .Ok(b) => move b,
+        .Err(_) => return false,
+    }
+    let text = raw.to_str() catch {
+        std.Malformed { .. } => return false,
+    }
+    let store = std.json.decode<ConsentStore>(text) catch {
+        std.json.Bad { .. } => return false,
+    }
+    for i in 0u64..store.allowed.len() {
+        let item = store.allowed[i]
+        if item.provider == provider && item.host == host {
+            return true
+        }
+    }
+    false
+}
+
 // Returns provider selection & key PRESENCE booleans only — NEVER secret key values.
 pub fn inspect_providers() -> Vec<ProviderPresence> needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
     let saved = read_bloody_env_keys()
@@ -126,13 +200,22 @@ pub fn inspect_providers() -> Vec<ProviderPresence> needs { std.sys.Env, std.sys
         .None => env_or_saved_nonsecret(saved.view_of(), "STOOP_CUSTOM_URL"),
     }
     let cu_host: Option<str> = match cu_url {
-        .Some(u) => if bloody_stoop_voice.is_loopback_url(u) { .None } else { .Some("custom") },
+        .Some(u) => match try bloody_stoop_providers.custom_host(u) {
+            .Ok(host) => move host,
+            .Err(_) => .Some("custom"),
+        },
         .None => .None,
     }
+    let ds_consent = provider_consent_given("deepseek", "api.deepseek.com")
+    let gm_consent = provider_consent_given("gemini", "generativelanguage.googleapis.com")
+    let cu_consent = match cu_host {
+        .Some(host) => provider_consent_given("custom", host),
+        .None => cu_url is .Some(_),
+    }
     [
-        ProviderPresence { name: "deepseek", active: active == "deepseek", key_set: ds_key, consent_given: false, host: .Some("api.deepseek.com") },
-        ProviderPresence { name: "gemini", active: active == "gemini", key_set: gm_key, consent_given: false, host: .Some("generativelanguage.googleapis.com") },
-        ProviderPresence { name: "custom", active: active == "custom", key_set: cu_key, consent_given: false, host: move cu_host },
+        ProviderPresence { name: "deepseek", active: active == "deepseek", key_set: ds_key, consent_given: ds_consent, host: .Some("api.deepseek.com") },
+        ProviderPresence { name: "gemini", active: active == "gemini", key_set: gm_key, consent_given: gm_consent, host: .Some("generativelanguage.googleapis.com") },
+        ProviderPresence { name: "custom", active: active == "custom", key_set: cu_key, consent_given: cu_consent, host: move cu_host },
     ]
 }
 
@@ -179,9 +262,9 @@ pub fn control_status(json: bool, daemon_state: str = "not running", killed_by: 
         .Some(k) => json_q(k),
         .None => "null",
     }
-    let code: u8 = if daemon_state == "ready" || daemon_state == "busy" { 0u8 } else { 1u8 }
+    let code: u8 = if daemon_state == "ready" || daemon_state == "busy" || daemon_state == "active" || daemon_state == "idle" { 0u8 } else { 1u8 }
     if json {
-        let ver_json = if daemon_state == "not running" { "null" } else { json_q(APP_VERSION) }
+        let ver_json = if daemon_state == "not running" || daemon_state == "unavailable" { "null" } else { json_q(APP_VERSION) }
         return ControlReply {
             text: "{\"state\":${json_q(daemon_state)},\"killed_by\":$kb_json,\"version\":$ver_json}",
             exit_code: code,
@@ -189,67 +272,68 @@ pub fn control_status(json: bool, daemon_state: str = "not running", killed_by: 
     }
     let text = if daemon_state == "killed" {
         let who = killed_by ?? "kill switch"
-        "killed ($who). Run \"bloody-stoop unlock\" to lift the lock."
+        "killed ($who). Run \"bloody-stoop-app unlock\" to lift the lock."
     } else if daemon_state == "not running" {
-        "not running. It starts by itself with the next task."
+        "not running. Start it manually with \"bloody-stoop-desktop daemon\"."
+    } else if daemon_state == "unavailable" {
+        "unavailable: daemon is not reachable. If it is not running, start it manually with \"bloody-stoop-desktop daemon\"."
     } else {
         daemon_state.clone()
     }
     ControlReply { text: move text, exit_code: code }
 }
 
-pub fn control_kill(daemon_running: bool = false) -> ControlReply {
-    if daemon_running {
-        ControlReply {
-            text: "Kill switch: all input has stopped and bloody-stoopd is locked. \"bloody-stoop unlock\" lifts the lock.",
-            exit_code: 0u8,
-        }
-    } else {
-        ControlReply {
-            text: "bloody-stoopd is not running, so nothing can act on the desktop.",
-            exit_code: 0u8,
-        }
-    }
-}
 
-// Human-terminal-only unlock logic (NEVER exposed via MCP).
-pub fn control_unlock(locked: bool, killed_by: str, has_tty: bool, human_approved: bool) -> ControlReply {
-    if !locked {
-        return ControlReply { text: "bloody-stoopd is not locked.", exit_code: 0u8 }
-    }
-    if !has_tty {
-        return ControlReply {
-            text: "bloody-stoopd is locked by the kill switch ($killed_by). Run \"bloody-stoop unlock\" in a terminal, a human has to confirm it.",
-            exit_code: 1u8,
-        }
-    }
-    if !human_approved {
-        return ControlReply { text: "Still locked.", exit_code: 1u8 }
-    }
-    ControlReply { text: "Unlocked. The next task may start.", exit_code: 0u8 }
-}
-
-pub fn run_interactive_unlock(locked: bool, killed_by: str) -> ControlReply needs { std.sys.Stdio } {
-    if !locked {
-        return control_unlock(false, killed_by, false, false)
-    }
-    let is_tty = std.sys.Stdio.is_tty(0i32)
-    if !is_tty {
-        return control_unlock(true, killed_by, false, false)
-    }
-    let write_res = try std.sys.Stdio.write_out("The kill switch was used ($killed_by) and bloody-stoopd is locked. Unlock it? [y/N] ")
-    if write_res is .Err(_) {
-        return control_unlock(true, killed_by, true, false)
+// A terminal answer authorizes one attempt. Only the daemon can confirm it.
+priv fn confirm_unlock() -> bool needs { std.sys.Stdio } {
+    if !std.sys.Stdio.is_tty(0i32) || !std.sys.Stdio.is_tty(1i32) { return false }
+    if (try std.sys.Stdio.write_out("The kill switch is active. Unlock bloody-stoopd? [y/N] ")) is .Err(_) {
+        return false
     }
     let reader = std.io.StdinLineReader.new(std.io.Options.bounded(128u64))
-    let line_res: Option<Option<str>> = try reader.next_line()
-    let line_opt: Option<str> = match move line_res {
-        .Some(opt) => move opt,
-        .None => .None,
+    let line: Option<Option<str>> = try reader.next_line()
+    let .Some(.Some(answer)) = line else { return false }
+    let ans = answer.trim().lower()
+    ans == "y" || ans == "yes"
+}
+
+priv fn unlock_connected(mut conn: DaemonConn) -> ControlReply needs { std.sys.Stdio, DaemonRpc } {
+    let unavailable = ControlReply { text: "Daemon status unavailable. No reset requested.", exit_code: 1u8 }
+    let .Ok(reply) = DaemonRpc.call(mut conn, "daemon.status", "{}") else { return unavailable }
+    let .Ok(doc) = try std.json.Doc.parse(reply) else { return unavailable }
+    let .Some(field) = doc.root().get("state") else { return unavailable }
+    let state = field.as_str() ?? ""
+    if state == "idle" || state == "active" || state == "busy" {
+        return ControlReply { text: "bloody-stoopd is not locked.", exit_code: 0u8 }
     }
-    let ans = (line_opt ?? "").trim().lower()
-    let approved = ans == "y" || ans == "yes"
-    control_unlock(true, killed_by, true, approved)
+    if state != "killed" { return unavailable }
+    // Bind the confirmation to the exact lock generation shown before
+    // the prompt. A newer kill after a reset has a different generation.
+    let .Some(gen_node) = doc.root().get("kill_generation") else { return unavailable }
+    let .Some(generation) = gen_node.as_u64() else { return unavailable }
+    if !confirm_unlock() { return ControlReply { text: "Still locked.", exit_code: 1u8 } }
+    let failed = ControlReply { text: "Unlock not confirmed. Check daemon status.", exit_code: 1u8 }
+    let reset_params = "{\"expect\":$generation}"
+    let .Ok(reset) = DaemonRpc.call(mut conn, "daemon.reset", reset_params) else { return failed }
+    let .Ok(ack) = try std.json.Doc.parse(reset) else { return failed }
+    if ack.root().len() != 1 { return failed }
+    let .Some(result) = ack.root().get("state") else { return failed }
+    if result.as_str() != .Some("idle") { return failed }
+    ControlReply { text: "Unlocked.", exit_code: 0u8 }
+}
+
+priv fn run_interactive_unlock() -> ControlReply needs { std.sys.Stdio, DaemonRpc, std.sys.Env } {
+    if !std.sys.Stdio.is_tty(0i32) || !std.sys.Stdio.is_tty(1i32) {
+        return ControlReply { text: "Run unlock in a terminal. A human must confirm it.", exit_code: 1u8 }
+    }
+    let unavailable = ControlReply { text: "Daemon status unavailable. No reset requested.", exit_code: 1u8 }
+    let .Some(path) = host_daemon_path() else { return unavailable }
+    let conn = DaemonConn.new()
+    let rep = if DaemonRpc.connect(mut conn, path) is .Ok(_) {
+        unlock_connected(mut conn)
+    } else { unavailable }
+    DaemonRpc.close(move conn)
+    rep
 }
 
 pub fn control_doctor(json: bool) -> ControlReply needs { std.sys.Env, std.sys.Fs, std.os.Libc } {

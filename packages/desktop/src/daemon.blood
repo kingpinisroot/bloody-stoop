@@ -6,6 +6,8 @@ namespace bloody_stoop_desktop
 pub const MAX_RPC_LINE: u64 = 1_048_576u64
 pub const DAEMON_SOCK_DIR: str = "bloody-stoopd"
 pub const DAEMON_SOCK_NAME: str = "daemon.sock"
+priv const MAX_PENDING_REQUESTS: u64 = 16
+priv const MAX_PENDING_OUTPUT: u64 = 32 * 1024 * 1024
 
 @derive(Eq, Show)
 pub enum RpcLineError {
@@ -18,7 +20,7 @@ pub enum RpcLineError {
 // Pure bounded line framer (oracle rpc.rs:92-98): a line including its '\n' may be
 // at most MAX_RPC_LINE (1_048_576) bytes. Reaching the cap without a newline rejects
 // immediately. A trailing '\r' before '\n' is stripped from the returned text.
-pub fn parse_bounded_rpc_line(raw: [u8]) -> Option<str> fails { RpcLineError } {
+priv fn parse_bounded_rpc_line(raw: [u8]) -> Option<str> fails { RpcLineError } {
     if raw.is_empty() {
         return .None
     }
@@ -138,7 +140,7 @@ pub fn handle_rpc_line(
     client_id: u64,
     line: str,
     now_ms: u64,
-) -> Option<str> needs { bloody_stoop.HardGuard, DesktopShim } {
+) -> Option<str> needs { bloody_stoop.HardGuard, DesktopShim, DesktopIO } {
     if line.trim().is_empty() {
         return .None
     }
@@ -209,150 +211,657 @@ pub struct DaemonClient {
     pub fd: i32,
     pub client_id: u64,
     pub carry: Vec<u8>,
+    pub pending: Vec<str> = [],
+    pub waiters: Vec<(str, str)> = [],
+    pub output: Vec<u8> = [],
+    pub sent: u64 = 0,
+    pub used: bool = false,
+    pub eof: bool = false,
 }
 
-priv fn close_daemon_client(move client: DaemonClient) -> Option<DaemonClient> needs { DesktopShim } {
-    let _ = DesktopShim.fd_close(client.fd)
-    .None
+priv struct ServerPump {
+    listen_fd: i32,
+    signal_fd: i32,
+    clients: Vec<DaemonClient>,
+    next_id: u64,
+    urgent: Vec<(u64, str)> = [],
+    kill_request: Option<(u64, str)> = .None,
+    wait_snapshot: Option<(str, str)> = .None,
+    status_snapshot: str = "",
+    reset_busy: bool = false,
+    turn_client: Option<u64> = .None,
+    protects_holds: bool = false,
+    departed_at: Option<u64> = .None,
+    touched_at: Option<u64> = .None,
+    cancelled_before: u64 = 0,
+    orb_fd: i32 = -1,
+    orb_session_id: u64 = 0,
+    orb_carry: Vec<u8> = [],
+    orb_stop: bool = false,
+    orb_last_unmarked: u64 = 0,
 }
 
-// Services at most one line. Nonblocking WouldBlock keeps the client alive and
-// immediately returns so kill/cancel/reset, other clients, and signals can run.
-pub fn daemon_service_client_once(
-    mut d: DaemonState,
-    move client: DaemonClient,
-    now_ms: u64,
-) -> Option<DaemonClient> needs { bloody_stoop.HardGuard, DesktopShim } {
+priv fn mark_client_used(mut c: DaemonClient, method: str, cancelled_before: u64) {
+    if uses_session(method) && c.client_id >= cancelled_before {
+        c.used = true
+    }
+}
+
+priv fn sync_pump_orb(d: DaemonState, mut p: ServerPump) {
+    let (want_fd, want_sid) = match d.session {
+        .Some(s) => match s.orb {
+            .Some(proc) => (proc.stdout_r_fd, s.session_id),
+            .None => (-1i32, 0u64),
+        },
+        .None => (-1i32, 0u64),
+    }
+    if p.orb_fd != want_fd || p.orb_session_id != want_sid {
+        p.orb_fd = want_fd
+        p.orb_session_id = want_sid
+        p.orb_carry = []
+        p.orb_last_unmarked = 0
+    }
+    if d.session is .Some(s) && s.session_id == p.orb_session_id && s.orb_last_unmarked > p.orb_last_unmarked {
+        p.orb_last_unmarked = s.orb_last_unmarked
+    }
+}
+
+priv fn poll_orb_stdout(mut p: ServerPump) needs { DesktopShim } {
+    if p.orb_fd < 0 { return }
+    for read in 0u64..16u64 {
+        let has_nl = p.orb_carry.any { b => b == 10u8 }
+        if read != 0u64 && !has_nl { break }
+        if read == 0u64 && !has_nl && DesktopShim.fd_poll_read(p.orb_fd, 0) <= 0 { break }
+        let line = read_bounded_fd_line(p.orb_fd, mut p.orb_carry) catch {
+            RpcLineError.WouldBlock => break,
+            RpcLineError.TooLong | RpcLineError.BadUtf8 | RpcLineError.Io(_) => {
+                p.orb_fd = -1
+                p.orb_carry = []
+                break
+            },
+        }
+        let .Some(msg) = line else {
+            p.orb_fd = -1
+            p.orb_carry = []
+            break
+        }
+        let (kind, id) = parse_orb_stdout_event(msg)
+        if kind == "stop" {
+            p.orb_stop = true
+            break
+        } else if kind == "unmarked" {
+            if id > p.orb_last_unmarked { p.orb_last_unmarked = id }
+        } else if kind == "gone" {
+            p.orb_fd = -1
+            p.orb_carry = []
+            break
+        }
+    }
+}
+
+priv fn pump_peek_orb(handle: u64) -> (bool, bool, u64) {
+    if handle == 0u64 { return (false, false, 0u64) }
+    let pool: Option<ServerPump> = std.hot.try_box_take(handle)
+    let .Some(p) = move pool else { return (false, false, 0u64) }
+    let alive = p.orb_fd >= 0
+    let stopped = p.orb_stop
+    let last = p.orb_last_unmarked
+    let _ = std.hot.try_box_put(handle, move p)
+    (alive, stopped, last)
+}
+
+priv fn pump_clear_orb(handle: u64) {
+    if handle == 0u64 { return }
+    let pool: Option<ServerPump> = std.hot.try_box_take(handle)
+    let .Some(p) = move pool else { return }
+    p.orb_fd = -1
+    p.orb_session_id = 0
+    p.orb_carry = []
+    p.orb_last_unmarked = 0
+    let _ = std.hot.try_box_put(handle, move p)
+}
+
+priv fn handle_orb_stop(mut d: DaemonState, mut p: ServerPump) needs { DesktopShim, DesktopIO } {
+    if !p.orb_stop { return }
+    p.orb_stop = false
+    d.next_client_id = p.next_id
+    let _ = cancel_session(mut d)
+    p.cancelled_before = kill_cancelled_before(d.kill)
+    p.orb_fd = -1
+    p.orb_session_id = 0
+    p.orb_carry = []
+    p.orb_last_unmarked = 0
+    for i in 0u64..p.clients.len() {
+        if d.kill.is_client_cancelled(p.clients[i].client_id) {
+            p.clients[i].used = false
+        }
+    }
+}
+
+priv fn rpc_method(root: std.json.DocNode) -> str {
+    let .Some(ver) = root.get("jsonrpc") else { return "" }
+    if (ver.as_str() ?? "") != "2.0" { return "" }
+    let .Some(method) = root.get("method") else { return "" }
+    method.as_str() ?? ""
+}
+
+priv fn request_method(line: str) -> str {
+    let doc = std.json.Doc.parse(line) catch { std.json.Bad { .. } => return "invalid" }
+    rpc_method(doc.root())
+}
+
+priv fn abandon_client(mut c: DaemonClient) {
+    c.eof = true
+    c.output = []
+    c.sent = 0
+    c.pending = []
+    c.waiters = []
+}
+
+priv fn queue_result(mut c: DaemonClient, response: str) {
+    if c.output.len() + response.len() + 1 > MAX_PENDING_OUTPUT {
+        // Reclaim bytes already written before deciding the peer cannot keep up.
+        if c.sent != 0 {
+            let tail = c.output.view_of()[c.sent..c.output.len()].to_vec()
+            c.output = move tail
+            c.sent = 0
+        }
+        if c.output.len() + response.len() + 1 > MAX_PENDING_OUTPUT {
+            abandon_client(mut c)
+            return
+        }
+    }
+    c.output.append_move(str_bytes("$response\n"))
+}
+
+priv fn flush_response(mut c: DaemonClient) needs { DesktopShim } {
+    if c.sent < c.output.len() {
+        let n = DesktopShim.fd_write(c.fd, c.output.view_of()[c.sent..c.output.len()])
+        if n == -11i64 { return }
+        if n <= 0i64 {
+            abandon_client(mut c)
+            return
+        }
+        c.sent += n.to_u64()
+        if c.sent == c.output.len() {
+            c.output = []
+            c.sent = 0
+        }
+    }
+}
+
+priv fn read_request(mut c: DaemonClient) -> Option<str> needs { DesktopShim } {
+    if c.eof { return .None }
+    let line = read_bounded_fd_line(c.fd, mut c.carry) catch {
+        RpcLineError.WouldBlock => return .None,
+        RpcLineError.TooLong => {
+            queue_result(mut c, format_rpc_err("null", RPC_ERR_INVALID_REQUEST, "Line too long"))
+            c.eof = true
+            return .None
+        },
+        RpcLineError.BadUtf8 | RpcLineError.Io(_) => {
+            c.eof = true
+            return .None
+        },
+    }
+    if line is .None { c.eof = true }
+    line
+}
+
+priv fn enqueue_request(mut c: DaemonClient, move line: str) {
+    if c.pending.len() < MAX_PENDING_REQUESTS {
+        c.pending.push(move line)
+        return
+    }
+    let doc = std.json.Doc.parse(line) catch {
+        std.json.Bad { .. } => {
+            queue_result(mut c,format_rpc_err("null",RPC_ERR_PARSE,"Parse error"))
+            return
+        },
+    }
+    if doc.root().get("id") is .Some(id) {
+        queue_result(mut c,format_rpc_err(id.encode(),RPC_ERR_BUSY,"Too many pending requests"))
+    }
+}
+
+priv fn accept_peer(mut p: ServerPump, timeout: i32) needs { DesktopShim } {
+    if p.listen_fd < 0 { return }
+    let uid: u32 = 0
+    let gid: u32 = 0
+    let pid: i32 = 0
+    let fd = DesktopShim.unix_accept_peer(p.listen_fd, timeout, mut uid, mut gid, mut pid)
+    if fd < 0 { return }
+    if !peer_uid_allowed(DesktopShim.getuid(), uid) || DesktopShim.fd_set_nonblocking(fd, 1) < 0 {
+        let _ = DesktopShim.fd_close(fd)
+        return
+    }
+    p.clients.push(DaemonClient { fd: fd, client_id: p.next_id, carry: [] })
+    p.next_id = sat_add_u64(p.next_id, 1)
+}
+
+// Same-thread callback from GLib waits and input delays. Use the published wait
+// snapshot; never re-enter the dispatcher or borrow the active session.
+@export("bs_poll_turn")
+pub fn poll_turn(handle: u64) -> i32 {
+    provide { DesktopShim } {
+        let pool: Option<ServerPump> = std.hot.try_box_take(handle)
+        let .Some(p) = move pool else { return 1 }
+        let result = pump_controls(mut p)
+        if std.hot.try_box_put(handle, move p) is .Some(_) { return 1 }
+        return result
+    }
+}
+
+priv fn classify_control(mut p: ServerPump, i: u64, method: str, move line: str) -> bool needs { DesktopShim } {
+    let id = p.clients[i].client_id
+    if method == "safety.kill" {
+        p.kill_request = .Some((id, move line))
+        return true
+    }
+    if method == "safety.cancel" {
+        if (p.urgent.any { entry => entry.0 == id }) {
+            queue_control_reply(mut p.clients[i],line,.Err(rpc_error(RPC_ERR_BUSY,"Cancellation already pending")))
+        } else {
+            p.urgent.push((id, move line))
+        }
+        return false
+    }
+    if p.wait_snapshot is .Some((state, status)) && method == "daemon.wait" {
+        let _ = handle_wait(state,status,mut p.clients[i],line)
+        flush_response(mut p.clients[i])
+        return false
+    }
+    if !p.status_snapshot.is_empty() {
+        let reply: Option<RpcReply> = if method == "daemon.status" || method == "daemon.hello" {
+            .Some(.Ok(p.status_snapshot.clone()))
+        } else if method == "daemon.reset" && p.reset_busy {
+            .Some(.Err(rpc_error(RPC_ERR_BUSY,"The session is still closing")))
+        } else { .None }
+        if reply is .Some(result) {
+            p.touched_at = .Some(clock_ms())
+            queue_control_reply(mut p.clients[i],line,result)
+            flush_response(mut p.clients[i])
+            return false
+        }
+    }
+    mark_client_used(mut p.clients[i],method,p.cancelled_before)
+    if (uses_session(method) && id >= p.cancelled_before) || method == "safety.confirm" {
+        p.touched_at = .Some(clock_ms())
+    }
+    enqueue_request(mut p.clients[i],move line)
+    false
+}
+
+priv fn queue_control_reply(mut c: DaemonClient, line: str, reply: RpcReply) {
+    let doc = std.json.Doc.parse(line) catch { std.json.Bad { .. } => return }
+    let .Some(id) = doc.root().get("id") else { return }
+    match reply {
+        .Ok(result) => queue_result(mut c,format_rpc_ok(id.encode(),result)),
+        .Err(err) => queue_result(mut c,format_rpc_err(id.encode(),err.code,err.message)),
+    }
+}
+
+priv fn observe_disconnect(mut p: ServerPump, i: u64) needs { DesktopShim } {
+    if !p.clients[i].eof { return }
+    if p.clients[i].used && p.clients[i].client_id >= p.cancelled_before {
+        p.departed_at = .Some(clock_ms())
+    }
+    p.clients[i].used = false
+    p.clients[i].carry = []
+    p.clients[i].waiters = []
+    p.clients[i].pending = []
+}
+
+priv fn pump_controls(mut p: ServerPump) -> i32 needs { DesktopShim } {
+    if p.signal_fd >= 0 && DesktopShim.fd_poll_read(p.signal_fd, 0) != 0 { return 1 }
+    if p.kill_request is .Some(_) { return 1 }
+    accept_peer(mut p, 0)
+    for i in 0u64..p.clients.len() {
+        flush_response(mut p.clients[i])
+        for read in 0u64..(MAX_PENDING_REQUESTS + 2) {
+            if read != 0 && !(p.clients[i].carry.any { byte => byte == 10u8 }) { break }
+            let .Some(line) = read_request(mut p.clients[i]) else { break }
+            let method = request_method(line)
+            if classify_control(mut p,i,method,move line) {
+                observe_disconnect(mut p,i)
+                return 1
+            }
+        }
+        observe_disconnect(mut p,i)
+    }
+    poll_orb_stdout(mut p)
+    if p.orb_stop || !p.urgent.is_empty() { return 2 }
+    if p.turn_client is .Some(id) && (p.clients.any { c => c.client_id == id && c.eof }) { return 3 }
+    if p.protects_holds && p.departed_at is .Some(_) { return 4 }
+    0
+}
+
+priv fn wait_state(d: DaemonState) -> str {
+    if d.kill.is_killed() { "killed" } else if d.session is .Some(_) { "active" } else { "idle" }
+}
+
+priv fn wake_waiters(d: DaemonState, mut c: DaemonClient) {
+    if c.eof || c.waiters.is_empty() { return }
+    let state = wait_state(d)
+    let pending = std.mem.take(mut c.waiters)
+    for (seen,id) in move pending {
+        if c.eof { break }
+        if seen == state {
+            c.waiters.push((move seen,move id))
+        } else {
+            queue_result(mut c,format_rpc_ok(id,build_status_json(d,.Some(state.clone()))))
+        }
+    }
+}
+
+priv fn handle_wait(state: str, status: str, mut c: DaemonClient, line: str) -> bool {
+    let doc = std.json.Doc.parse(line) catch { std.json.Bad { .. } => return false }
+    let root = doc.root()
+    if rpc_method(root) != "daemon.wait" { return false }
+    let .Some(params) = root.get("params") else {
+        queue_control_reply(mut c,line,.Err(bad_params("missing field `state`")))
+        return true
+    }
+    let seen = wait_seen(params) catch {
+        err => {
+            queue_control_reply(mut c,line,.Err(err))
+            return true
+        },
+    }
+    if root.get("id") is .Some(id) {
+        if seen != state {
+            queue_result(mut c, format_rpc_ok(id.encode(),status))
+        } else if c.waiters.len() >= 64u64 {
+            queue_result(mut c, format_rpc_err(id.encode(), RPC_ERR_BUSY, "Too many pending waits"))
+        } else {
+            c.waiters.push((state.clone(), id.encode()))
+        }
+    }
+    true
+}
+
+// Observers and one-shot notifications do not keep a shared session alive.
+priv fn uses_session(method: str) -> bool {
+    !method.is_empty() && method != "invalid" && !method.starts_with("desktop.") &&
+        !method.starts_with("daemon.") && !method.starts_with("safety.")
+}
+
+priv fn release_disconnected_input(mut s: ActiveSession, when: u64) needs { DesktopShim } {
+    s.last_request_ms = std.num.max(s.last_request_ms,when)
+    let rel = holding_take_all_reverse(mut s.holding)
+    let failures = ei_release_entries(mut s.ei,rel.view_of(),DesktopShim.clock_monotonic_us())
+    if !flush_input(mut s) || failures > 0 { s.broken = true }
+}
+
+priv fn sync_usage(mut d: DaemonState, mut p: ServerPump) needs { DesktopShim } {
+    match move d.session {
+        .None => d.session = .None,
+        .Some(s) => {
+            if p.departed_at is .Some(when) { release_disconnected_input(mut s,when) }
+            if p.touched_at is .Some(when) { s.last_request_ms = std.num.max(s.last_request_ms,when) }
+            s.session_clients = 0
+            for c in p.clients {
+                if c.used && !c.eof && c.client_id >= p.cancelled_before { s.session_clients += 1 }
+            }
+            d.session = .Some(move s)
+        },
+    }
+    p.departed_at = .None
+    p.touched_at = .None
+}
+
+priv fn serve_request(mut d: DaemonState, mut c: DaemonClient, line: str, now: u64)
+    needs { bloody_stoop.HardGuard, DesktopShim, DesktopIO } {
+    let method = request_method(line)
+    mark_client_used(mut c,method,kill_cancelled_before(d.kill))
+    if method == "daemon.wait" {
+        let state = wait_state(d)
+        if handle_wait(state,build_status_json(d,.Some(state.clone())),mut c,line) { return }
+    }
+    if handle_rpc_line(mut d, c.client_id, line, now) is .Some(resp) {
+        queue_result(mut c, resp)
+    }
+}
+
+priv fn daemon_service_client_once(mut d: DaemonState, move client: DaemonClient, now_ms: u64)
+    -> Option<DaemonClient> needs { bloody_stoop.HardGuard, DesktopShim, DesktopIO } {
     let owned = client
-    if owned.fd < 0i32 {
+    wake_waiters(d, mut owned)
+    if read_request(mut owned) is .Some(line) {
+        serve_request(mut d, mut owned, line, now_ms)
+    }
+    flush_response(mut owned)
+    if owned.eof && owned.output.is_empty() {
+        let _ = DesktopShim.fd_close(owned.fd)
         return .None
     }
-    let line_opt = read_bounded_fd_line(owned.fd, mut owned.carry) catch {
-        RpcLineError.WouldBlock => return .Some(move owned),
-        RpcLineError.TooLong => {
-            let err_line = "${format_rpc_err("null", RPC_ERR_INVALID_REQUEST, "Line too long")}\n"
-            let _ = write_all_fd(owned.fd, str_bytes(err_line).view_of())
-            return close_daemon_client(move owned)
-        },
-        RpcLineError.BadUtf8 => return close_daemon_client(move owned),
-        RpcLineError.Io(_) => return close_daemon_client(move owned),
-    }
-    match line_opt {
-        .None => close_daemon_client(move owned),
-        .Some(line) => {
-            if handle_rpc_line(mut d, owned.client_id, line, now_ms) is .Some(resp) {
-                let out = "$resp\n"
-                if !write_all_fd(owned.fd, str_bytes(out).view_of()) {
-                    return close_daemon_client(move owned)
-                }
-            }
-            .Some(move owned)
+    .Some(move owned)
+}
+
+priv fn set_session_pump_handle(mut d: DaemonState, handle: u64) {
+    match move d.session {
+        .None => d.session = .None,
+        .Some(s) => {
+            s.orb_pump_handle = handle
+            d.session = .Some(move s)
         },
     }
 }
 
-// Main daemon serve loop: signals and all clients are polled fairly; no client
-// can starve safety.kill/cancel/reset or SIGUSR1 by idling or sending a partial line.
-pub fn run_daemon_server(runtime_dir: str, home: str) -> u8 needs {
-    bloody_stoop.HardGuard,
-    DesktopShim,
-    std.sys.Signals,
-    std.sys.Stdio,
+priv fn sync_session_unmarked(mut d: DaemonState, session_id: u64, last_unmarked: u64) {
+    match move d.session {
+        .None => d.session = .None,
+        .Some(s) => {
+            s.orb_pump_handle = 0
+            if s.session_id == session_id && last_unmarked > s.orb_last_unmarked {
+                s.orb_last_unmarked = last_unmarked
+            }
+            d.session = .Some(move s)
+        },
+    }
+}
+
+// A turn owns the client pool until the callback has returned. Both the
+// supervisor and ordinary requests can wait for clipboard transfers.
+priv fn run_turn(mut d: DaemonState, move pool: ServerPump,
+    request: Option<(u64,str)>, now: u64) -> ServerPump
+    needs { bloody_stoop.HardGuard, DesktopShim, DesktopIO } {
+    let id = match request {
+        .Some((i,_)) => pool.clients[i].client_id,
+        .None => 0u64,
+    }
+    let published = pool
+    let state = wait_state(d)
+    published.wait_snapshot = .Some((state.clone(),build_status_json(d,.Some(state.clone()))))
+    let method = match request { .Some((_,line)) => request_method(line), .None => "" }
+    let setting_up = method == "session.start" && state == "idle"
+    published.status_snapshot = build_status_json(d,if setting_up { .Some("busy") } else { .None })
+    published.reset_busy = d.busy || d.session is .Some(_) || d.kill.closing || setting_up
+    published.turn_client = if uses_session(method) || method == "safety.confirm" { .Some(id) } else { .None }
+    published.protects_holds = method.starts_with("input.") || method == "safety.confirm" || request is .None
+    published.cancelled_before = kill_cancelled_before(d.kill)
+    sync_pump_orb(d, mut published)
+    let handle = match std.hot.try_box_new(move published) {
+        .Ok(h) => h,
+        .Err(back) => {
+            let _ = d.kill.trigger("control queue failed", now)
+            return back
+        },
+    }
+    set_session_pump_handle(mut d, handle)
+    DesktopShim.turn_bind(handle)
+    let response: Option<str> = match request {
+        .Some((_,line)) => handle_rpc_line(mut d,id,line,now),
+        .None => {
+            supervisor_work(mut d,now)
+            .None
+        },
+    }
+    DesktopShim.turn_bind(0)
+    let back: Option<ServerPump> = std.hot.try_box_into_inner(handle)
+    let .Some(restored) = move back else {
+        set_session_pump_handle(mut d, 0)
+        let _ = d.kill.trigger("control queue failed", now)
+        return ServerPump { listen_fd: -1, signal_fd: -1, clients: [], next_id: d.next_client_id }
+    }
+    sync_session_unmarked(mut d, restored.orb_session_id, restored.orb_last_unmarked)
+    d.next_client_id = restored.next_id
+    if request is .Some((i,_)) && !restored.clients[i].eof {
+        if !method.is_empty() && method != "invalid" && method != "desktop.notify" && method != "daemon.wait" {
+            restored.touched_at = .Some(clock_ms())
+        }
+        if response is .Some(resp) { queue_result(mut restored.clients[i],resp) }
+        observe_disconnect(mut restored,i)
+    }
+    sync_usage(mut d,mut restored)
+    if request is .None { supervisor_expire(mut d,clock_ms()) }
+    restored.wait_snapshot = .None
+    restored.status_snapshot = ""
+    restored.reset_busy = false
+    restored.turn_client = .None
+    restored.protects_holds = false
+    restored
+}
+
+priv fn serve_queued_kill(mut d: DaemonState, mut p: ServerPump) -> bool
+    needs { bloody_stoop.HardGuard, DesktopShim, DesktopIO } {
+    let .Some((client,line)) = move std.mem.take(mut p.kill_request) else { return false }
+    for i in 0u64..p.clients.len() {
+        if p.clients[i].client_id != client { continue }
+        serve_request(mut d,mut p.clients[i],line,clock_ms())
+        flush_response(mut p.clients[i])
+        return true
+    }
+    false
+}
+
+priv fn serve_round(mut d: DaemonState, move pool: ServerPump) -> ServerPump
+    needs { bloody_stoop.HardGuard, DesktopShim, DesktopIO } {
+    let p = pool
+    accept_peer(mut p, 2)
+    d.next_client_id = p.next_id
+    p.cancelled_before = kill_cancelled_before(d.kill)
+    sync_pump_orb(d, mut p)
+    poll_orb_stdout(mut p)
+
+    // Read session usage and observers before deciding whether the share is idle.
+    let state = wait_state(d)
+    p.wait_snapshot = .Some((state.clone(),build_status_json(d,.Some(state))))
+    p.status_snapshot = build_status_json(d,.None)
+    p.reset_busy = d.busy || d.session is .Some(_) || d.kill.closing
+    for i in 0u64..p.clients.len() {
+        wake_waiters(d,mut p.clients[i])
+        flush_response(mut p.clients[i])
+        if d.kill.is_client_cancelled(p.clients[i].client_id) { p.clients[i].used = false }
+        if p.kill_request is .None {
+            for read in 0u64..(MAX_PENDING_REQUESTS+2) {
+                if read != 0 && !(p.clients[i].carry.any { byte => byte == 10u8 }) { break }
+                let .Some(line) = read_request(mut p.clients[i]) else { break }
+                let method = request_method(line)
+                if classify_control(mut p,i,method,move line) { break }
+                if method == "safety.cancel" || (uses_session(method) && p.clients[i].pending.len() < MAX_PENDING_REQUESTS) { break }
+            }
+        }
+        observe_disconnect(mut p,i)
+    }
+    p.wait_snapshot = .None
+    p.status_snapshot = ""
+    p.reset_busy = false
+    sync_usage(mut d,mut p)
+    let users = match d.session { .Some(s) => s.session_clients, .None => 0u64 }
+    // Restoring clipboard ownership can involve a slow reader. Keep the
+    // same control pump active while answering these transfers.
+    let watch = match d.session {
+        .Some(s) => s.clipboard.enabled && s.clipboard.watch != 0,
+        .None => false,
+    }
+    if !serve_queued_kill(mut d, mut p) && p.urgent.is_empty() && !p.orb_stop {
+        if watch { p = run_turn(mut d, move p, .None, clock_ms()) }
+        else { supervisor_tick(mut d, users, clock_ms()) }
+    }
+    let _ = serve_queued_kill(mut d, mut p)
+    handle_orb_stop(mut d, mut p)
+
+    let count = p.clients.len()
+    for i in 0u64..count {
+        let now = clock_ms()
+        wake_waiters(d, mut p.clients[i])
+        flush_response(mut p.clients[i])
+        if !p.urgent.is_empty() {
+            if p.clients[i].client_id != p.urgent[0].0 { continue }
+            let (_, line) = p.urgent.remove(0) catch { std.NotFound { .. } => break }
+            serve_request(mut d, mut p.clients[i], line, now)
+            p.next_id = d.next_client_id
+            p.cancelled_before = kill_cancelled_before(d.kill)
+            break
+        }
+        observe_disconnect(mut p,i)
+        if p.clients[i].eof || !p.clients[i].output.is_empty() || p.clients[i].pending.is_empty() { continue }
+        let line = p.clients[i].pending.remove(0) catch { std.NotFound { .. } => continue }
+        let method = request_method(line)
+        if method.starts_with("daemon.") {
+            serve_request(mut d, mut p.clients[i], line, now)
+            continue
+        }
+        mark_client_used(mut p.clients[i], method, p.cancelled_before)
+        p = run_turn(mut d, move p, .Some((i, line)), now)
+        if serve_queued_kill(mut d, mut p) { break }
+        if p.orb_stop {
+            handle_orb_stop(mut d, mut p)
+            break
+        }
+        if !p.urgent.is_empty() || (p.signal_fd >= 0 && DesktopShim.fd_poll_read(p.signal_fd, 0) != 0) { break }
+    }
+    for i in 0u64..p.clients.len() { observe_disconnect(mut p,i) }
+    sync_usage(mut d,mut p)
+    let next: Vec<DaemonClient> = []
+    for c in move p.clients {
+        if d.kill.is_client_cancelled(c.client_id) { c.used = false }
+        if c.eof && c.output.is_empty() && !(p.urgent.any { entry => entry.0 == c.client_id }) {
+            let _ = DesktopShim.fd_close(c.fd)
+        } else { next.push(move c) }
+    }
+    p.clients = move next
+    p
+}
+
+pub fn run_daemon_server(runtime_dir: str, home: str, state_dir: str) -> u8 needs {
+    bloody_stoop.HardGuard, DesktopShim, DesktopIO, std.sys.Signals, std.sys.Stdio,
 } {
-    let listen_fd = daemon_listen_socket(runtime_dir) catch {
-        RpcLineError.Io(m) => {
-            let _ = std.sys.Stdio.eprintln("bloody-stoop-desktop: listen failed: $m")
-            return 1u8
-        },
-        RpcLineError.TooLong => return 1u8,
-        RpcLineError.BadUtf8 => return 1u8,
-        RpcLineError.WouldBlock => return 1u8,
-    }
     let watcher = open_kill_signal_watcher() catch {
-        std.sys.IoError { .. } => {
-            let _ = DesktopShim.fd_close(listen_fd)
+        std.sys.IoError { .. } => return 1u8,
+    }
+    let sigfd = match std.sys.Signals.poll_fd(watcher) {
+        .Some(raw) => raw.raw_fd(),
+        .None => {
+            std.sys.Signals.close(move watcher) catch { std.sys.IoError { .. } => return 1u8 }
             return 1u8
         },
     }
-    let daemon_uid = DesktopShim.getuid()
-    let state = daemon_state_new(home, home)
-    let clients: Vec<DaemonClient> = []
-    let running = true
-
-    while running {
-        let now_ms = DesktopShim.clock_monotonic_us() / 1000u64
-        let sig = poll_kill_signal(mut state.kill, watcher, now_ms) catch {
+    let fd = daemon_listen_socket(runtime_dir) catch {
+        _ => {
+            let _ = std.sys.Stdio.eprintln("bloody-stoop-desktop: listen failed")
+            std.sys.Signals.close(move watcher) catch { std.sys.IoError { .. } => return 1u8 }
+            return 1u8
+        },
+    }
+    let pool = ServerPump { listen_fd: fd, signal_fd: sigfd, clients: [], next_id: 1 }
+    let state = daemon_state_new(home, state_dir)
+    while pool.listen_fd >= 0 {
+        let now = clock_ms()
+        let sig = poll_kill_signal(mut state.kill, watcher, now) catch {
             std.sys.IoError { .. } => {
-                let _ = latch_signal_watcher_failure(mut state.kill, now_ms)
-                running = false
+                let _ = latch_signal_watcher_failure(mut state.kill, now)
                 break
             },
         }
-        match sig {
-            .ShutdownTerm => {
-                let _ = KillLatch.trigger(mut state.kill, "shutdown", now_ms)
-                running = false
-                break
-            },
-            .ShutdownInt => {
-                let _ = KillLatch.trigger(mut state.kill, "shutdown", now_ms)
-                running = false
-                break
-            },
-            .KilledByUsr1 => {
-                match move state.session {
-                    .Some(s) => {
-                        let rel = holding_close_and_drain(mut s.holding)
-                        let release_failures = ei_release_entries(mut s.ei, rel.view_of(), ms_to_us(now_ms))
-                        if release_failures > 0u64 {
-                            let _ = std.sys.Stdio.eprintln("bloody-stoop-desktop: held-input release emission failed during SIGUSR1 close")
-                        }
-                        ei_client_close_fds(mut s.ei)
-                        let _ = clipboard_execute_restore_now(mut s.clipboard)
-                        state.session = .None
-                    },
-                    .None => {
-                        state.session = .None
-                    },
-                }
-            },
-            .None => {},
-        }
-
-        let peer_uid: u32 = 0
-        let peer_gid: u32 = 0
-        let peer_pid: i32 = 0
-        let cfd = DesktopShim.unix_accept_peer(listen_fd, 1, mut peer_uid, mut peer_gid, mut peer_pid)
-        if cfd >= 0i32 {
-            if !peer_uid_allowed(daemon_uid, peer_uid) || DesktopShim.fd_set_nonblocking(cfd, 1) < 0i32 {
-                let _ = DesktopShim.fd_close(cfd)
-            } else {
-                let client_id = state.next_client_id
-                state.next_client_id = sat_add_u64(state.next_client_id, 1u64)
-                clients.push(DaemonClient { fd: cfd, client_id: client_id, carry: [] })
-            }
-        }
-
-        let next: Vec<DaemonClient> = []
-        for i in 0u64..clients.len() {
-            let placeholder = DaemonClient { fd: -1i32, client_id: 0u64, carry: [] }
-            let current = std.mem.replace(mut clients[i], move placeholder)
-            let req_ms = DesktopShim.clock_monotonic_us() / 1000u64
-            match daemon_service_client_once(mut state, move current, req_ms) {
-                .Some(kept) => next.push(move kept),
-                .None => {},
-            }
-        }
-        clients = move next
+        if sig is .ShutdownTerm || sig is .ShutdownInt { break }
+        if sig is .KilledByUsr1 { let _ = stop_session(mut state) }
+        pool = serve_round(mut state, move pool)
     }
-
-    for i in 0u64..clients.len() {
-        let _ = DesktopShim.fd_close(clients[i].fd)
-    }
-    let watcher_close = try std.sys.Signals.close(move watcher)
-    if watcher_close is .Err(_) {
-        return 1u8
-    }
-    let _ = DesktopShim.fd_close(listen_fd)
+    let _ = stop_session(mut state)
+    for c in pool.clients { let _ = DesktopShim.fd_close(c.fd) }
+    let _ = DesktopShim.fd_close(fd)
+    if (try std.sys.Signals.close(move watcher)) is .Err(_) { return 1u8 }
     0u8
 }

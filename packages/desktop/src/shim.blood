@@ -67,10 +67,17 @@ pub extern service DesktopShim {
     fn reap_child(pid: i32, send_term: i32) -> i32 = "bs_reap_child"
 
     // Portal / GDBus
+    fn turn_bind(handle: u64) = "bs_turn_bind"
+    fn turn_interrupted() -> i32 = "bs_turn_interrupted"
+    fn wall_ms() -> u64 = "bs_wall_ms"
+    fn read_keymap(fd: i32, mut dst: [u8]) -> i32 = "bs_read_keymap"
+    fn clip_deadline(deadline_ms: u64) = "bs_clip_deadline"
+    fn portal_session_closed_poll(handle: u64) -> i32 = "bs_portal_session_closed_poll"
+    fn portal_session_closed_close(handle: u64) = "bs_portal_session_closed_close"
     fn portal_ping() -> i32 = "bs_portal_ping"
     fn portal_register_app(app_id: [u8], mut err_buf: [u8]) -> i32 = "bs_portal_register_app"
     fn mutter_monitors(mut out_buf: [u8], mut out_len: std.ffi.CSize) -> i32 = "bs_mutter_monitors"
-    fn portal_create_session(iface: [u8], timeout_ms: i32, mut out_buf: [u8], mut out_len: std.ffi.CSize) -> i32 = "bs_portal_create_session"
+    fn portal_create_session(iface: [u8], timeout_ms: i32, mut out_buf: [u8], mut out_len: std.ffi.CSize, mut closed_watch: u64) -> i32 = "bs_portal_create_session"
     fn portal_close_session(session_path: [u8]) -> i32 = "bs_portal_close_session"
     fn portal_select_devices(
         session_path: [u8],
@@ -99,8 +106,9 @@ pub extern service DesktopShim {
         mut out_buf: [u8],
         mut out_len: std.ffi.CSize,
     ) -> i32 = "bs_portal_start"
-    fn portal_connect_to_eis(session_path: [u8], mut err_buf: [u8]) -> i32 = "bs_portal_connect_to_eis"
-    fn portal_open_pipewire_remote(session_path: [u8], mut err_buf: [u8]) -> i32 = "bs_portal_open_pipewire_remote"
+    fn portal_fd_begin(session_path: [u8], eis: bool) -> u64 = "bs_portal_fd_begin"
+    fn portal_fd_poll(handle: u64, mut fd: i32) -> i32 = "bs_portal_fd_poll"
+    fn portal_fd_close(handle: u64) = "bs_portal_fd_close"
 
     // Clipboard portal
     fn clip_watch_open(session_path: [u8]) -> u64 = "bs_clip_watch_open"
@@ -121,6 +129,8 @@ pub extern service DesktopShim {
         urgency: u8,
         expire_timeout: i32,
         timeout_ms: i32,
+        eis_fd: i32,
+        pw: [u64],
         mut out_id: u32,
     ) -> i32 = "bs_notify_ask"
     fn notify_close(id: u32) -> i32 = "bs_notify_close"
@@ -220,6 +230,7 @@ pub extern service DesktopShim {
     fn x11_flush(handle: u64) = "bs_x11_flush"
     fn x11_set_cursor_hand(handle: u64, win: u64) = "bs_x11_set_cursor_hand"
     fn x11_put_rgba(handle: u64, win: u64, w: u32, h: u32, rgba: [u8]) -> i32 = "bs_x11_put_rgba"
+    fn x11_label(handle: u64, win: u64, x: i32, y: i32, w: i32, h: i32, caption: i32, text: [u8]) = "bs_x11_label"
     fn x11_next_event(
         handle: u64,
         timeout_ms: i32,
@@ -263,9 +274,129 @@ pub fn bytes_to_str_lossy(buf: [u8], len: u64) -> str {
 }
 
 pub fn alloc_zero_vec(n: u64) -> Vec<u8> {
-    let v: Vec<u8> = []
-    for _ in 0u64..n {
-        v.push(0u8)
+    Vec.zeroed_u8(n)
+}
+
+// Dialogs and desktop handles are replaceable as a group for isolated tests.
+// Socket framing, FD ownership and xkb parsing still use the real host ABI.
+pub service DesktopIO default DesktopIO.Live {
+    fn spawn_orb_subprocess(exe_path: [u8], mut stdin_w_out: i32, mut stdout_r_out: i32, mut pid_out: i32) -> i32;
+    fn clip_deadline(deadline_ms: u64);
+    fn portal_session_closed_poll(handle: u64) -> i32;
+    fn portal_session_closed_close(handle: u64);
+    fn portal_register_app(app_id: [u8], mut err_buf: [u8]) -> i32;
+    fn mutter_monitors(mut out_buf: [u8], mut out_len: std.ffi.CSize) -> i32;
+    fn portal_create_session(iface: [u8], timeout_ms: i32, mut out_buf: [u8], mut out_len: std.ffi.CSize, mut closed_watch: u64) -> i32;
+    fn portal_close_session(session_path: [u8]) -> i32;
+    fn portal_select_devices(session_path: [u8], devices_mask: u32, persist_mode: u32, restore_token: [u8], timeout_ms: i32, mut err_buf: [u8]) -> i32;
+    fn portal_select_sources(session_path: [u8], source_types: u32, multiple: i32, cursor_mode: u32, has_persist: i32, persist_mode: u32, restore_token: [u8], timeout_ms: i32, mut err_buf: [u8]) -> i32;
+    fn portal_request_clipboard(session_path: [u8], mut err_buf: [u8]) -> i32;
+    fn portal_start(iface: [u8], session_path: [u8], timeout_ms: i32, mut out_buf: [u8], mut out_len: std.ffi.CSize) -> i32;
+    fn portal_fd_begin(session_path: [u8], eis: bool) -> u64;
+    fn portal_fd_poll(handle: u64, mut fd: i32) -> i32;
+    fn portal_fd_close(handle: u64);
+    fn clip_watch_open(session_path: [u8]) -> u64;
+    fn clip_watch_close(handle: u64);
+    fn clip_watch_poll(handle: u64, timeout_ms: i32, mut out_buf: [u8], mut out_len: std.ffi.CSize) -> i32;
+    fn clip_set_selection(session_path: [u8], mimes_nl: [u8], mut err_buf: [u8]) -> i32;
+    fn clip_selection_read(session_path: [u8], mime: [u8], mut err_buf: [u8]) -> i32;
+    fn clip_selection_write(session_path: [u8], serial: u32, mut err_buf: [u8]) -> i32;
+    fn clip_selection_write_done(session_path: [u8], serial: u32, success: i32, mut err_buf: [u8]) -> i32;
+    fn notify_ask(app_name: [u8], title: [u8], body: [u8], actions_nl: [u8], allow_action: [u8], urgency: u8, expire_timeout: i32, timeout_ms: i32, eis_fd: i32, pw: [u64], mut out_id: u32) -> i32;
+    fn notify_close(id: u32) -> i32;
+    fn notify_show(app_name: [u8], replaces_id: u32, title: [u8], body: [u8], actions_nl: [u8], desktop_entry: [u8], expire_timeout: i32, mut out_id: u32) -> i32;
+    fn pw_connect(pw_fd: i32, node_id: u32, is_window: i32) -> u64;
+    fn pw_disconnect(handle: u64);
+    fn pw_status(handle: u64, mut seq_out: u64, mut w_out: u32, mut h_out: u32, mut fmt_out: u32, mut has_crop_out: i32, mut crop_x: i32, mut crop_y: i32, mut crop_w: u32, mut crop_h: u32, mut dropped_no_crop_out: u64, mut broken_out: i32) -> i32;
+    fn pw_copy_latest(handle: u64, mut dst: [u8], mut seq_out: u64, mut w_out: u32, mut h_out: u32, mut fmt_out: u32, mut has_crop_out: i32, mut crop_x: i32, mut crop_y: i32, mut crop_w: u32, mut crop_h: u32) -> i32;
+}
+
+pub layer DesktopIO.Live: DesktopIO needs { DesktopShim } {
+    fn spawn_orb_subprocess(exe_path: [u8], mut stdin_w_out: i32, mut stdout_r_out: i32, mut pid_out: i32) -> i32 {
+        DesktopShim.spawn_orb_subprocess(exe_path, mut stdin_w_out, mut stdout_r_out, mut pid_out)
     }
-    v
+    fn clip_deadline(deadline_ms: u64) {
+        DesktopShim.clip_deadline(deadline_ms)
+    }
+    fn portal_session_closed_poll(handle: u64) -> i32 {
+        DesktopShim.portal_session_closed_poll(handle)
+    }
+    fn portal_session_closed_close(handle: u64) {
+        DesktopShim.portal_session_closed_close(handle)
+    }
+    fn portal_register_app(app_id: [u8], mut err_buf: [u8]) -> i32 {
+        DesktopShim.portal_register_app(app_id, mut err_buf)
+    }
+    fn mutter_monitors(mut out_buf: [u8], mut out_len: std.ffi.CSize) -> i32 {
+        DesktopShim.mutter_monitors(mut out_buf, mut out_len)
+    }
+    fn portal_create_session(iface: [u8], timeout_ms: i32, mut out_buf: [u8], mut out_len: std.ffi.CSize, mut closed_watch: u64) -> i32 {
+        DesktopShim.portal_create_session(iface, timeout_ms, mut out_buf, mut out_len, mut closed_watch)
+    }
+    fn portal_close_session(session_path: [u8]) -> i32 {
+        DesktopShim.portal_close_session(session_path)
+    }
+    fn portal_select_devices(session_path: [u8], devices_mask: u32, persist_mode: u32, restore_token: [u8], timeout_ms: i32, mut err_buf: [u8]) -> i32 {
+        DesktopShim.portal_select_devices(session_path, devices_mask, persist_mode, restore_token, timeout_ms, mut err_buf)
+    }
+    fn portal_select_sources(session_path: [u8], source_types: u32, multiple: i32, cursor_mode: u32, has_persist: i32, persist_mode: u32, restore_token: [u8], timeout_ms: i32, mut err_buf: [u8]) -> i32 {
+        DesktopShim.portal_select_sources(session_path, source_types, multiple, cursor_mode, has_persist, persist_mode, restore_token, timeout_ms, mut err_buf)
+    }
+    fn portal_request_clipboard(session_path: [u8], mut err_buf: [u8]) -> i32 {
+        DesktopShim.portal_request_clipboard(session_path, mut err_buf)
+    }
+    fn portal_start(iface: [u8], session_path: [u8], timeout_ms: i32, mut out_buf: [u8], mut out_len: std.ffi.CSize) -> i32 {
+        DesktopShim.portal_start(iface, session_path, timeout_ms, mut out_buf, mut out_len)
+    }
+    fn portal_fd_begin(session_path: [u8], eis: bool) -> u64 {
+        DesktopShim.portal_fd_begin(session_path, eis)
+    }
+    fn portal_fd_poll(handle: u64, mut fd: i32) -> i32 {
+        DesktopShim.portal_fd_poll(handle, mut fd)
+    }
+    fn portal_fd_close(handle: u64) {
+        DesktopShim.portal_fd_close(handle)
+    }
+    fn clip_watch_open(session_path: [u8]) -> u64 {
+        DesktopShim.clip_watch_open(session_path)
+    }
+    fn clip_watch_close(handle: u64) {
+        DesktopShim.clip_watch_close(handle)
+    }
+    fn clip_watch_poll(handle: u64, timeout_ms: i32, mut out_buf: [u8], mut out_len: std.ffi.CSize) -> i32 {
+        DesktopShim.clip_watch_poll(handle, timeout_ms, mut out_buf, mut out_len)
+    }
+    fn clip_set_selection(session_path: [u8], mimes_nl: [u8], mut err_buf: [u8]) -> i32 {
+        DesktopShim.clip_set_selection(session_path, mimes_nl, mut err_buf)
+    }
+    fn clip_selection_read(session_path: [u8], mime: [u8], mut err_buf: [u8]) -> i32 {
+        DesktopShim.clip_selection_read(session_path, mime, mut err_buf)
+    }
+    fn clip_selection_write(session_path: [u8], serial: u32, mut err_buf: [u8]) -> i32 {
+        DesktopShim.clip_selection_write(session_path, serial, mut err_buf)
+    }
+    fn clip_selection_write_done(session_path: [u8], serial: u32, success: i32, mut err_buf: [u8]) -> i32 {
+        DesktopShim.clip_selection_write_done(session_path, serial, success, mut err_buf)
+    }
+    fn notify_ask(app_name: [u8], title: [u8], body: [u8], actions_nl: [u8], allow_action: [u8], urgency: u8, expire_timeout: i32, timeout_ms: i32, eis_fd: i32, pw: [u64], mut out_id: u32) -> i32 {
+        DesktopShim.notify_ask(app_name, title, body, actions_nl, allow_action, urgency, expire_timeout, timeout_ms, eis_fd, pw, mut out_id)
+    }
+    fn notify_close(id: u32) -> i32 {
+        DesktopShim.notify_close(id)
+    }
+    fn notify_show(app_name: [u8], replaces_id: u32, title: [u8], body: [u8], actions_nl: [u8], desktop_entry: [u8], expire_timeout: i32, mut out_id: u32) -> i32 {
+        DesktopShim.notify_show(app_name, replaces_id, title, body, actions_nl, desktop_entry, expire_timeout, mut out_id)
+    }
+    fn pw_connect(pw_fd: i32, node_id: u32, is_window: i32) -> u64 {
+        DesktopShim.pw_connect(pw_fd, node_id, is_window)
+    }
+    fn pw_disconnect(handle: u64) {
+        DesktopShim.pw_disconnect(handle)
+    }
+    fn pw_status(handle: u64, mut seq_out: u64, mut w_out: u32, mut h_out: u32, mut fmt_out: u32, mut has_crop_out: i32, mut crop_x: i32, mut crop_y: i32, mut crop_w: u32, mut crop_h: u32, mut dropped_no_crop_out: u64, mut broken_out: i32) -> i32 {
+        DesktopShim.pw_status(handle, mut seq_out, mut w_out, mut h_out, mut fmt_out, mut has_crop_out, mut crop_x, mut crop_y, mut crop_w, mut crop_h, mut dropped_no_crop_out, mut broken_out)
+    }
+    fn pw_copy_latest(handle: u64, mut dst: [u8], mut seq_out: u64, mut w_out: u32, mut h_out: u32, mut fmt_out: u32, mut has_crop_out: i32, mut crop_x: i32, mut crop_y: i32, mut crop_w: u32, mut crop_h: u32) -> i32 {
+        DesktopShim.pw_copy_latest(handle, mut dst, mut seq_out, mut w_out, mut h_out, mut fmt_out, mut has_crop_out, mut crop_x, mut crop_y, mut crop_w, mut crop_h)
+    }
 }

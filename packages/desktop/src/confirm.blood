@@ -62,7 +62,9 @@ pub fn notify_ask_live(
     title: str,
     body: str,
     timeout_ms: u64,
-) -> (NotifyAskOutcome, u32) needs { DesktopShim } fails { ConfirmError } {
+    eis_fd: i32,
+    pw: [u64],
+) -> (NotifyAskOutcome, u32) needs { DesktopShim, DesktopIO } fails { ConfirmError } {
     let escaped = xml_escape_notify(body)
     let app = str_bytes(NOTIFY_APP_NAME)
     let tb = str_bytes(title)
@@ -71,9 +73,9 @@ pub fn notify_ask_live(
     let allow = str_bytes(NOTIFY_ALLOW_ACTION)
     let eff_timeout = if timeout_ms > 2_147_483_647u64 { 2_147_483_647i32 } else { timeout_ms.to_i32() }
     let nid: u32 = 0
-    let rc = DesktopShim.notify_ask(
+    let rc = DesktopIO.notify_ask(
         app.view_of(), tb.view_of(), bb.view_of(), actions.view_of(), allow.view_of(),
-        NOTIFY_URGENCY_CRITICAL, NOTIFY_EXPIRE_NEVER, eff_timeout, mut nid,
+        NOTIFY_URGENCY_CRITICAL, NOTIFY_EXPIRE_NEVER, eff_timeout, eis_fd, pw, mut nid,
     )
     if rc < 0 {
         fail .NotifyFailed("notification ask failed")
@@ -85,10 +87,8 @@ pub fn notify_ask_live(
     } else {
         NotifyAskOutcome.Denied
     }
-    if outcome is .TimedOut && NOTIFY_CLOSE_ON_TIMEOUT {
-        if DesktopShim.notify_close(nid) < 0i32 {
-            fail .NotifyFailed("notification timeout close failed")
-        }
+    if outcome is .TimedOut && NOTIFY_CLOSE_ON_TIMEOUT && DesktopIO.notify_close(nid) < 0 {
+        fail .NotifyFailed("notification close failed")
     }
     (outcome, nid)
 }
@@ -99,9 +99,9 @@ pub fn notify_show_live(
     replaces_id: u32,
     title: str,
     body: str,
-) -> u32 needs { DesktopShim } fails { ConfirmError } {
+) -> u32 needs { DesktopShim, DesktopIO } fails { ConfirmError } {
     if body.is_empty() {
-        if replaces_id != 0u32 && DesktopShim.notify_close(replaces_id) < 0i32 {
+        if replaces_id != 0u32 && DesktopIO.notify_close(replaces_id) < 0i32 {
             fail .NotifyFailed("notification close failed")
         }
         return 0u32
@@ -113,7 +113,7 @@ pub fn notify_show_live(
     let actions = str_bytes("")
     let deb = str_bytes(UI_APP_ID)
     let out_id: u32 = replaces_id
-    let rc = DesktopShim.notify_show(
+    let rc = DesktopIO.notify_show(
         app.view_of(), replaces_id, tb.view_of(), bb.view_of(), actions.view_of(),
         deb.view_of(), NOTIFY_SHOW_EXPIRE_DEFAULT, mut out_id,
     )
@@ -164,46 +164,27 @@ pub fn confirm_execute_policy(
     }
 
     // Step 4: If allowed, re-snapshot up to 3x after calm to absorb pointer drift and detect >1% change.
-    // Fail closed: any missing or empty required patch (before or after) means changed=true,
-    // and keys are restored ONLY on allowed && !changed with complete equal evidence.
+    // Missing evidence denies approval. Complete but differing evidence requests a fresh look.
     let changed = false
     let taken: u64 = 0
     if allowed {
         let has_to = !before_to.is_empty() || !after_to_attempts.is_empty()
-        let before_complete = !before_at.is_empty() && (!has_to || !before_to.is_empty())
-        let at_attempts = if after_at_attempts.len() < CONFIRM_RESNAPSHOT_RETRIES {
-            after_at_attempts.len()
-        } else {
-            CONFIRM_RESNAPSHOT_RETRIES
-        }
-        let to_attempts = if !has_to {
-            0u64
-        } else if after_to_attempts.len() < CONFIRM_RESNAPSHOT_RETRIES {
-            after_to_attempts.len()
-        } else {
-            CONFIRM_RESNAPSHOT_RETRIES
-        }
-        let attempts = if at_attempts > to_attempts { at_attempts } else { to_attempts }
-        if !before_complete || attempts == 0u64 {
-            changed = true
-        } else {
-            changed = true
+        let attempts = std.num.min(CONFIRM_RESNAPSHOT_RETRIES,
+            std.num.max(after_at_attempts.len(),after_to_attempts.len()))
+        changed = true
+        allowed = !before_at.is_empty() && (!has_to || !before_to.is_empty()) && attempts != 0
+        if allowed {
             for i in 0u64..attempts {
                 taken += 1u64
-                if i < after_at_attempts.len() {
-                    let at_now = after_at_attempts[i].view_of()
-                    if !at_now.is_empty() && !patch_differs(before_at, at_now) {
-                        if !has_to {
-                            changed = false
-                            break
-                        } else if i < after_to_attempts.len() {
-                            let to_now = after_to_attempts[i].view_of()
-                            if !to_now.is_empty() && !patch_differs(before_to, to_now) {
-                                changed = false
-                                break
-                            }
-                        }
-                    }
+                if i >= after_at_attempts.len() || after_at_attempts[i].is_empty() ||
+                    (has_to && (i >= after_to_attempts.len() || after_to_attempts[i].is_empty())) {
+                    allowed = false
+                    break
+                }
+                if !patch_differs(before_at,after_at_attempts[i].view_of()) &&
+                    (!has_to || !patch_differs(before_to,after_to_attempts[i].view_of())) {
+                    changed = false
+                    break
                 }
             }
         }
@@ -223,4 +204,103 @@ pub fn confirm_execute_policy(
         closed_notification: closed_notification,
         resnapshots_taken: taken,
     }
+}
+
+priv fn calm_for_approval(mut s: ActiveSession) needs { DesktopShim, DesktopIO } fails { RpcError } {
+    let now = clock_ms()
+    let acted = Acted { started_ms: now, finished_ms: now }
+    let marks: Vec<MarkPoint> = []
+    let _ = settle_live(mut s,.Some(acted),default_settle_opts(),marks.view_of(),0,0)?
+}
+
+priv fn look_at(mut s: ActiveSession, at: MarkPoint, to: Option<MarkPoint>) -> (Vec<u8>,Vec<u8>)
+    needs { DesktopShim, DesktopIO } fails { RpcError } {
+    let pos = place(s,at)?
+    let dev = s.ei.active_pointer_dev
+    if !ei_grip_acquire(mut s.ei,dev) { fail input_error("Pointer unavailable") }
+    let result = try motion(mut s,pos)
+    ei_grip_release(mut s.ei,dev)
+    if result is .Err(err) { fail err }
+    if !flush_input(mut s) { fail input_error("Pointer unavailable") }
+    calm_for_approval(mut s)?
+    let hit = live_position(s,at)?
+    let patch = view_around_patch(s.view,hit.stream,at)
+    let other: Vec<u8> = []
+    if to is .Some(pt) {
+        let dest = live_position(s,pt)?
+        other = view_around_patch(s.view,dest.stream,pt)
+    }
+    (move patch,move other)
+}
+
+priv fn confirm_live(mut s: ActiveSession, kill: KillLatch, client: u64,
+    title: str, text: str, at: Option<MarkPoint>, to: Option<MarkPoint>, timeout: u64)
+    -> str needs { DesktopShim, DesktopIO, bloody_stoop.HardGuard } fails { RpcError } {
+    if !s.has_capture || !s.has_input { fail input_error("Approvals need a session with capture and input") }
+    if to is .Some(pt) { let _ = live_position(s,pt)? }
+    if holding_has_any_button(s.holding) { fail input_error("Cannot approve with a held mouse button") }
+    let (release,lifted) = holding_lift(mut s.holding) catch { _ => fail input_error("Cannot lift held keys") }
+    if ei_release_entries(mut s.ei,release.view_of(),DesktopShim.clock_monotonic_us()) != 0 || !flush_input(mut s) {
+        s.broken = true
+        fail input_error("Cannot release held keys")
+    }
+    let group = s.ei.layout_group
+    let map_version = s.keymap_generation
+    let before: (Vec<u8>,Vec<u8>) = ([],[])
+    if at is .Some(pt) { before = look_at(mut s,pt,to)? }
+    if interrupted() is .Some(err) { fail err }
+    let answer = try notify_ask_live(title,text,timeout,s.eis_fd,s.pw.view_of())
+    if interrupted() is .Some(err) { fail err }
+    if !session_health(mut s) { fail input_error("Session closed") }
+    let .Ok((outcome,_)) = answer else { fail rpc_error(RPC_ERR_PORTAL,"Notification failed") }
+    let missing_before = before.0.is_empty() || (to is .Some(_) && before.1.is_empty())
+    let allowed = outcome is .Allowed && !missing_before
+    let changed = missing_before
+    if !allowed {
+        let now = clock_ms()
+        s.last_acted = .Some(Acted { started_ms: now, finished_ms: now })
+    } else {
+        if at is .Some(pt) {
+            calm_for_approval(mut s)?
+            let after: Vec<Vec<u8>> = []
+            let other: Vec<Vec<u8>> = []
+            for _ in 0u64..CONFIRM_RESNAPSHOT_RETRIES {
+                let (a,b) = look_at(mut s,pt,to)?
+                let complete = !a.is_empty() && (to is .None || !b.is_empty())
+                let same = complete && !patch_differs(before.0.view_of(),a.view_of()) &&
+                    (to is .None || !patch_differs(before.1.view_of(),b.view_of()))
+                after.push(move a)
+                if to is .Some(_) { other.push(move b) }
+                if !complete || same { break }
+            }
+            // The live lift already sent the releases. Run the same evidence
+            // policy with the now-empty tracker, then re-press through Strict.
+            let result = confirm_execute_policy(mut s.holding,kill,client,before.0.view_of(),before.1.view_of(),
+                outcome,false,after.view_of(),other.view_of(),clock_ms()) catch {
+                _ => fail input_error("Approval interrupted"),
+            }
+            allowed = result.allowed
+            changed = result.changed
+        }
+    }
+    if interrupted() is .Some(err) { fail err }
+    if allowed && !changed && !lifted.is_empty() {
+        let .Some(km) = s.keymap else { fail input_error("No keymap") }
+        let codes: Vec<u32> = []
+        for entry in lifted {
+            if entry.dev_id != s.ei.active_keyboard_dev || group != s.ei.layout_group || map_version != s.keymap_generation ||
+                !keymap_is_holdable(km,entry.code,group) { fail input_error("Keyboard changed") }
+            codes.push(entry.code)
+        }
+        let empty: Vec<u32> = []
+        let strokes = strokes_for_codes(km,group,empty.view_of(),codes) catch { _ => fail input_error("Unknown held key") }
+        s.guard_generation += 1
+        let proof = guard_check_key_press(mut s.guard,strokes.view_of(),.None,"",codes.view_of(),
+            s.session_id,client,s.guard_generation) catch {
+            GuardBridgeError.Blocked(why) => fail rpc_error(RPC_ERR_BLOCKED,why),
+        }
+        emit_keys_live(mut s,client,codes.view_of(),strokes.view_of(),move proof,true)?
+    }
+    let held = format_held_array(holding_names(s.holding).view_of())
+    "{\"allowed\":$allowed,\"changed\":$changed,\"held\":$held}"
 }

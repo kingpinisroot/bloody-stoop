@@ -1,0 +1,867 @@
+namespace bloody_stoop_app
+
+// Gate 8b voice-session host tests: device-free (scripted Transcriber /
+// VadOracle fakes, no microphone, no real models). They pin the session
+// lifecycle (start/finish/reset), the explicit EOF flush, and the rule
+// that Heard commands reach execution ONLY through JobManager (core
+// planner + HardGuard) while spoken approval never approves anything.
+
+priv layer SessionScriptVad: bloody_stoop_voice.VadOracle {
+    fn probability(frame: [f32], idx: u64) -> Result<bloody_stoop_voice.VadJudgement, bloody_stoop_voice.VadError> {
+        let p: f32 = if !frame.is_empty() && frame[0u64] >= 1.0 { 1.0 } else { 0.0 }
+        .Ok(bloody_stoop_voice.VadJudgement { first_frame: idx.to_i64(), probs: [p] })
+    }
+    fn flush() -> Result<Option<bloody_stoop_voice.VadJudgement>, bloody_stoop_voice.VadError> {
+        .Ok(.None)
+    }
+    fn reset() -> Result<(), bloody_stoop_voice.VadError> {
+        .Ok(())
+    }
+}
+
+// Judges frames normally (like SessionScriptVad) but its reset always
+// fails: used to prove a failed reset latches Faulted even when the
+// session was happily Running (not already faulted by a VAD failure).
+priv layer SessionResetFailOnlyVad: bloody_stoop_voice.VadOracle {
+    fn probability(frame: [f32], idx: u64) -> Result<bloody_stoop_voice.VadJudgement, bloody_stoop_voice.VadError> {
+        let p: f32 = if !frame.is_empty() && frame[0u64] >= 1.0 { 1.0 } else { 0.0 }
+        .Ok(bloody_stoop_voice.VadJudgement { first_frame: idx.to_i64(), probs: [p] })
+    }
+    fn flush() -> Result<Option<bloody_stoop_voice.VadJudgement>, bloody_stoop_voice.VadError> {
+        .Ok(.None)
+    }
+    fn reset() -> Result<(), bloody_stoop_voice.VadError> {
+        .Err(.Failed { detail: "synthetic vad reset failure" })
+    }
+}
+
+priv layer SessionScriptTranscriber(words_list: Vec<str>): bloody_stoop_voice.Transcriber {
+    fn transcribe(pcm: [f32], _language: bloody_stoop_voice.Language) -> str fails { bloody_stoop_voice.TranscribeError } {
+        let out: Vec<str> = []
+        let last: u64 = 0u64
+        let n_frames = pcm.len() / bloody_stoop_voice.SEG_FRAME
+        for i in 0u64..n_frames {
+            let v = pcm[i * bloody_stoop_voice.SEG_FRAME]
+            let w: u64 = if v >= 1.0 { v.to_u64() } else { 0u64 }
+            if w != last && w > 0u64 && w <= words_list.len() {
+                out.push(words_list[w - 1u64].clone())
+            }
+            last = w
+        }
+        std.text.join(out, " ")
+    }
+    fn glance_ms() -> u64 { 0u64 }
+}
+
+// Lag-by-2 VAD with index-encoded loud frames [40, 70): judgement for
+// frame i-2 arrives at feed i, and flush() returns the last two frames.
+// The EOF-flush test feeds 40 quiet + 30 loud + 29 quiet frames, so the
+// sentence can only end when flush_audio() judges the final two frames.
+priv layer SessionLagVad: bloody_stoop_voice.VadOracle {
+    fn probability(_frame: [f32], index: u64) -> Result<bloody_stoop_voice.VadJudgement, bloody_stoop_voice.VadError> {
+        let idx = index.to_i64()
+        if idx < 2i64 {
+            return .Err(.NotJudgedYet)
+        }
+        let target = idx - 2i64
+        let p: f32 = if target >= 40i64 && target < 70i64 { 1.0 } else { 0.0 }
+        .Ok(bloody_stoop_voice.VadJudgement { first_frame: target, probs: [p] })
+    }
+    fn flush() -> Result<Option<bloody_stoop_voice.VadJudgement>, bloody_stoop_voice.VadError> {
+        .Ok(.Some(bloody_stoop_voice.VadJudgement { first_frame: 158i64, probs: [0.0, 0.0] }))
+    }
+    fn reset() -> Result<(), bloody_stoop_voice.VadError> {
+        .Ok(())
+    }
+}
+
+priv layer SessionResetFailVad: bloody_stoop_voice.VadOracle {
+    fn probability(_frame: [f32], _idx: u64) -> Result<bloody_stoop_voice.VadJudgement, bloody_stoop_voice.VadError> {
+        .Err(.Failed { detail: "synthetic vad failure" })
+    }
+    fn flush() -> Result<Option<bloody_stoop_voice.VadJudgement>, bloody_stoop_voice.VadError> {
+        .Ok(.None)
+    }
+    fn reset() -> Result<(), bloody_stoop_voice.VadError> {
+        .Err(.Failed { detail: "synthetic vad reset failure" })
+    }
+}
+
+priv fn session_frame(val: f32) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for _i in 0u64..bloody_stoop_voice.SEG_FRAME {
+        out.push(val)
+    }
+    out
+}
+
+priv fn session_feed_n(
+    mut s: VoiceSession, mut into: Vec<bloody_stoop_voice.VoiceEvent>, val: f32, n: u64
+) needs { bloody_stoop_voice.Transcriber, bloody_stoop_voice.VadOracle } {
+    let f = session_frame(val)
+    for _i in 0u64..n {
+        let evs = s.feed_frame(f.view_of())
+        for ev in move evs {
+            into.push(move ev)
+        }
+    }
+}
+
+priv fn count_heard(events: [bloody_stoop_voice.VoiceEvent]) -> u64 {
+    let heard: u64 = 0u64
+    for ev in events {
+        if ev is .Heard(_) {
+            heard += 1u64
+        }
+    }
+    heard
+}
+
+test "voice_session_routes_heard_through_jobmanager" {
+    provide { std.sys.Process.Test,  bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, SessionScriptVad, SessionScriptTranscriber(["Stoop", "scroll", "down"]), FakeDaemonRpcOk, HostModel.Unavailable } {
+        let mgr = JobManager.new(false, "/home/user")
+        let s = VoiceSession.new(.No, .Auto, "safe")
+        assert s.start()
+        assert s.is_running()
+        let evs: Vec<bloody_stoop_voice.VoiceEvent> = []
+        session_feed_n(mut s, mut evs, 0.0f32, 40u64)
+        session_feed_n(mut s, mut evs, 1.0f32, 10u64)
+        session_feed_n(mut s, mut evs, 2.0f32, 10u64)
+        session_feed_n(mut s, mut evs, 3.0f32, 10u64)
+        session_feed_n(mut s, mut evs, 0.0f32, 70u64)
+        assert count_heard(evs.view_of()) == 1u64
+        let rep = s.route_events(mut mgr, move evs)
+        assert rep.heard == 1u64
+        assert rep.routed_ok == 1u64
+        assert rep.routed_err == 0u64
+        // The command ran as a completed instant job through the real
+        // JobManager -> planner -> HardGuard path.
+        let .Some(j) = mgr.last else { assert false }
+        assert j.state == "done"
+        assert j.provider == "instant"
+    }
+}
+
+test "voice_session_onlyclicks_never_approves" {
+    provide { std.sys.Process.Test,  bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, SessionScriptVad, SessionScriptTranscriber(["Ja"]), DaemonRpc.Unconnected, HostModel.Unavailable } {
+        let mgr = JobManager.new(true, "/home/user")
+        let s = VoiceSession.new(.Asking, .Auto, "safe")
+        assert s.start()
+        let evs: Vec<bloody_stoop_voice.VoiceEvent> = []
+        session_feed_n(mut s, mut evs, 0.0f32, 40u64)
+        session_feed_n(mut s, mut evs, 1.0f32, 10u64)
+        session_feed_n(mut s, mut evs, 0.0f32, 70u64)
+        assert evs == [.OnlyClicks]
+        let rep = s.route_events(mut mgr, move evs)
+        assert rep.only_clicks == 1u64
+        assert rep.heard == 0u64
+        assert rep.results.is_empty()
+        // Spoken "yes" created no job and granted no approval: a
+        // critical instant command still requires a reachable approval dialog.
+        assert mgr.last is .None
+        let declined = mgr.run_task(TaskRequest { task: "press delete", access: "safe", wait: true }, .All)
+        assert declined.is_error
+        assert declined.json.contains("unavailable") && !declined.json.contains("declined")
+    }
+}
+
+test "voice_session_eof_flush_judges_lookahead" {
+    provide { SessionLagVad, SessionScriptTranscriber(["Stoop", "scroll", "down"]) } {
+        let s = VoiceSession.new(.No, .Auto, "safe")
+        assert s.start()
+        let evs: Vec<bloody_stoop_voice.VoiceEvent> = []
+        for i in 0u64..99u64 {
+            let val: f32 = if i < 40u64 {
+                0.0f32
+            } else if i < 50u64 {
+                1.0f32
+            } else if i < 60u64 {
+                2.0f32
+            } else if i < 70u64 {
+                3.0f32
+            } else {
+                0.0f32
+            }
+            let f = session_frame(val)
+            let fresh = s.feed_frame(f.view_of())
+            for ev in move fresh {
+                evs.push(move ev)
+            }
+        }
+        // The last two frames are still unjudged lookahead: no command yet.
+        assert s.engine.vad_lag_frames() == 2u64
+        assert count_heard(evs.view_of()) == 0u64
+        // EOF: finish() must explicitly flush_audio() and only then Heard.
+        let tail = s.finish()
+        assert count_heard(tail.view_of()) == 1u64
+        assert s.state() == .Stopped
+        assert s.engine.vad_lag_frames() == 0u64
+    }
+}
+
+test "voice_session_mic_failure_faults_and_reset_recovers" {
+    provide { SessionScriptVad, SessionScriptTranscriber(["Stoop"]) } {
+        let s = VoiceSession.new(.No, .Auto, "safe")
+        assert s.start()
+        let evs: Vec<bloody_stoop_voice.VoiceEvent> = []
+        session_feed_n(mut s, mut evs, 0.0f32, 5u64)
+        let fail_read = bloody_stoop_voice.MicRead.Failed { detail: "synthetic mic failure" }
+        let on_fail = s.feed_mic_read(move fail_read)
+        assert on_fail.is_empty()
+        assert s.state() == .Faulted
+        // Faulted sessions drop further frames instead of processing them.
+        let f = session_frame(1.0f32)
+        assert s.feed_frame(f.view_of()).is_empty()
+        // Confirmed reset against the live oracle recovers the session.
+        assert s.reset() == .Ok(())
+        assert s.state() == .Stopped
+        assert s.start()
+    }
+    provide { SessionResetFailVad, SessionScriptTranscriber(["Stoop"]) } {
+        let s = VoiceSession.new(.No, .Auto, "safe")
+        assert s.start()
+        let f = session_frame(1.0f32)
+        let evs = s.feed_frame(f.view_of())
+        assert count_heard(evs.view_of()) == 0u64
+        assert s.state() == .Faulted
+        // A failed source reset must NOT claim recovery.
+        let rc = s.reset()
+        assert rc != .Ok(())
+        assert s.state() == .Faulted
+    }
+}
+
+test "voice_session_start_finish_gating" {
+    provide { SessionScriptVad, SessionScriptTranscriber(["Stoop"]) } {
+        let s = VoiceSession.new(.No, .Auto, "safe")
+        let f = session_frame(0.0f32)
+        // Never started: frames are dropped, finish is a no-op.
+        assert s.feed_frame(f.view_of()).is_empty()
+        assert s.finish().is_empty()
+        assert s.start()
+        assert !s.start()
+        let evs: Vec<bloody_stoop_voice.VoiceEvent> = []
+        session_feed_n(mut s, mut evs, 0.0f32, 3u64)
+        let _tail = s.finish()
+        assert s.state() == .Stopped
+        assert s.feed_frame(f.view_of()).is_empty()
+        // EOF via MicRead.Eof also goes through finish()/flush.
+        assert s.start()
+        let eof_read = bloody_stoop_voice.MicRead.Eof
+        let eof_evs = s.feed_mic_read(move eof_read)
+        assert eof_evs.is_empty()
+        assert s.state() == .Stopped
+    }
+}
+
+test "voice_session_interrupt_without_dispatch_is_noop" {
+    provide { std.sys.Process.Test,  bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, FakeDaemonRpcOk, HostModel.Unavailable } {
+        std.sys.Env.Test.set("GEMINI_API_KEY", "[REDACTED]")
+        std.sys.Env.Test.set("BLOODY_STOOP_PROVIDER", "gemini")
+        let mgr = JobManager.new(true, "/home/user")
+        let s = VoiceSession.new(.Agent, .Auto, "safe")
+        // No active job can exist (model dispatch is not implemented
+        // and wait=false no longer fakes "running"): Interrupt is a
+        // counted no-op and never invents a cancellation.
+        let rep0 = s.route_events(mut mgr, [.Interrupt("stop")])
+        assert rep0.interrupts == 1u64
+        assert rep0.results.is_empty()
+        let started = mgr.run_task(TaskRequest { task: "Read this screen", turbo: true, wait: false }, .All)
+        assert started.is_error
+        assert !started.json.contains("\"done\":true")
+        assert mgr.active_id is .None
+        let rep = s.route_events(mut mgr, [.Interrupt("stop"), .Pause, .Resume])
+        assert rep.interrupts == 1u64
+        assert rep.pauses == 1u64
+        assert rep.resumes == 1u64
+        assert mgr.active_id is .None
+        let .Some(j) = mgr.last else { assert false }
+        assert j.state == "error"
+    }
+}
+
+test "voice_session_live_missing_models_never_opens_mic" {
+    // Models-first guarantee: with a missing models dir the live host
+    // must fail with the model error (NotInstalled) and can never reach
+    // the (here deliberately nonexistent) microphone program.
+    let direct = provide { bloody_stoop_voice.TranscribeNativeRoot, std.sys.SystemFs, std.os.Libc } {
+        match try bloody_stoop_voice.open_local_stt_pin("/nonexistent-bloody-stoop-models", "parakeet") {
+            .Ok(e) => {
+                bloody_stoop_voice.LocalStt.close(move e)
+                0u64
+            },
+            .Err(e) => match e {
+                .NotInstalled => 1u64,
+                _ => 0u64,
+            },
+        }
+    }
+    assert direct == 1u64
+    let routed = provide {  bloody_stoop_voice.TranscribeNativeRoot, bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, std.sys.Process.Test, FakeDaemonRpcOk, HostModel.Unavailable } {
+        let mgr = JobManager.new(false, "/home/user")
+        let res = run_voice_session_live(
+            mut mgr, "/nonexistent-bloody-stoop-models", "parakeet", "/definitely/missing-pw-record-8b", 0u64, "safe"
+        )
+        assert mgr.last is .None
+        res
+    }
+    assert routed is .Err(.NotInstalled)
+}
+
+test "voice_cli_parse" {
+    assert parse_cli(["voice"])?.kind == .Voice
+    // --yes is the explicit screenshot-consent path (never approval).
+    assert parse_cli(["voice", "--yes"])?.kind == .Voice
+    assert parse_cli(["voice", "--yes"])?.yes == true
+    assert parse_cli(["voice"])?.yes == false
+    assert (try parse_cli(["voice", "scroll down"])) is .Err(_)
+    // Help must not claim "3s of silence": the deaf timeout is 3s
+    // without audio BYTES from the capture process.
+    assert HELP_TEXT.contains("without audio data")
+    assert !HELP_TEXT.contains("3s of silence")
+    assert !HELP_TEXT.contains("seconds of silence")
+}
+
+// DeepSeek finding (5): finish() at EOF must end an active sentence
+// (flush alone does not), and a restarted session must hear the next
+// command cleanly (no stale segmenter/draft state across restart).
+test "voice_session_finish_ends_sentence_and_restart" {
+    provide { std.sys.Process.Test,  bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, SessionScriptVad, SessionScriptTranscriber(["Stoop", "scroll", "down"]), FakeDaemonRpcOk, HostModel.Unavailable } {
+        let mgr = JobManager.new(false, "/home/user")
+        let s = VoiceSession.new(.No, .Auto, "safe")
+        assert s.start()
+        let evs: Vec<bloody_stoop_voice.VoiceEvent> = []
+        session_feed_n(mut s, mut evs, 0.0f32, 40u64)
+        session_feed_n(mut s, mut evs, 1.0f32, 10u64)
+        session_feed_n(mut s, mut evs, 2.0f32, 10u64)
+        session_feed_n(mut s, mut evs, 3.0f32, 10u64)
+        session_feed_n(mut s, mut evs, 0.0f32, 5u64)
+        // Only 5 trailing quiet frames (< patience): no Heard yet.
+        assert count_heard(evs.view_of()) == 0u64
+        let tail = s.finish()
+        assert count_heard(tail.view_of()) == 1u64
+        assert s.state() == .Stopped
+        let rep1 = s.route_events(mut mgr, move tail)
+        assert rep1.routed_ok == 1u64
+        // Restart: a second identical command must be heard and routed.
+        assert s.start()
+        let evs2: Vec<bloody_stoop_voice.VoiceEvent> = []
+        session_feed_n(mut s, mut evs2, 0.0f32, 40u64)
+        session_feed_n(mut s, mut evs2, 1.0f32, 10u64)
+        session_feed_n(mut s, mut evs2, 2.0f32, 10u64)
+        session_feed_n(mut s, mut evs2, 3.0f32, 10u64)
+        session_feed_n(mut s, mut evs2, 0.0f32, 5u64)
+        let tail2 = s.finish()
+        assert count_heard(tail2.view_of()) == 1u64
+        let rep2 = s.route_events(mut mgr, move tail2)
+        assert rep2.routed_ok == 1u64
+        assert rep1.heard + rep2.heard == 2u64
+    }
+}
+
+// DeepSeek finding (5): a failed reset must latch Faulted even when
+// the session was Running fine (not only after a VAD failure).
+test "voice_session_reset_failure_latches_faulted" {
+    provide { SessionResetFailOnlyVad, SessionScriptTranscriber(["Stoop"]) } {
+        let s = VoiceSession.new(.No, .Auto, "safe")
+        assert s.start()
+        let evs: Vec<bloody_stoop_voice.VoiceEvent> = []
+        session_feed_n(mut s, mut evs, 0.0f32, 5u64)
+        assert s.state() == .Running
+        let rc = s.reset()
+        assert rc != .Ok(())
+        assert s.state() == .Faulted
+    }
+}
+
+// DeepSeek finding (3): the producer/consumer queue is bounded and
+// overflow is counted (dropped_frames), never silent loss.
+test "voice_session_queue_bounded_drops_counted" {
+    provide { SessionScriptVad, SessionScriptTranscriber(["Stoop"]) } {
+        let s = VoiceSession.new(.No, .Auto, "safe")
+        assert s.start()
+        let f = session_frame(0.0f32)
+        let accepted: u64 = 0u64
+        for _i in 0u64..(SESSION_QUEUE_MAX + 72u64) {
+            if s.queue_frame(f.view_of()) {
+                accepted += 1u64
+            }
+        }
+        assert accepted == SESSION_QUEUE_MAX
+        assert s.queued_frames() == SESSION_QUEUE_MAX
+        assert s.dropped_frames() == 72u64
+        let evs = s.process_queued()
+        assert s.queued_frames() == 0u64
+        assert count_heard(evs.view_of()) == 0u64
+    }
+}
+
+// DeepSeek finding (2): a flush fault at EOF/Deaf/FrameLimit must
+// override the terminal end status so the CLI exits non-zero.
+test "voice_end_fault_overrides_terminal_end" {
+    assert end_after_finish(.MicEof, .Faulted) == .VadFaulted
+    assert end_after_finish(.MicDeaf, .Faulted) == .VadFaulted
+    assert end_after_finish(.FrameLimit, .Faulted) == .VadFaulted
+    assert end_after_finish(.MicEof, .Stopped) == .MicEof
+    assert end_after_finish(.MicDeaf, .Stopped) == .MicDeaf
+    assert end_after_finish(.FrameLimit, .Running) == .FrameLimit
+    assert end_after_finish(.MicFailed, .Faulted) == .MicFailed
+}
+
+// DeepSeek findings (1)+(4): a critical Heard command is declined by
+// JobManager (voice never approves), Hearing is tracked in the report,
+// and consent errors are surfaced redacted via last_error: without
+// --yes a model task fails on screenshot consent; with --yes it gets
+// past consent and fails honestly at the (not yet dispatched) model
+// execution step instead of a consent error.
+test "voice_session_heard_declined_and_consent_errors" {
+    provide { std.sys.Process.Test,  bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, SessionScriptVad, SessionScriptTranscriber(["Stoop", "press", "delete"]), DaemonRpc.Unconnected, HostModel.Unavailable } {
+        let mgr = JobManager.new(true, "/home/user")
+        let s = VoiceSession.new(.No, .Auto, "safe")
+        assert s.start()
+        let evs: Vec<bloody_stoop_voice.VoiceEvent> = []
+        session_feed_n(mut s, mut evs, 0.0f32, 40u64)
+        session_feed_n(mut s, mut evs, 1.0f32, 10u64)
+        session_feed_n(mut s, mut evs, 2.0f32, 10u64)
+        session_feed_n(mut s, mut evs, 3.0f32, 10u64)
+        session_feed_n(mut s, mut evs, 0.0f32, 70u64)
+        assert count_heard(evs.view_of()) == 1u64
+        let rep = s.route_events(mut mgr, move evs)
+        assert rep.heard == 1u64
+        assert rep.routed_err == 1u64
+        assert rep.routed_ok == 0u64
+        assert rep.last_error.contains("unavailable") && !rep.last_error.contains("declined")
+        // Hearing attention was tracked through the batch.
+        assert rep.hearing_seen
+        assert rep.hearing == false
+    }
+    provide { std.sys.Process.Test,  bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, FakeDaemonRpcOk, HostModel.Unavailable } {
+        std.sys.Env.Test.set("GEMINI_API_KEY", "[REDACTED]")
+        std.sys.Env.Test.set("BLOODY_STOOP_PROVIDER", "gemini")
+        let s = VoiceSession.new(.No, .Auto, "safe")
+        // Without --yes: screenshot consent blocks the model task.
+        let mgr_no = JobManager.new(false, "/home/user")
+        let rep_no = s.route_events(mut mgr_no, [.Heard("Read this screen")])
+        assert rep_no.routed_err == 1u64
+        assert rep_no.last_error.contains("Screenshot consent required")
+        assert !rep_no.last_error.contains("[REDACTED]")
+        // With --yes: consent passes; execution honestly unavailable.
+        let mgr_yes = JobManager.new(true, "/home/user")
+        let rep_yes = s.route_events(mut mgr_yes, [.Heard("Read this screen")])
+        assert rep_yes.routed_err == 1u64
+        assert !rep_yes.last_error.contains("\"done\":true")
+        assert !rep_yes.last_error.contains("Screenshot consent required")
+        assert !rep_yes.last_error.contains("[REDACTED]")
+    }
+}
+
+// --- Fix round 3 tests (DeepSeek findings 2,3,4,5,6) ---
+
+// Slow STT fake: burns ~60ms of wall time per transcribe call so a
+// batch measurably exceeds the session slow-batch threshold.
+priv layer SessionSlowTranscriber(words_list: Vec<str>): bloody_stoop_voice.Transcriber {
+    fn transcribe(pcm: [f32], _language: bloody_stoop_voice.Language) -> str fails { bloody_stoop_voice.TranscribeError } {
+        let start = std.perf.now_ns()
+        let sink: u64 = 0u64
+        while std.perf.now_ns() - start < 60_000_000u64 {
+            sink += 1u64
+        }
+        let _burned = sink
+        let out: Vec<str> = []
+        let last: u64 = 0u64
+        let n_frames = pcm.len() / bloody_stoop_voice.SEG_FRAME
+        for i in 0u64..n_frames {
+            let v = pcm[i * bloody_stoop_voice.SEG_FRAME]
+            let w: u64 = if v >= 1.0 { v.to_u64() } else { 0u64 }
+            if w != last && w > 0u64 && w <= words_list.len() {
+                out.push(words_list[w - 1u64].clone())
+            }
+            last = w
+        }
+        std.text.join(out, " ")
+    }
+    fn glance_ms() -> u64 { 0u64 }
+}
+
+test "voice_session_slow_batch_measured" {
+    // The pump (same code the live loop calls) measures the FULL
+    // processing+routing gap since the mic read, not just feed_frame.
+    provide { std.sys.Process.Test,  bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, SessionScriptVad, SessionSlowTranscriber(["Stoop"]), FakeDaemonRpcOk, HostModel.Unavailable } {
+        let mgr = JobManager.new(false, "/home/user")
+        let s = VoiceSession.new(.No, .Auto, "safe")
+        s.gap_abort_ns = 50_000_000u64
+        assert s.start()
+        let f = session_frame(1.0f32)
+        for _i in 0u64..40u64 {
+            let _accepted = s.queue_frame(f.view_of())
+        }
+        let _rep = s.pump_if_ready(mut mgr)
+        assert s.max_batch_ns() >= 50_000_000u64
+        assert s.max_gap_ns() >= 50_000_000u64
+        assert s.gap_aborted()
+    }
+    provide { SessionScriptVad, SessionScriptTranscriber(["Stoop", "scroll", "down"]) } {
+        let s = VoiceSession.new(.No, .Auto, "safe")
+        assert s.start()
+        let evs: Vec<bloody_stoop_voice.VoiceEvent> = []
+        session_feed_n(mut s, mut evs, 1.0f32, 10u64)
+        assert !s.gap_aborted()
+        assert s.max_gap_ns() == 0u64
+    }
+}
+
+test "voice_session_gap_abort_single_event_not_cumulative" {
+    let s = VoiceSession.new(.No, .Auto, "safe")
+    // 100 small gaps never abort (no cumulative false trigger).
+    for _i in 0u64..100u64 {
+        assert !s.note_gap(100_000_000u64)
+    }
+    assert !s.gap_aborted()
+    assert s.max_gap_ns() == 100_000_000u64
+    // One gap beyond the abort limit aborts immediately.
+    assert s.note_gap(3_000_000_000u64)
+    assert s.gap_aborted()
+    assert s.max_gap_ns() == 3_000_000_000u64
+}
+
+test "voice_session_pump_below_batch_is_idle" {
+    provide { std.sys.Process.Test,  bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, SessionScriptVad, SessionScriptTranscriber(["Stoop"]), FakeDaemonRpcOk, HostModel.Unavailable } {
+        let mgr = JobManager.new(false, "/home/user")
+        let s = VoiceSession.new(.No, .Auto, "safe")
+        assert s.start()
+        let f = session_frame(0.0f32)
+        for _i in 0u64..7u64 {
+            let _accepted = s.queue_frame(f.view_of())
+        }
+        // Below SESSION_BATCH the pump (live control flow) stays idle.
+        let rep = s.pump_if_ready(mut mgr)
+        assert rep.heard == 0u64
+        assert rep.results.is_empty()
+        assert s.queued_frames() == 7u64
+        let _accepted = s.queue_frame(f.view_of())
+        let _rep2 = s.pump_if_ready(mut mgr)
+        assert s.queued_frames() == 0u64
+        assert !s.gap_aborted()
+    }
+}
+
+test "voice_session_pause_resume_drives_engine_busy" {
+    provide { std.sys.Process.Test,  bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, SessionScriptVad, SessionScriptTranscriber(["Stoop", "pause", "weiter", "scroll", "down"]), FakeDaemonRpcOk, HostModel.Unavailable } {
+        let mgr = JobManager.new(false, "/home/user")
+        let s = VoiceSession.new(.No, .Auto, "safe")
+        assert s.start()
+        // Named "Stoop pause" -> Pause event -> engine Busy.Paused,
+        // while listening CONTINUES (frames still fed, not dropped).
+        let evs: Vec<bloody_stoop_voice.VoiceEvent> = []
+        session_feed_n(mut s, mut evs, 0.0f32, 40u64)
+        session_feed_n(mut s, mut evs, 1.0f32, 10u64)
+        session_feed_n(mut s, mut evs, 2.0f32, 10u64)
+        session_feed_n(mut s, mut evs, 0.0f32, 70u64)
+        let rep_pause = s.route_events(mut mgr, move evs)
+        assert rep_pause.pauses == 1u64
+        assert s.is_paused()
+        // Overheard clear "weiter" while Paused -> Resume event.
+        let evs2: Vec<bloody_stoop_voice.VoiceEvent> = []
+        session_feed_n(mut s, mut evs2, 0.0f32, 40u64)
+        session_feed_n(mut s, mut evs2, 3.0f32, 10u64)
+        session_feed_n(mut s, mut evs2, 0.0f32, 70u64)
+        let rep_resume = s.route_events(mut mgr, move evs2)
+        assert rep_resume.resumes == 1u64
+        assert !s.is_paused()
+        // Back to normal: a named command is heard and routed.
+        let evs3: Vec<bloody_stoop_voice.VoiceEvent> = []
+        session_feed_n(mut s, mut evs3, 0.0f32, 40u64)
+        session_feed_n(mut s, mut evs3, 1.0f32, 10u64)
+        session_feed_n(mut s, mut evs3, 4.0f32, 10u64)
+        session_feed_n(mut s, mut evs3, 5.0f32, 10u64)
+        session_feed_n(mut s, mut evs3, 0.0f32, 70u64)
+        assert count_heard(evs3.view_of()) == 1u64
+        let rep3 = s.route_events(mut mgr, move evs3)
+        assert rep3.routed_ok == 1u64
+    }
+}
+
+test "voice_session_unfinished_sentence_ends_at_eof" {
+    provide { SessionScriptVad, SessionScriptTranscriber(["Stoop", "öffne", "und"]) } {
+        let s = VoiceSession.new(.No, .Auto, "safe")
+        assert s.start()
+        let evs: Vec<bloody_stoop_voice.VoiceEvent> = []
+        session_feed_n(mut s, mut evs, 0.0f32, 40u64)
+        session_feed_n(mut s, mut evs, 1.0f32, 10u64)
+        session_feed_n(mut s, mut evs, 2.0f32, 10u64)
+        session_feed_n(mut s, mut evs, 3.0f32, 10u64)
+        session_feed_n(mut s, mut evs, 0.0f32, 5u64)
+        // Trailing "und" => patience VOICE_UNFINISHED (60 frames): the
+        // 5 quiet frames cannot end the sentence on their own.
+        assert count_heard(evs.view_of()) == 0u64
+        let tail = s.finish()
+        assert count_heard(tail.view_of()) == 1u64
+    }
+}
+
+test "voice_model_task_wait_false_unavailable_honestly" {
+    provide { std.sys.Process.Test,  bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, FakeDaemonRpcOk, HostModel.Unavailable } {
+        std.sys.Env.Test.set("GEMINI_API_KEY", "[REDACTED]")
+        std.sys.Env.Test.set("BLOODY_STOOP_PROVIDER", "gemini")
+        let mgr = JobManager.new(true, "/home/user")
+        let res = mgr.run_task(TaskRequest { task: "Read this screen", turbo: true, wait: false }, .All)
+        // No fake "running": with no daemon socket and no live
+        // model layer the job must surface an honest error, never
+        // "done", and stay inactive.
+        assert res.is_error
+        assert !res.json.contains("\"done\":true")
+        assert mgr.active_id is .None
+    }
+}
+
+// --- Fix round 5 (DeepSeek re-check) ---
+
+test "voice_session_pump_gap_aborts_before_routing" {
+    provide { std.sys.Process.Test,  bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, SessionScriptVad, SessionSlowTranscriber(["Stoop"]), FakeDaemonRpcOk, HostModel.Unavailable } {
+        let mgr = JobManager.new(false, "/home/user")
+        let s = VoiceSession.new(.No, .Auto, "safe")
+        s.gap_abort_ns = 50_000_000u64
+        assert s.start()
+        let f = session_frame(1.0f32)
+        for _i in 0u64..40u64 {
+            let _accepted = s.queue_frame(f.view_of())
+        }
+        // Slow processing trips the gap BEFORE anything is routed:
+        // the batch is counted as unrouted, never silently executed.
+        let rep = s.pump_if_ready(mut mgr)
+        assert s.gap_aborted()
+        assert rep.results.is_empty()
+        assert rep.heard == 0u64
+        assert s.unrouted_events() > 0u64
+        assert mgr.last is .None
+    }
+}
+
+test "voice_session_route_guarded_aged_gap_skips_routing" {
+    provide { std.sys.Process.Test,  bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, SessionScriptVad, SessionScriptTranscriber(["Stoop"]), FakeDaemonRpcOk, HostModel.Unavailable } {
+        let mgr = JobManager.new(false, "/home/user")
+        let s = VoiceSession.new(.No, .Auto, "safe")
+        assert s.start()
+        // Aged t0 (3s in the past): the gap check fires before routing.
+        let old_t0 = std.perf.now_ns() - 3_000_000_000u64
+        let skipped = s.route_guarded(mut mgr, old_t0, [.Heard("scroll down")])
+        assert skipped.results.is_empty()
+        assert skipped.heard == 0u64
+        assert s.unrouted_events() == 1u64
+        assert mgr.last is .None
+        // Fresh t0 on a FRESH session (the aged skip latched
+        // gap_aborted on s, which route_guarded now respects):
+        // routed normally through JobManager.
+        let s2 = VoiceSession.new(.No, .Auto, "safe")
+        assert s2.start()
+        let fresh_t0 = std.perf.now_ns()
+        let routed = s2.route_guarded(mut mgr, fresh_t0, [.Heard("scroll down")])
+        assert routed.routed_ok == 1u64
+        assert routed.heard == 1u64
+        let .Some(j) = mgr.last else { assert false }
+        assert j.state == "done"
+    }
+}
+
+test "voice_session_drain_gap_aborts_before_routing" {
+    provide { std.sys.Process.Test,  bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, SessionScriptVad, SessionSlowTranscriber(["Stoop"]), FakeDaemonRpcOk, HostModel.Unavailable } {
+        let mgr = JobManager.new(false, "/home/user")
+        let s = VoiceSession.new(.No, .Auto, "safe")
+        s.gap_abort_ns = 50_000_000u64
+        assert s.start()
+        let f = session_frame(1.0f32)
+        for _i in 0u64..40u64 {
+            let _accepted = s.queue_frame(f.view_of())
+        }
+        // Terminal drain uses the same guard: slow processing aborts
+        // before routing, counted as unrouted.
+        let rep = s.drain_and_route(mut mgr)
+        assert s.gap_aborted()
+        assert rep.results.is_empty()
+        assert s.unrouted_events() > 0u64
+        assert mgr.last is .None
+    }
+}
+
+test "voice_terminal_end_matrix" {
+    assert terminal_end(.MicEof, .Stopped, true) == .Overloaded
+    assert terminal_end(.MicDeaf, .Stopped, true) == .Overloaded
+    assert terminal_end(.FrameLimit, .Stopped, true) == .Overloaded
+    assert terminal_end(.MicFailed, .Faulted, true) == .MicFailed
+    assert terminal_end(.MicEof, .Faulted, false) == .VadFaulted
+    assert terminal_end(.MicEof, .Stopped, false) == .MicEof
+    assert terminal_end(.MicDeaf, .Running, false) == .MicDeaf
+    assert terminal_end(.MicFailed, .Faulted, false) == .MicFailed
+}
+
+test "voice_session_queue_rejects_counted" {
+    provide { SessionScriptVad, SessionScriptTranscriber(["Stoop"]) } {
+        let s = VoiceSession.new(.No, .Auto, "safe")
+        let f = session_frame(0.0f32)
+        // Not running: the reject is counted, not silent.
+        assert !s.queue_frame(f.view_of())
+        assert s.dropped_frames() == 1u64
+        assert s.start()
+        assert s.queue_frame(f.view_of())
+        assert s.dropped_frames() == 1u64
+    }
+    provide { SessionResetFailVad, SessionScriptTranscriber(["Stoop"]) } {
+        let s = VoiceSession.new(.No, .Auto, "safe")
+        assert s.start()
+        let loud = session_frame(1.0f32)
+        let _evs = s.feed_frame(loud.view_of())
+        assert s.state() == .Faulted
+        assert !s.queue_frame(loud.view_of())
+        assert s.dropped_frames() == 1u64
+    }
+}
+
+test "voice_session_midbatch_fault_counts_remainder" {
+    provide { SessionResetFailVad, SessionScriptTranscriber(["Stoop"]) } {
+        let s = VoiceSession.new(.No, .Auto, "safe")
+        assert s.start()
+        let loud = session_frame(1.0f32)
+        for _i in 0u64..40u64 {
+            let _accepted = s.queue_frame(loud.view_of())
+        }
+        assert s.queued_frames() == 40u64
+        let _evs = s.process_queued()
+        assert s.state() == .Faulted
+        assert s.queued_frames() == 0u64
+        // First frame faulted the batch; the remaining 39 queued
+        // frames are counted as dropped, never silently swallowed.
+        assert s.dropped_frames() == 39u64
+    }
+}
+
+test "voice_session_pump_routes_whole_batch_events" {
+    provide { std.sys.Process.Test,  bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, SessionScriptVad, SessionScriptTranscriber(["Stoop", "scroll", "down"]), FakeDaemonRpcOk, HostModel.Unavailable } {
+        let mgr = JobManager.new(false, "/home/user")
+        let s = VoiceSession.new(.No, .Auto, "safe")
+        assert s.start()
+        // One full command queued as a single batch (90 frames):
+        // Hearing + Heard + Hearing(false) route together in one rep.
+        let quiet = session_frame(0.0f32)
+        let one = session_frame(1.0f32)
+        let two = session_frame(2.0f32)
+        let three = session_frame(3.0f32)
+        for _i in 0u64..25u64 { let _a = s.queue_frame(quiet.view_of()) }
+        for _i in 0u64..10u64 { let _a = s.queue_frame(one.view_of()) }
+        for _i in 0u64..10u64 { let _a = s.queue_frame(two.view_of()) }
+        for _i in 0u64..10u64 { let _a = s.queue_frame(three.view_of()) }
+        for _i in 0u64..35u64 { let _a = s.queue_frame(quiet.view_of()) }
+        assert s.queued_frames() == 90u64
+        let rep = s.pump_if_ready(mut mgr)
+        assert rep.heard == 1u64
+        assert rep.routed_ok == 1u64
+        assert rep.hearing_seen
+        assert rep.hearing == false
+        assert s.unrouted_events() == 0u64
+        assert !s.gap_aborted()
+    }
+}
+
+test "voice_model_unavailable_wording_precise" {
+    provide { std.sys.Process.Test,  bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, FakeDaemonRpcOk, HostModel.Unavailable } {
+        std.sys.Env.Test.set("GEMINI_API_KEY", "[REDACTED]")
+        std.sys.Env.Test.set("BLOODY_STOOP_PROVIDER", "gemini")
+        let mgr = JobManager.new(true, "/home/user")
+        let res = mgr.run_task(TaskRequest { task: "Read this screen", turbo: true, wait: true }, .All)
+        assert res.is_error
+        // The host orchestration ran but nothing could execute:
+        // the error must never claim execution or completion, and
+        // must not leak the configured key.
+        assert !res.json.contains("\"done\":true")
+        assert !res.json.contains("\"state\":\"done\"")
+        assert !res.json.contains("[REDACTED]")
+    }
+}
+
+// --- Fix round 6 (DeepSeek re-check): per-event gap guard ---
+
+test "voice_session_guard_stops_between_events" {
+    provide { std.sys.Process.Test,  bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, SessionScriptVad, SessionScriptTranscriber(["Stoop"]), FakeDaemonRpcOk, HostModel.Unavailable } {
+        let mgr = JobManager.new(false, "/home/user")
+        let s = VoiceSession.new(.No, .Auto, "safe")
+        // Tiny gap limit: the pre-first-event check passes (entry is
+        // immediate), the first real routing (planner via core) takes
+        // longer than 50us, so the guard must stop BEFORE event two.
+        s.gap_abort_ns = 50_000u64
+        assert s.start()
+        let t0 = std.perf.now_ns()
+        let rep = s.route_guarded(mut mgr, t0, [.Heard("scroll down"), .Heard("scroll down")])
+        assert rep.heard == 1u64
+        assert rep.routed_ok == 1u64
+        assert s.unrouted_events() == 1u64
+        assert s.gap_aborted()
+        let .Some(j) = mgr.last else { assert false }
+        assert j.state == "done"
+    }
+}
+
+test "voice_session_guard_respects_existing_abort" {
+    provide { std.sys.Process.Test,  bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, SessionScriptVad, SessionScriptTranscriber(["Stoop"]), FakeDaemonRpcOk, HostModel.Unavailable } {
+        let mgr = JobManager.new(false, "/home/user")
+        let s = VoiceSession.new(.No, .Auto, "safe")
+        assert s.start()
+        assert s.note_gap(3_000_000_000u64)
+        assert s.gap_aborted()
+        // Fresh t0, but the latched abort must skip ALL routing.
+        let skipped = s.route_guarded(mut mgr, std.perf.now_ns(), [.Heard("scroll down"), .Heard("scroll down")])
+        assert skipped.heard == 0u64
+        assert skipped.results.is_empty()
+        assert s.unrouted_events() == 2u64
+        assert mgr.last is .None
+    }
+}
+
+test "voice_session_drain_abort_blocks_tail_routing" {
+    provide { std.sys.Process.Test,  bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, SessionScriptVad, SessionSlowTranscriber(["Stoop"]), FakeDaemonRpcOk, HostModel.Unavailable } {
+        let mgr = JobManager.new(false, "/home/user")
+        let s = VoiceSession.new(.No, .Auto, "safe")
+        s.gap_abort_ns = 50_000_000u64
+        assert s.start()
+        let f = session_frame(1.0f32)
+        for _i in 0u64..40u64 {
+            let _accepted = s.queue_frame(f.view_of())
+        }
+        // Terminal drain trips the gap abort (slow STT)...
+        let drain_rep = s.drain_and_route(mut mgr)
+        assert drain_rep.results.is_empty()
+        assert s.gap_aborted()
+        let unrouted_after_drain = s.unrouted_events()
+        assert unrouted_after_drain > 0u64
+        // ...so the EOF/FrameLimit tail must NOT be routed afterwards,
+        // even with a fresh timestamp (latched abort respected).
+        let tail_rep = s.route_guarded(mut mgr, std.perf.now_ns(), [.Heard("scroll down")])
+        assert tail_rep.results.is_empty()
+        assert tail_rep.heard == 0u64
+        assert s.unrouted_events() == unrouted_after_drain + 1u64
+        assert mgr.last is .None
+    }
+}
+
+test "voice_session_micfailed_tail_is_guarded" {
+    provide { std.sys.Process.Test,  bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, SessionScriptVad, SessionScriptTranscriber(["Stoop"]), FakeDaemonRpcOk, HostModel.Unavailable } {
+        let mgr = JobManager.new(false, "/home/user")
+        let s = VoiceSession.new(.No, .Auto, "safe")
+        assert s.start()
+        let fail_read = bloody_stoop_voice.MicRead.Failed { detail: "synthetic mic failure" }
+        let evs = s.feed_mic_read(move fail_read)
+        assert s.state() == .Faulted
+        // The MicFailed terminal tail goes through the same guard:
+        // an aged gap skips routing and counts the event unrouted.
+        let old_t0 = std.perf.now_ns() - 3_000_000_000u64
+        let tail: Vec<bloody_stoop_voice.VoiceEvent> = move evs
+        tail.push(.Heard("scroll down"))
+        let before = s.unrouted_events()
+        let tail_len = tail.len()
+        let rep = s.route_guarded(mut mgr, old_t0, move tail)
+        assert rep.results.is_empty()
+        assert s.unrouted_events() == before + tail_len
+        assert mgr.last is .None
+        // Cause preservation is separate from routing: MicFailed end
+        // stays MicFailed (exit 1 via MicFailed mapping in main).
+        assert terminal_end(.MicFailed, .Faulted, true) == .MicFailed
+    }
+}

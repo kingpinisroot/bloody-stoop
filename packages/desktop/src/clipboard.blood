@@ -14,10 +14,11 @@ pub const CLIP_MAX_BYTES: u64 = 67_108_864u64
 pub const CLIP_MAX_CHECKED: u64 = 1_048_576u64
 
 pub const CLIP_EMPTY_SENTINEL_MIME: str = "application/x-bloody-stoop-empty"
+priv const CLIP_UTF8_MIME: str = "text/plain;charset=utf-8"
 
 pub fn clip_text_aliases() -> Vec<str> {
     [
-        "text/plain;charset=utf-8",
+        CLIP_UTF8_MIME,
         "UTF8_STRING",
         "text/plain",
         "STRING",
@@ -26,7 +27,7 @@ pub fn clip_text_aliases() -> Vec<str> {
 }
 
 pub fn clip_is_text_mime(mime: str) -> bool {
-    mime == "text/plain;charset=utf-8" ||
+    mime == CLIP_UTF8_MIME ||
     mime == "UTF8_STRING" ||
     mime == "text/plain" ||
     mime == "STRING" ||
@@ -49,6 +50,7 @@ pub enum ClipboardError {
 pub struct SavedMime {
     pub mime: str,
     pub data: Vec<u8>,
+    pub canonical_alias: bool = false,
 }
 
 @derive(Copy, Eq, Show)
@@ -67,6 +69,8 @@ pub struct PasteOutcome {
 }
 
 pub struct ClipboardState {
+    pub watch: u64 = 0,
+    pub events: Vec<u8> = [],
     pub enabled: bool,
     pub session_is_owner: bool,
     pub owner_seq: u64,
@@ -154,7 +158,8 @@ pub fn clipboard_save_snapshot(
         })
     }
 
-    // Check if any saveable advertised MIME is missing from readable_items.
+    let has_utf8 = saved.any { item => item.mime == CLIP_UTF8_MIME }
+    // Aliases share the canonical data and do not consume the backup budget twice.
     let saveable_count: u64 = 0
     for i in 0u64..available_mimes.len() {
         if clip_is_saveable_mime(available_mimes[i]) {
@@ -167,7 +172,12 @@ pub fn clipboard_save_snapshot(
                 }
             }
             if !found {
-                lost = true
+                let mime = available_mimes[i]
+                if has_utf8 && clip_is_text_mime(mime) {
+                    saved.push(SavedMime { mime: mime.clone(), data: [], canonical_alias: true })
+                } else {
+                    lost = true
+                }
             }
         }
     }
@@ -184,7 +194,7 @@ pub fn clipboard_save_snapshot(
 }
 
 // Offer text under all 5 text aliases (requires PasteEmitProof from guard_bridge.blood!).
-pub fn clipboard_begin_offer(
+priv fn clipboard_begin_offer(
     mut st: ClipboardState,
     text: str,
     paste_codes: [u32],
@@ -193,22 +203,18 @@ pub fn clipboard_begin_offer(
     session_id: u64,
     client_id: u64,
     guard_generation: u64,
-) -> Vec<str> fails { ClipboardError } {
-    let expected = paste_proof_fingerprint(text, paste_codes, paste_strokes)
-    if !paste_proof_allows(
-        move proof, session_id, client_id, guard_generation, expected.view_of(),
-    ) {
-        fail .OfferFailed("clipboard proof does not match this offer")
-    }
+) -> KeyEmitProof fails { ClipboardError } {
     if !st.enabled {
+        discard_paste_proof(move proof)
         fail .NotEnabled
     }
+    let keys = paste_chord_proof(move proof,text,paste_codes,paste_strokes,session_id,client_id,guard_generation)?
     let mimes = clip_text_aliases()
     st.offered_text = .Some(str_bytes(text))
     st.offer_mutter_copied = false
     st.non_copy_read_seen = false
-    st.selection_history.push(mimes.clone())
-    mimes
+    st.selection_history = [move mimes]
+    keys
 }
 
 // Process SelectionOwnerChanged signal in stream order.
@@ -224,7 +230,7 @@ pub fn clipboard_on_owner_changed(
         copy.push(mimes[i].clone())
     }
     st.current_mimes = move copy
-    if !session_is_owner && st.restore_pending {
+    if !session_is_owner {
         // Something new was copied by the user/app -> new copy wins over restore!
         st.restore_pending = false
         st.has_saved = false
@@ -233,32 +239,33 @@ pub fn clipboard_on_owner_changed(
     }
 }
 
-// Process SelectionTransfer signal in stream order.
-// First transfer after a new offer is Mutter's eager backup copy; subsequent reads mark delivered.
-pub fn clipboard_on_transfer(
-    mut st: ClipboardState,
-    mime: str,
-    now_ms: u64,
-) -> Option<Vec<u8>> {
-    st.last_read_ms = now_ms
+priv fn clipboard_transfer_payload(st: ClipboardState, mime: str) -> Option<Vec<u8>> {
     if st.offered_text is .Some(bytes) {
-        if !st.offer_mutter_copied {
-            st.offer_mutter_copied = true
-        } else {
-            st.non_copy_read_seen = true
-        }
-        if clip_is_text_mime(mime) {
-            return .Some(bytes.clone())
-        }
+        if clip_is_text_mime(mime) { return .Some(bytes.clone()) }
         return .None
     }
-    // Serving restored saved items
-    for i in 0u64..st.saved_items.len() {
-        if st.saved_items[i].mime == mime {
-            return .Some(st.saved_items[i].data.clone())
+    for item in st.saved_items {
+        if item.mime == mime {
+            if item.canonical_alias {
+                for canonical in st.saved_items {
+                    if canonical.mime == CLIP_UTF8_MIME { return .Some(canonical.data.clone()) }
+                }
+                return .None
+            }
+            return .Some(item.data.clone())
         }
     }
     .None
+}
+
+priv fn clipboard_transfer_finished(mut st: ClipboardState, backup: bool, read: bool, now: u64) {
+    if backup {
+        // The first request belongs to Mutter even when its transfer fails.
+        st.offer_mutter_copied = true
+    } else if read {
+        st.last_read_ms = now
+        if st.offered_text is .Some(_) { st.non_copy_read_seen = true }
+    }
 }
 
 // Mark paste chord finished and arm background restore timer.
@@ -275,7 +282,7 @@ pub fn clipboard_mark_paste_ended(mut st: ClipboardState, now_ms: u64) -> PasteO
 }
 
 // Evaluate background restore state machine (QUIET_BEFORE_RESTORE=3s, capped MAX_QUIET=5s).
-pub fn clipboard_evaluate_restore(mut st: ClipboardState, now_ms: u64) -> RestoreDecision {
+priv fn clipboard_evaluate_restore(mut st: ClipboardState, now_ms: u64) -> RestoreDecision {
     if !st.restore_pending {
         return .NoOp
     }
@@ -286,35 +293,40 @@ pub fn clipboard_evaluate_restore(mut st: ClipboardState, now_ms: u64) -> Restor
         st.offered_text = .None
         return .AbandonedUserCopied
     }
-    let quiet_target = sat_add_u64(st.last_read_ms, QUIET_BEFORE_RESTORE_MS)
-    let hard_cap = sat_add_u64(st.paste_ended_ms, MAX_QUIET_MS)
-    let target = if quiet_target < hard_cap { quiet_target } else { hard_cap }
+    let target = clipboard_restore_at(st)
     if now_ms < target {
         return .WaitUntil(target)
     }
     clipboard_execute_restore_now(mut st)
 }
 
+priv fn clipboard_restore_at(st: ClipboardState) -> u64 {
+    std.num.min(sat_add_u64(st.last_read_ms, QUIET_BEFORE_RESTORE_MS),
+        sat_add_u64(st.paste_ended_ms, MAX_QUIET_MS))
+}
+
+priv fn clipboard_saved_mimes(st: ClipboardState) -> Vec<str> {
+    let types: Vec<str> = []
+    for item in st.saved_items { types.push(item.mime.clone()) }
+    types
+}
+
 // Immediate restore (used when quiet window elapses OR on session end / kill).
 // Empty-saved case uses sacrificial application/x-bloody-stoop-empty offer first so Mutter
 // does not resurrect the last pasted text.
-pub fn clipboard_execute_restore_now(mut st: ClipboardState) -> RestoreDecision {
+priv fn clipboard_execute_restore_now(mut st: ClipboardState) -> RestoreDecision {
     st.restore_pending = false
     st.offered_text = .None
     if !st.has_saved {
         return .NoOp
     }
+    st.has_saved = false
     if st.saved_was_empty || st.saved_items.is_empty() {
         st.selection_history.push([CLIP_EMPTY_SENTINEL_MIME])
         st.selection_history.push([])
-        st.has_saved = false
         return .RestoreEmptySacrificial
     }
-    let mimes: Vec<str> = []
-    for i in 0u64..st.saved_items.len() {
-        mimes.push(st.saved_items[i].mime.clone())
-    }
-    st.selection_history.push(move mimes)
+    st.selection_history.push(clipboard_saved_mimes(st))
     .RestoreSaved
 }
 
@@ -326,4 +338,282 @@ pub fn clipboard_validate_checked_bytes(bytes: [u8]) -> str fails { ClipboardErr
     std.text.from_utf8_slice(bytes) catch {
         std.Malformed { .. } => fail .ReadFailed("clipboard text is not valid UTF-8"),
     }
+}
+
+priv fn mutter_copies(mime: str) -> bool {
+    match mime {
+        "image/tiff" | "image/bmp" | "image/gif" | "image/jpeg" | "image/webp" |
+        "image/png" | "image/svg+xml" | "text/plain" | "text/plain;charset=utf-8" => true,
+        _ => false,
+    }
+}
+
+priv fn read_selection(path: [u8], mime: str, limit: u64, end: u64) -> Option<Vec<u8>>
+    needs { DesktopIO, DesktopShim } {
+    if clock_ms() >= end || DesktopShim.turn_interrupted() != 0 { return .None }
+    let err = alloc_zero_vec(256)
+    DesktopIO.clip_deadline(end)
+    defer DesktopIO.clip_deadline(0)
+    let fd = DesktopIO.clip_selection_read(path,str_bytes(mime).view_of(),mut err.slice_mut(0,256))
+    if fd < 0 { return .None }
+    defer DesktopShim.fd_close(fd)
+    if DesktopShim.fd_set_nonblocking(fd,1) != 0 { return .None }
+    let data = std.bytes.Bytes.new()
+    let buf = alloc_zero_vec(16384)
+    while clock_ms() < end && DesktopShim.turn_interrupted() == 0 {
+        let n = DesktopShim.fd_read(fd,mut buf.slice_mut(0,16384))
+        if n == -11 {
+            let _ = DesktopShim.fd_poll_read(fd,4)
+            continue
+        }
+        if n < 0 || data.len()+n.to_u64() > limit { return .None }
+        if n == 0 { return .Some(std.bytes.Bytes.into_vec(move data)) }
+        data.push_bytes(buf.view_of()[0..n.to_u64()])
+    }
+    .None
+}
+
+priv fn send_selection(path: [u8], serial: u32, bytes: [u8], end: u64, closing: bool) -> bool
+    needs { DesktopIO, DesktopShim } {
+    let err = alloc_zero_vec(256)
+    let fd = DesktopIO.clip_selection_write(path,serial,mut err.slice_mut(0,256))
+    if fd < 0 { return false }
+    defer DesktopShim.fd_close(fd)
+    if DesktopShim.fd_set_nonblocking(fd,1) != 0 { return false }
+    let sent: u64 = 0
+    while sent < bytes.len() && clock_ms() < end {
+        if !closing && DesktopShim.turn_interrupted() != 0 { return false }
+        let n = DesktopShim.fd_write(fd,bytes[sent..bytes.len()])
+        if n == -11 { DesktopShim.sleep_ms(2) }
+        else if n <= 0 { return false }
+        else { sent += n.to_u64() }
+    }
+    sent == bytes.len()
+}
+
+// Drain in signal order. Neither a rejected write nor Mutter's first backup
+// counts as an application fetching this paste.
+priv fn clip_drain(mut st: ClipboardState, path: [u8], end: u64, closing: bool)
+    -> bool needs { DesktopIO, DesktopShim } {
+    if st.watch == 0 { return false }
+    if st.events.is_empty() { st.events = alloc_zero_vec(65536) }
+    DesktopIO.clip_deadline(end)
+    defer DesktopIO.clip_deadline(0)
+    for _ in 0u64..128u64 {
+        if clock_ms() >= end { return false }
+        let n = std.ffi.CSize.from_u64(0)
+        let rc = DesktopIO.clip_watch_poll(st.watch,0,mut st.events.slice_mut(0,65536),mut n)
+        if rc == 0 { return true }
+        if rc != 1 || n.to_u64() > 65536 { return false }
+        let doc = std.json.Doc.parse_bytes(st.events.view_of()[0..n.to_u64()]) catch { std.json.Bad { .. } => return false }
+        let root = doc.root()
+        let .Some(kind) = root.get("kind") else { return false }
+        let event = kind.as_str() ?? ""
+        if event == "owner" {
+            let .Some(ours) = root.get("session_is_owner") else { return false }
+            let .Some(mimes) = root.get("mime_types") else { return false }
+            let list: Vec<str> = []
+            let copied = true
+            let it = mimes.elems()
+            while it.next(mimes) is .Some(m) {
+                let .Some(name) = m.as_str() else { return false }
+                if name.contains("\n") || name.contains("\r") || list.len() >= 512 { return false }
+                if mutter_copies(name) { copied = false }
+                list.push(name)
+            }
+            clipboard_on_owner_changed(mut st,ours.as_bool() ?? false,list.view_of())
+            st.offer_mutter_copied = copied
+        } else if event == "transfer" {
+            let .Some(mime) = root.get("mime") else { return false }
+            let .Some(num) = root.get("serial") else { return false }
+            let .Some(id) = num.as_u64() else { return false }
+            let serial = id.to_u32()
+            let backup = !st.offer_mutter_copied
+            let ok = false
+            if st.session_is_owner {
+                let data = clipboard_transfer_payload(st,mime.as_str() ?? "")
+                if data is .Some(bytes) { ok = send_selection(path,serial,bytes.view_of(),end,closing) }
+            }
+            let err = alloc_zero_vec(256)
+            let _ = DesktopIO.clip_selection_write_done(path,serial,if ok { 1 } else { 0 },mut err.slice_mut(0,256))
+            if st.session_is_owner { clipboard_transfer_finished(mut st,backup,ok,clock_ms()) }
+        } else { return false }
+    }
+    false
+}
+
+priv fn set_selection(mut st: ClipboardState, path: [u8], mimes: Vec<str>, end: u64, closing: bool)
+    -> bool needs { DesktopIO, DesktopShim } {
+    if clock_ms() >= end { return false }
+    let err = alloc_zero_vec(256)
+    let seq = st.owner_seq
+    let list = str_bytes(std.text.join(mimes,"\n"))
+    DesktopIO.clip_deadline(end)
+    let rc = DesktopIO.clip_set_selection(path,list.view_of(),mut err.slice_mut(0,256))
+    DesktopIO.clip_deadline(0)
+    if rc != 0 { return false }
+    if mimes.is_empty() { return true }
+    while clock_ms() < end {
+        if !closing && DesktopShim.turn_interrupted() != 0 { return false }
+        if !clip_drain(mut st,path,end,closing) { return false }
+        if st.owner_seq > seq {
+            if !st.session_is_owner { return false }
+            if st.offer_mutter_copied { return true }
+        }
+        DesktopShim.sleep_ms(3)
+    }
+    false
+}
+
+priv fn restore_live(mut st: ClipboardState, path: [u8], closing: bool) needs { DesktopIO, DesktopShim } {
+    if !st.enabled || st.turn_locked { return }
+    let end = clock_ms() + if closing { CLIP_CLOSE_RESTORE_MS } else { CLIP_OFFER_TIMEOUT_MS }
+    if !clip_drain(mut st,path,end,closing) {
+        if DesktopShim.turn_interrupted() == 0 { st.enabled = false }
+        return
+    }
+    if !st.restore_pending || !st.session_is_owner { return }
+    if !closing && clock_ms() < clipboard_restore_at(st) { return }
+    st.restore_pending = false
+    st.offered_text = .None
+    st.selection_history = []
+    if !st.has_saved { return }
+    // Consume this backup before any IPC. A failed transfer must never replay it.
+    st.has_saved = false
+    if st.saved_was_empty || st.saved_items.is_empty() {
+        if set_selection(mut st,path,[CLIP_EMPTY_SENTINEL_MIME],end,closing) && st.session_is_owner {
+            let _ = set_selection(mut st,path,[],end,closing)
+        }
+        if st.session_is_owner {
+            st.session_is_owner = false
+            st.current_mimes = []
+        }
+    } else {
+        let mimes = clipboard_saved_mimes(st)
+        let _ = set_selection(mut st,path,mimes,end,closing)
+    }
+}
+
+priv fn clipboard_text_mime(types: [str]) -> Option<str> {
+    let candidate: Option<str> = .None
+    for mime in types {
+        if mime == CLIP_UTF8_MIME { return .Some(mime.clone()) }
+        if candidate is .None && clip_is_text_mime(mime) { candidate = .Some(mime.clone()) }
+    }
+    candidate
+}
+
+priv fn checked_clipboard(mut st: ClipboardState, path: [u8]) -> Option<str> needs { DesktopIO, DesktopShim } {
+    let end = clock_ms() + CLIP_READ_TIMEOUT_MS
+    if !st.turn_locked || !st.enabled || !clip_drain(mut st,path,end,false) { return .None }
+    let seq = st.owner_seq
+    if st.session_is_owner {
+        if st.offered_text is .Some(text) {
+            return (try clipboard_validate_checked_bytes(text.view_of())).ok()
+        }
+        let types = clipboard_saved_mimes(st)
+        let kind = clipboard_text_mime(types.view_of())?
+        let data = clipboard_transfer_payload(st,kind)?
+        return (try clipboard_validate_checked_bytes(data.view_of())).ok()
+    }
+    // Match the native paste check's advertised order for foreign selections.
+    let kind = for mime in st.current_mimes {
+        if clip_is_text_mime(mime) { break mime.clone() }
+    } else { return .None }
+    let data = read_selection(path,kind,CLIP_MAX_CHECKED,end)?
+    if !clip_drain(mut st,path,end,false) || seq != st.owner_seq { return .None }
+    (try clipboard_validate_checked_bytes(data.view_of())).ok()
+}
+
+priv fn save_live(mut st: ClipboardState, path: [u8]) -> bool needs { DesktopIO, DesktopShim } {
+    let deadline = clock_ms()+MAX_QUIET_MS
+    while true {
+        if !clip_drain(mut st,path,deadline,false) || DesktopShim.turn_interrupted() != 0 { return false }
+        if clipboard_finish_wait_ms(st,clock_ms()) == 0 { break }
+        DesktopShim.sleep_ms(4)
+    }
+    if st.session_is_owner {
+        if !st.has_saved {
+            st.has_saved = true
+            st.saved_was_empty = st.saved_items.is_empty()
+        }
+        st.clipboard_lost = false
+        return true
+    }
+    let seq = st.owner_seq
+    let types = st.current_mimes.clone()
+    let end = clock_ms()+CLIP_READ_TIMEOUT_MS
+    let left = CLIP_MAX_BYTES
+    let items: Vec<SavedMime> = []
+    let has_utf8 = types.any { mime => mime == CLIP_UTF8_MIME }
+    let read_utf8 = false
+    for mime in types {
+        if has_utf8 && clip_is_text_mime(mime) {
+            if mime != CLIP_UTF8_MIME || read_utf8 { continue }
+            read_utf8 = true
+        }
+        if clip_is_saveable_mime(mime) {
+            if read_selection(path,mime,left,end) is .Some(bytes) {
+                left -= bytes.len()
+                items.push(SavedMime { mime: mime.clone(), data: move bytes })
+            }
+        }
+    }
+    if !clip_drain(mut st,path,clock_ms()+100,false) || st.owner_seq != seq { return false }
+    (try clipboard_save_snapshot(mut st,types.view_of(),items.view_of(),false)) is .Ok(_)
+}
+
+priv fn paste_live(mut s: ActiveSession, client: u64, text: str, codes: [u32],
+    strokes: [bloody_stoop.Stroke], move proof: PasteEmitProof) -> PasteOutcome
+    needs { DesktopIO, DesktopShim } fails { RpcError } {
+    s.clipboard.turn_locked = true
+    defer s.clipboard.turn_locked = false
+    if !save_live(mut s.clipboard,s.path.view_of()) {
+        discard_paste_proof(move proof)
+        fail input_error("Cannot save clipboard")
+    }
+    let keys = clipboard_begin_offer(mut s.clipboard,text,codes,strokes,move proof,s.session_id,client,s.guard_generation) catch {
+        _ => fail input_error("Cannot offer clipboard text"),
+    }
+    let end = clock_ms()+CLIP_OFFER_TIMEOUT_MS
+    let types = clip_text_aliases()
+    s.clipboard.restore_pending = true
+    s.clipboard.paste_ended_ms = clock_ms()
+    if !set_selection(mut s.clipboard,s.path.view_of(),types,end,false) {
+        discard_key_proof(move keys)
+        fail input_error("GNOME did not accept the clipboard offer")
+    }
+    s.clipboard.non_copy_read_seen = false
+    emit_keys_live(mut s,client,codes,strokes,move keys,false)?
+    let delivery = clock_ms()+CLIP_DELIVER_TIMEOUT_MS
+    while clock_ms() < delivery && !s.clipboard.non_copy_read_seen {
+        if interrupted() is .Some(err) { fail err }
+        if !clip_drain(mut s.clipboard,s.path.view_of(),delivery,false) || !s.clipboard.session_is_owner { break }
+        DesktopShim.sleep_ms(3)
+    }
+    if s.clipboard.non_copy_read_seen {
+        let settle = clock_ms()+MAX_QUIET_MS
+        let err = alloc_zero_vec(256)
+        while clock_ms() < settle && s.clipboard.session_is_owner {
+            // Mutter rejects a read of our own selection after older requests
+            // have arrived. Drain those before measuring the quiet interval.
+            let .Some(kind) = clipboard_text_mime(s.clipboard.current_mimes.view_of()) else { break }
+            DesktopIO.clip_deadline(settle)
+            let fd = DesktopIO.clip_selection_read(s.path.view_of(),str_bytes(kind).view_of(),mut err.slice_mut(0,256))
+            DesktopIO.clip_deadline(0)
+            if fd >= 0 { let _ = DesktopShim.fd_close(fd) }
+            if !clip_drain(mut s.clipboard,s.path.view_of(),settle,false) { break }
+            let last = s.clipboard.last_read_ms
+            let quiet = clock_ms()+50
+            while clock_ms() < quiet && clock_ms() < settle && last == s.clipboard.last_read_ms {
+                if interrupted() is .Some(err) { fail err }
+                if !clip_drain(mut s.clipboard,s.path.view_of(),settle,false) { break }
+                DesktopShim.sleep_ms(3)
+            }
+            if last == s.clipboard.last_read_ms { break }
+        }
+    }
+    let result = clipboard_mark_paste_ended(mut s.clipboard,clock_ms())
+    if !s.clipboard.session_is_owner { s.clipboard.restore_pending = false }
+    result
 }

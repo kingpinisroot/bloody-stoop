@@ -10,7 +10,7 @@ pub service DesktopBackend default DesktopBackend.Live {
     fn self_test_ping() -> bool;
 }
 
-pub layer DesktopBackend.Live: DesktopBackend needs { DesktopShim, bloody_stoop.HardGuard } {
+pub layer DesktopBackend.Live: DesktopBackend needs { DesktopShim, DesktopIO, bloody_stoop.HardGuard } {
     fn status_json(d: DaemonState) -> str {
         build_status_json(d, .None)
     }

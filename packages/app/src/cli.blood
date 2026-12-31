@@ -5,7 +5,7 @@ namespace bloody_stoop_app
 
 pub const APP_VERSION: str = "0.1.0-blood"
 
-pub const HELP_TEXT: str = "bloody-stoop: a computer-use agent for GNOME Wayland (Blood native)\n\nUsage: bloody-stoop [options] \"Open the calculator\"\n       bloody-stoop <command>\n       bloody-stoop                    (launch Control Center GUI)\n       bloody-stoop --stdio            (Etappe-1 NDJSON core protocol)\n\nCommands:\n  demo                  watch a dry run: no key, no network, no mouse, no screenshot\n  doctor [--json]       check this computer: GNOME, portal, PipeWire, tools, models, keys\n  status [--json]       is bloody-stoopd ready, busy, killed or not running?\n  providers [--json]    model providers, which one is active, what is missing\n  mcp [--yes]           local MCP server on stdio. --yes permits provider screenshots only\n  kill                  kill switch: stop all input at once and lock bloody-stoopd\n  unlock                lift that lock again, asks in the terminal\n\nOptions for a task:\n  --turbo               the fastest model (Gemini 3.5 Flash-Lite)\n  --provider <name>     deepseek, gemini or custom, for this task only\n  --access <mode>       safe (default) asks before anything critical,\n                        full only before deleting, paying and risky commands\n  --monitor <n|all>     share monitor 1, 2 ... from left to right, or all of them.\n                        Without it, the one you pick in GNOME's dialog\n  --window              share one window only. If GNOME gives anything else,\n                        nothing starts. Keys still go to the focused window\n  --yes                 agree that screenshots go to the model provider\n                        (asked once per provider). Never answers an approval prompt\n  --                    everything after it is the task\n\n  -h, --help            show this help\n  -V, --version         show the version\n\nSafety: every step sends a screenshot to the model provider, so close what it\nshould not see. Ctrl+C, \"bloody-stoop kill\" or the GNOME sharing icon stop everything.\nCatastrophic commands are blocked by Hard Guard, whatever you allow.\n\nYour keys belong in ~/.config/bloody-stoop/.env."
+pub const HELP_TEXT: str = "bloody-stoop: a computer-use agent for GNOME Wayland (Blood native)\n\nUsage: bloody-stoop [options] \"Open the calculator\"\n       bloody-stoop <command>\n       bloody-stoop                    (GUI uses simulated model and desktop backends)\n       bloody-stoop --stdio            (Etappe-1 NDJSON core protocol)\n\nCommands:\n  demo                  watch a dry run: no key, no network, no mouse, no screenshot\n  doctor [--json]       check this computer: GNOME, portal, PipeWire, tools, models, keys\n  status [--json]       is bloody-stoopd ready, busy, killed or not running?\n  providers [--json]    model providers, which one is active, what is missing\n  mcp [--yes]           local MCP server on stdio. --yes permits provider screenshots only\n  voice                 listen with the local models until EOF, or 3 seconds\n                        without audio data from the microphone; heard commands run\n                        through the same planner and Hard Guard. --yes permits\n                        provider screenshots only. A spoken yes never answers\n                        an approval prompt\n  kill                  kill switch: stop all input at once and lock bloody-stoopd\n  unlock                lift that lock again, asks in the terminal\n\nOptions for a task:\n  --turbo               the fastest model (Gemini 3.5 Flash-Lite)\n  --provider <name>     deepseek, gemini or custom, for this task only\n  --access <mode>       safe (default) asks before anything critical,\n                        full only before deleting, paying and risky commands\n  --monitor <n|all>     share monitor 1, 2 ... from left to right, or all of them.\n                        Without it, the one you pick in GNOME's dialog\n  --window              share one window only. If GNOME gives anything else,\n                        nothing starts. Keys still go to the focused window\n  --yes                 save screenshot consent for this provider and host\n                        for future tasks, before the desktop session starts.\n                        Applies to tasks, MCP and voice. Never approves actions.\n  --                    everything after it is the task\n\n  -h, --help            show this help\n  -V, --version         show the version\n\nSafety: every step sends a screenshot to the model provider, so close what it\nshould not see. Ctrl+C, \"bloody-stoop kill\" or the GNOME sharing icon stop everything.\nCatastrophic commands are blocked by Hard Guard, whatever you allow.\n\nYour keys belong in ~/.config/bloody-stoop/.env."
 
 @derive(Copy, Eq, Show)
 pub enum CliKind {
@@ -20,6 +20,7 @@ pub enum CliKind {
     Unlock,
     Kill,
     Mcp,
+    Voice,
     Run,
 }
 
@@ -96,7 +97,7 @@ priv fn is_known_provider(p: str) -> bool {
 }
 
 priv fn is_known_command(w: str) -> bool {
-    w == "demo" || w == "doctor" || w == "status" || w == "providers" || w == "unlock" || w == "kill" || w == "mcp"
+    w == "demo" || w == "doctor" || w == "status" || w == "providers" || w == "unlock" || w == "kill" || w == "mcp" || w == "voice"
 }
 
 priv fn kind_for_command(w: str) -> CliKind {
@@ -108,6 +109,7 @@ priv fn kind_for_command(w: str) -> CliKind {
         "unlock" => .Unlock,
         "kill" => .Kill,
         "mcp" => .Mcp,
+        "voice" => .Voice,
         _ => .Run,
     }
 }
@@ -246,7 +248,7 @@ pub fn parse_cli(argv: [str]) -> CliCommand fails { CliUsageError } {
         let reports = cmd == "doctor" || cmd == "status" || cmd == "providers"
         for gi in 0u64..given.len() {
             let opt = given[gi]
-            let allowed = opt == "--demo" || (opt == "--json" && reports) || (opt == "--yes" && cmd == "mcp")
+            let allowed = opt == "--demo" || (opt == "--json" && reports) || (opt == "--yes" && (cmd == "mcp" || cmd == "voice"))
             if !allowed {
                 fail usage_err("\"bloody-stoop $cmd\" does not know $opt.")
             }

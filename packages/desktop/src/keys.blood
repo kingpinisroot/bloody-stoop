@@ -128,7 +128,7 @@ pub fn keymap_from_text(text: [u8]) -> KeyMap needs { DesktopShim } fails { KeyE
     keymap_build_from_handle(h)?
 }
 
-pub fn keymap_from_layout(layout: str) -> KeyMap needs { DesktopShim } fails { KeyError } {
+priv fn keymap_from_layout(layout: str) -> KeyMap needs { DesktopShim } fails { KeyError } {
     let bytes = str_bytes(layout)
     let h = DesktopShim.xkb_new_from_layout(bytes.view_of())
     keymap_build_from_handle(h)?
@@ -400,6 +400,11 @@ pub fn keymap_strokes(
     held_codes: [u32],
 ) -> Vec<bloody_stoop.Stroke> needs { DesktopShim } fails { KeyError } {
     let chord_codes = keymap_chord(km, chord_str, layout)?
+    strokes_for_codes(km,layout,held_codes,chord_codes)?
+}
+
+priv fn strokes_for_codes(km: KeyMap, layout: u32, held_codes: [u32], chord_codes: Vec<u32>)
+    -> Vec<bloody_stoop.Stroke> needs { DesktopShim } fails { KeyError } {
     let combined: Vec<u32> = []
     for i in 0u64..held_codes.len() {
         if !contains_code(chord_codes.view_of(), held_codes[i]) {

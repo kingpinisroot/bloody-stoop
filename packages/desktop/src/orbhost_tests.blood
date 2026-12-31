@@ -125,3 +125,150 @@ test "orb_rgba_renders_mood_tinted_square" {
     }
     assert !same
 }
+
+priv struct OrbFixture {
+    input: str,
+    read: std.sync.Atomic<u64>,
+    time: std.sync.Atomic<u64>,
+    events: std.sync.Atomic<u64>,
+    stop_at: std.sync.Atomic<u64>,
+    moved_window: std.sync.Atomic<u64>,
+    moved_handle: std.sync.Atomic<u64>,
+    windows: std.sync.Atomic<u64>,
+    interaction: bool = false,
+}
+
+priv layer MockOrb(f: OrbFixture): OrbHostIO {
+    fn clock_monotonic_us() -> u64 { f.time.load(.Acquire)*1000 }
+    fn wall_ms() -> u64 { f.time.load(.Acquire) }
+    fn fd_set_nonblocking(fd: i32, nonblock: i32) -> i32 { 0 }
+    fn fd_poll_read(fd: i32, timeout_ms: i32) -> i32 {
+        if f.read.load(.Acquire) == 0 || f.time.load(.Acquire) >= (if f.interaction { 1000 } else { 450 }) { return 1 }
+        let _ = f.time.fetch_add(timeout_ms.to_u64(),.Release)
+        0
+    }
+    fn read_line(fd: i32, mut carry: Vec<u8>) -> Option<str> fails { RpcLineError } {
+        if f.read.fetch_add(1,.Release) == 0 { carry = str_bytes(f.input) }
+        let end = for i in 0u64..carry.len() {
+            if carry[i] == 10 { break i }
+        } else { return .None }
+        let line = bytes_to_str_lossy(carry.view_of(),end)
+        let rest = carry.view_of()[end+1..carry.len()].to_vec()
+        carry = move rest
+        .Some(line)
+    }
+    fn x11_connect() -> u64 { 1 }
+    fn x11_disconnect(handle: u64) {}
+    fn x11_monitors(handle: u64, mut out_buf: [u8], mut out_len: std.ffi.CSize) -> i32 {
+        fake_bytes(r#"[{"left":0,"top":0,"width":1000,"height":800,"primary":true}]"#,mut out_buf,mut out_len)
+        0
+    }
+    fn x11_make_window(handle: u64, x: i32, y: i32, w: u32, h: u32, override_redirect: i32, bg_rgb: u32, argb: i32, select_input: i32) -> u64 {
+        f.windows.fetch_add(1,.Release)+1
+    }
+    fn x11_destroy_window(handle: u64, win: u64) {}
+    fn x11_shape_rects(handle: u64, win: u64, is_input: i32, rects_xywh: [i16]) -> i32 { 0 }
+    fn x11_configure(handle: u64, win: u64, x: i32, y: i32, w: u32, h: u32, raise_above: i32) {
+        let n = f.events.load(.Acquire)
+        if n == 0 { return }
+        if win == 1 { f.moved_window.store(n,.Release) }
+        if win == 2 { f.moved_handle.store(n,.Release) }
+    }
+    fn x11_map(handle: u64, win: u64) {}
+    fn x11_unmap(handle: u64, win: u64) {}
+    fn x11_sync(handle: u64) {}
+    fn x11_flush(handle: u64) {}
+    fn x11_set_cursor_hand(handle: u64, win: u64) {}
+    fn x11_put_rgba(handle: u64, win: u64, w: u32, h: u32, rgba: [u8]) -> i32 { 0 }
+    fn x11_label(handle: u64, win: u64, x: i32, y: i32, w: i32, h: i32, caption: bool, text: [u8]) {}
+    fn x11_next_event(handle: u64, timeout_ms: i32, mut kind_out: i32, mut win_out: u64, mut detail_out: i32,
+        mut root_x_out: i32, mut root_y_out: i32, mut ev_x_out: i32, mut ev_y_out: i32) -> i32 {
+        let n = f.events.load(.Acquire)
+        if f.interaction {
+            if n >= 10 { return 0 }
+            f.events.store(n+1,.Release)
+            detail_out = 1
+            win_out = 2
+            match n {
+                0 | 3 => kind_out = 1,
+                1 | 4 => {
+                    let _ = f.time.fetch_add(260,.Release)
+                    return 0
+                },
+                2 | 8 => kind_out = 2,
+                5 => { kind_out = 3; root_x_out = -20 },
+                6 => { kind_out = 3; root_x_out = -70 },
+                7 => { kind_out = 3; root_x_out = -80 },
+                _ => { kind_out = 1; win_out = 1; ev_x_out = 330; ev_y_out = 240 },
+            }
+            return 1
+        }
+        if n >= 4 { return 0 }
+        f.events.store(n+1,.Release)
+        win_out = 2
+        detail_out = 1
+        if n == 0 {
+            kind_out = 1
+            ev_y_out = 85
+            f.stop_at.store(f.time.load(.Acquire),.Release)
+        } else if n == 1 {
+            kind_out = 1
+        } else if n == 2 {
+            kind_out = 3
+            root_x_out = -20
+        } else { kind_out = 2 }
+        1
+    }
+}
+
+priv fn verify_marker_responsiveness(f: OrbFixture, duration: u64) {
+    provide { std.sys.Stdio.Capture, MockOrb(f) } {
+        assert run_orb_subprocess(.None) == 0
+        assert f.stop_at.load(.Acquire) < duration
+        assert f.moved_window.load(.Acquire) == 3
+        assert f.moved_handle.load(.Acquire) == 4
+        let out = std.sys.Stdio.Capture.stdout_text() ?? ""
+        let events = out.lines()
+        assert events[0] == "\"stop\""
+        assert events[1].contains("\"moved\"")
+        assert events[2] == "{\"unmarked\":1}"
+        assert events.len() == 4
+    }
+}
+
+test "r4_orb_processes_stop_and_drag_during_each_marker_and_acknowledges_once" {
+    for to in ["null","[0.2,0.2]"] {
+        let look = r#"{"mood":"acting","still":true,"level":0,"text":"","answer":null}"#
+        let line = "{\"mark\":{\"id\":1,\"at\":[0.1,0.1],\"to\":$to,\"desktop\":{\"x\":0,\"y\":0,\"width\":1000,\"height\":800},\"until\":900,\"pulse\":true}}"
+        verify_marker_responsiveness(OrbFixture {
+            input: "$look\n$line\n", read: std.sync.Atomic.new(0u64), time: std.sync.Atomic.new(0u64),
+            events: std.sync.Atomic.new(0u64), stop_at: std.sync.Atomic.new(900u64),
+            moved_window: std.sync.Atomic.new(0u64), moved_handle: std.sync.Atomic.new(0u64),
+            windows: std.sync.Atomic.new(0u64),
+        }, if to == "null" { 160 } else { 400 })
+    }
+}
+
+
+priv fn verify_orb_interaction(f: OrbFixture) {
+    provide { std.sys.Stdio.Capture, MockOrb(f) } {
+        assert run_orb_subprocess(orb_arg_position(["orb","500","380"])) == 0
+        let events = (std.sys.Stdio.Capture.stdout_text() ?? "").lines()
+        assert events.len() == 7
+        assert events[0] == "\"hold\""
+        assert events[1] == "\"release\""
+        assert events[2] == "\"hold\""
+        assert events[3] == "\"drag\""
+        assert events[4].contains("\"moved\"")
+        assert events[5] == "\"dismiss\""
+    }
+}
+
+test "r4_orb_hold_release_drag_and_dismiss_follow_oracle_events" {
+    let look = r#"{"mood":"listening","still":true,"level":0.5,"text":"caption","answer":{"id":7,"text":"answer"}}"#
+    verify_orb_interaction(OrbFixture {
+        input: "$look\n", interaction: true, read: std.sync.Atomic.new(0u64), time: std.sync.Atomic.new(0u64),
+        events: std.sync.Atomic.new(0u64), stop_at: std.sync.Atomic.new(0u64),
+        moved_window: std.sync.Atomic.new(0u64), moved_handle: std.sync.Atomic.new(0u64), windows: std.sync.Atomic.new(0u64),
+    })
+}

@@ -17,6 +17,7 @@ pub const DEVICE_POINTER: u32 = 2u32
 
 pub const IFACE_SCREENCAST: str = "org.freedesktop.portal.ScreenCast"
 pub const IFACE_REMOTEDESKTOP: str = "org.freedesktop.portal.RemoteDesktop"
+priv const PORTAL_START_INVALID_RESULT: i32 = 2
 
 @derive(Eq, Show)
 pub enum PortalError {
@@ -386,7 +387,11 @@ pub fn secure_token_read(
     if rc < 0 {
         fail .TokenIo(cbuf_to_str(err.view_of()))
     }
-    let text = bytes_to_str_lossy(out.view_of(), out_len.to_u64()).trim()
+    if out_len.to_u64() > out.len() { fail .TokenIo("Invalid restore token length") }
+    let bytes = out.view_of()[0..out_len.to_u64()]
+    if (bytes.any { b => b == 0 }) { fail .TokenIo("Invalid restore token") }
+    let raw = std.text.from_utf8_slice(bytes) catch { std.Malformed { .. } => fail .TokenIo("Invalid restore token encoding") }
+    let text = raw.trim()
     if text.is_empty() { .None } else { .Some(text) }
 }
 
@@ -453,75 +458,29 @@ pub fn secure_token_renew(
     }
 }
 
-pub struct LivePortalSession {
-    pub session_path: str,
-    pub eis_fd: i32,
-    pub pw_fd: i32,
-    pub clipboard_enabled: bool,
-    pub token_used: Option<str>,
-    pub streams: Vec<SharedStream>,
+priv fn update_live_token(mut disabled: bool, base_dir: str, choice: SourceChoice, base_name: str,
+    new_token: Option<str>, complete: bool) needs { DesktopShim } {
+    if (try secure_token_renew(base_dir,DAEMON_SOCK_DIR,choice,base_name,new_token,complete)) is .Ok(_) { return }
+    // A failed replacement can leave the consumed token on disk. If we
+    // cannot remove it either, stop offering saved tokens for this daemon.
+    if complete && new_token is .Some(_) &&
+        (try secure_token_renew(base_dir,DAEMON_SOCK_DIR,choice,base_name,.None,false)) is .Ok(_) { return }
+    disabled = true
 }
 
-// Every failed setup after CreateSession converges here. Cleanup errors take
-// precedence over the original error; no partial LivePortalSession is returned.
-priv fn portal_cleanup_error(
-    sp_b: [u8],
-    eis_fd: i32,
-    pw_fd: i32,
-    state_base_dir: str,
-    state_sub_dir: str,
-    choice: SourceChoice,
-    base_name: str,
-    move original: PortalError,
-) -> PortalError needs { DesktopShim } {
-    let token_result = try secure_token_renew(
-        state_base_dir, state_sub_dir, choice, base_name, .None, false,
-    )
-    let cleanup_failed = false
-    if eis_fd >= 0i32 && DesktopShim.fd_close(eis_fd) != 0i32 {
-        cleanup_failed = true
-    }
-    if pw_fd >= 0i32 && DesktopShim.fd_close(pw_fd) != 0i32 {
-        cleanup_failed = true
-    }
-    if DesktopShim.portal_close_session(sp_b) != 0i32 {
-        cleanup_failed = true
-    }
-    if cleanup_failed {
-        return .Protocol("portal session/FD cleanup failed")
-    }
-    match token_result {
-        .Err(e) => e,
-        .Ok(_) => original,
-    }
-}
-
-// Opens a live GNOME RemoteDesktop/ScreenCast session following the exact §1.1 sequence:
-// 1. Register host app ID
-// 2. For Monitor(n): query Mutter DisplayConfig BEFORE opening any portal dialog
-// 3. CreateSession
-// 4. SelectDevices (with persist_mode + restore_token)
-// 5. SelectSources (if capture; NO persist_mode/restore_token in mixed RemoteDesktop mode!)
-// 6. RequestClipboard BEFORE Start
-// 7. Start -> verify KEYBOARD|POINTER -> Choice.check -> renew token ONLY if complete
-// 8. ConnectToEIS + OpenPipeWireRemote
-pub fn portal_open_live(
-    want_capture: bool,
-    want_input: bool,
-    choice: SourceChoice,
-    state_base_dir: str,
-    state_sub_dir: str,
-    timeout_ms: i32,
-) -> LivePortalSession needs { DesktopShim } fails { PortalError } {
-    let app_b = str_bytes(DAEMON_APP_ID)
-    let reg_err = alloc_zero_vec(256u64)
-    let _ = DesktopShim.portal_register_app(app_b.view_of(), mut reg_err.slice_mut(0u64, 256u64))
-
+// The caller owns the session from the first successful CreateSession on.
+// Every subsequent failure goes through the same reverse-order teardown.
+priv fn portal_open_live(mut s: ActiveSession, state_base_dir: str, choice: SourceChoice, mut tokens_disabled: bool)
+    -> bool needs { DesktopShim, DesktopIO } fails { PortalError } {
+    let want_input = s.has_input
+    let want_capture = s.has_capture
+    let state_sub_dir = DAEMON_SOCK_DIR
+    let timeout_ms = 120000i32
     let wanted_origin: Option<MonitorOrigin> = match choice {
         .Monitor(n) => {
             let mbuf = alloc_zero_vec(16384u64)
             let mlen = std.ffi.CSize.from_u64(0u64)
-            let mrc = DesktopShim.mutter_monitors(mut mbuf.slice_mut(0u64, 16384u64), mut mlen)
+            let mrc = DesktopIO.mutter_monitors(mut mbuf.slice_mut(0u64, 16384u64), mut mlen)
             if mrc < 0 {
                 fail .Protocol("GNOME does not say which monitors there are: ${cbuf_to_str(mbuf.view_of())}")
             }
@@ -543,10 +502,10 @@ pub fn portal_open_live(
         "capture"
     }
     let token_file = choice_token_name(choice, base_name)
-    let saved_token: Option<str> = match token_file {
-        .Some(fname) => secure_token_read(state_base_dir, state_sub_dir, fname)?,
+    let saved_token: Option<str> = if tokens_disabled { .None } else { match token_file {
+        .Some(fname) => secure_token_read(state_base_dir, state_sub_dir, fname) ?? .None,
         .None => .None,
-    }
+    } }
     let token_str = match saved_token {
         .Some(t) => t.clone(),
         .None => "",
@@ -557,19 +516,22 @@ pub fn portal_open_live(
     let iface_b = str_bytes(iface)
     let sp_buf = alloc_zero_vec(512u64)
     let sp_len = std.ffi.CSize.from_u64(0u64)
-    let crc = DesktopShim.portal_create_session(
-        iface_b.view_of(), timeout_ms, mut sp_buf.slice_mut(0u64, 512u64), mut sp_len,
+    let closed_watch: u64 = 0
+    let crc = DesktopIO.portal_create_session(
+        iface_b.view_of(), timeout_ms, mut sp_buf.slice_mut(0u64, 512u64), mut sp_len, mut closed_watch,
     )
+    s.closed_watch = closed_watch
     if crc == 1 { fail .Denied }
     if crc < 0 { fail .Protocol(cbuf_to_str(sp_buf.view_of())) }
     let sp = bytes_to_str_lossy(sp_buf.view_of(), sp_len.to_u64())
     let sp_b = str_bytes(sp)
     let err_buf = alloc_zero_vec(256u64)
-    let eis_fd: i32 = -1
-    let pw_fd: i32 = -1
+    s.path = sp_b.clone()
+    if s.closed_watch == 0 { fail .Protocol("Cannot watch session") }
+    if portal_ended(s) { fail .Protocol("GNOME ended the share") }
 
     if want_input {
-        let drc = DesktopShim.portal_select_devices(
+        let drc = DesktopIO.portal_select_devices(
             sp_b.view_of(),
             DEVICE_KEYBOARD | DEVICE_POINTER,
             choice_persist_mode(choice),
@@ -583,10 +545,7 @@ pub fn portal_open_live(
             } else {
                 .Protocol(cbuf_to_str(err_buf.view_of()))
             }
-            fail portal_cleanup_error(
-                sp_b.view_of(), eis_fd, pw_fd, state_base_dir, state_sub_dir,
-                choice, base_name, move original,
-            )
+            fail original
         }
     }
 
@@ -595,7 +554,7 @@ pub fn portal_open_live(
         // on SelectSources (portal rejects it; token belongs to SelectDevices).
         let has_persist: i32 = if want_input { 0 } else { 1 }
         let empty_token: Vec<u8> = []
-        let src_rc = DesktopShim.portal_select_sources(
+        let src_rc = DesktopIO.portal_select_sources(
             sp_b.view_of(),
             choice_source_types(choice),
             if choice_multiple(choice) { 1 } else { 0 },
@@ -612,106 +571,65 @@ pub fn portal_open_live(
             } else {
                 .Protocol(cbuf_to_str(err_buf.view_of()))
             }
-            fail portal_cleanup_error(
-                sp_b.view_of(), eis_fd, pw_fd, state_base_dir, state_sub_dir,
-                choice, base_name, move original,
-            )
+            fail original
         }
     }
 
     if want_input {
+        s.clipboard.watch = DesktopIO.clip_watch_open(sp_b.view_of())
+        if s.clipboard.watch == 0 { fail .Protocol("Cannot watch clipboard") }
         // RequestClipboard MUST run before Start and every failure is fatal.
-        let clip_rc = DesktopShim.portal_request_clipboard(sp_b.view_of(), mut err_buf.slice_mut(0u64, 256u64))
+        let clip_rc = DesktopIO.portal_request_clipboard(sp_b.view_of(), mut err_buf.slice_mut(0u64, 256u64))
         if clip_rc != 0i32 {
-            fail portal_cleanup_error(
-                sp_b.view_of(), eis_fd, pw_fd, state_base_dir, state_sub_dir,
-                choice, base_name, .Protocol(cbuf_to_str(err_buf.view_of())),
-            )
+            fail .Protocol(cbuf_to_str(err_buf.view_of()))
         }
     }
 
     let start_buf = alloc_zero_vec(32768u64)
     let start_len = std.ffi.CSize.from_u64(0u64)
-    let st_rc = DesktopShim.portal_start(
+    let st_rc = DesktopIO.portal_start(
         iface_b.view_of(),
         sp_b.view_of(),
         timeout_ms,
         mut start_buf.slice_mut(0u64, 32768u64),
         mut start_len,
     )
+    if st_rc == PORTAL_START_INVALID_RESULT {
+        update_live_token(mut tokens_disabled,state_base_dir,choice,base_name,.None,false)
+        fail .Protocol("Invalid Portal Start response")
+    }
     if st_rc != 0 {
         let original: PortalError = if st_rc == 1 {
             .Denied
         } else {
             .Protocol(cbuf_to_str(start_buf.view_of()))
         }
-        fail portal_cleanup_error(
-            sp_b.view_of(), eis_fd, pw_fd, state_base_dir, state_sub_dir,
-            choice, base_name, move original,
-        )
+        fail original
     }
-    let started = parse_portal_start_json(bytes_to_str_lossy(start_buf.view_of(), start_len.to_u64())) catch {
-        e => fail portal_cleanup_error(
-            sp_b.view_of(), eis_fd, pw_fd, state_base_dir, state_sub_dir,
-            choice, base_name, move e,
-        ),
+    let parsed = try parse_live_start(start_buf.view_of(),start_len.to_u64())
+    let .Ok(started) = move parsed else {
+        update_live_token(mut tokens_disabled,state_base_dir,choice,base_name,.None,false)
+        fail .Protocol("Invalid Portal Start response")
     }
 
     let controls_ok = !want_input || ((started.devices & (DEVICE_KEYBOARD | DEVICE_POINTER)) == (DEVICE_KEYBOARD | DEVICE_POINTER))
+    let checked = try {
+        if want_capture { choice_check(choice, wanted_origin, started.streams.view_of())? } else { [] }
+    }
+    s.clipboard.enabled = want_input && started.clipboard_enabled
+    let complete = controls_ok && (!want_input || s.clipboard.enabled) && checked is .Ok(_)
+    update_live_token(mut tokens_disabled,state_base_dir,choice,base_name,started.restore_token,complete)
     if !controls_ok {
-        fail portal_cleanup_error(
-            sp_b.view_of(), eis_fd, pw_fd, state_base_dir, state_sub_dir,
-            choice, base_name, .Protocol("Mouse and keyboard were not allowed in the GNOME dialog"),
-        )
+        fail .Protocol("Mouse and keyboard were not allowed in the GNOME dialog")
     }
+    s.streams = checked?
+    saved_token is .Some(_)
+}
 
-    let checked_streams: Vec<SharedStream> = if want_capture {
-        choice_check(choice, wanted_origin, started.streams.view_of()) catch {
-            e => fail portal_cleanup_error(
-                sp_b.view_of(), eis_fd, pw_fd, state_base_dir, state_sub_dir,
-                choice, base_name, move e,
-            ),
-        }
-    } else {
-        []
+priv fn parse_live_start(buf: [u8], len: u64) -> PortalStartResult fails { PortalError } {
+    if len > buf.len() { fail .Protocol("Oversized Portal Start response") }
+    let text = std.text.from_utf8_slice(buf[0..len]) catch {
+        std.Malformed { .. } => fail .Protocol("Invalid Portal Start response encoding"),
     }
-
-    if want_input {
-        eis_fd = DesktopShim.portal_connect_to_eis(sp_b.view_of(), mut err_buf.slice_mut(0u64, 256u64))
-        if eis_fd < 0 {
-            fail portal_cleanup_error(
-                sp_b.view_of(), eis_fd, pw_fd, state_base_dir, state_sub_dir,
-                choice, base_name, .Protocol(cbuf_to_str(err_buf.view_of())),
-            )
-        }
-    }
-
-    if want_capture {
-        pw_fd = DesktopShim.portal_open_pipewire_remote(sp_b.view_of(), mut err_buf.slice_mut(0u64, 256u64))
-        if pw_fd < 0 {
-            fail portal_cleanup_error(
-                sp_b.view_of(), eis_fd, pw_fd, state_base_dir, state_sub_dir,
-                choice, base_name, .Protocol(cbuf_to_str(err_buf.view_of())),
-            )
-        }
-    }
-
-    let is_complete = controls_ok && (!want_input || started.clipboard_enabled)
-    secure_token_renew(
-        state_base_dir, state_sub_dir, choice, base_name, started.restore_token, is_complete,
-    ) catch {
-        e => fail portal_cleanup_error(
-            sp_b.view_of(), eis_fd, pw_fd, state_base_dir, state_sub_dir,
-            choice, base_name, move e,
-        ),
-    }
-
-    LivePortalSession {
-        session_path: move sp,
-        eis_fd: eis_fd,
-        pw_fd: pw_fd,
-        clipboard_enabled: started.clipboard_enabled,
-        token_used: if saved_token is .Some(_) { token_file } else { .None },
-        streams: move checked_streams,
-    }
+    parse_portal_start_json(text)?
 }

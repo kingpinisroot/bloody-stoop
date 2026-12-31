@@ -86,15 +86,42 @@ pub fn MicStream.open(program: str = "pw-record") -> MicStream
     MicStream { child: move child, carry: std.bytes.Bytes.with_capacity(4096u64) }
 }
 
+// Slice classification for read_stdout_within results: a TimedOut (or
+// WouldBlock) slice is a RETRYABLE gap - the caller loops until the
+// overall deaf deadline (3s without bytes) expires. Only real I/O
+// errors are Failed. Treating a 100ms timeout slice as Failed ended
+// live sessions on the first brief gap in the capture stream.
+@derive(Copy, Eq, Show)
+pub enum MicSlice {
+    Retry,
+    Failed,
+}
+
+pub fn classify_mic_slice(kind: std.sys.IoKind) -> MicSlice {
+    match kind {
+        .TimedOut => .Retry,
+        .WouldBlock => .Retry,
+        _ => .Failed,
+    }
+}
+
+// Deaf deadline semantics: timeout_ns counts from the LAST BYTE
+// received (partial-frame progress resets the clock), not from the
+// start of the frame read. A slow trickle of partial bytes therefore
+// never trips Deaf; only a full timeout_ns gap without any bytes does.
+pub fn mic_deadline_exceeded(last_progress_ns: u64, now_ns: u64, timeout_ns: u64) -> bool {
+    now_ns >= last_progress_ns && (now_ns - last_progress_ns) >= timeout_ns
+}
+
 pub fn MicStream.read_frame(mut m: MicStream, timeout_ns: u64 = MIC_DEAF_NS) -> MicRead {
-    let start_ns = std.perf.now_ns()
+    let last_progress = std.perf.now_ns()
     let chunk = std.bytes.Bytes.with_capacity(2048u64)
     while m.carry.len() < MIC_FRAME_BYTES {
-        let elapsed = std.perf.now_ns() - start_ns
-        if elapsed >= timeout_ns {
+        let now = std.perf.now_ns()
+        if mic_deadline_exceeded(last_progress, now, timeout_ns) {
             return .Deaf
         }
-        let rem = timeout_ns - elapsed
+        let rem = timeout_ns - (now - last_progress)
         let slice_ns = if rem < 100_000_000u64 { rem } else { 100_000_000u64 }
         chunk.clear()
         let got_res = try m.child.read_stdout_within(mut chunk, slice_ns)
@@ -102,16 +129,30 @@ pub fn MicStream.read_frame(mut m: MicStream, timeout_ns: u64 = MIC_DEAF_NS) -> 
             .Ok(n) => {
                 if n > 0u64 {
                     m.carry.push_bytes(chunk.view_of())
+                    last_progress = std.perf.now_ns()
                 } else {
                     let exited = m.child.try_wait() catch {
                         std.sys.IoError { .. } => .Some(std.sys.Exit.Unknown),
                     }
-                    if exited is .Some(_) {
-                        return .Eof
+                    // Only a clean exit (code 0) is Eof. Nonzero exit
+                    // codes and signal deaths are Failed: the capture
+                    // process died abnormally, mid-stream or not.
+                    match exited {
+                        .None => {},
+                        .Some(std.sys.Exit.Code { code }) => {
+                            if code == 0u8 {
+                                return .Eof
+                            }
+                            return .Failed { detail: "microphone exited" }
+                        },
+                        .Some(_) => return .Failed { detail: "microphone exited" },
                     }
                 }
             },
-            .Err(_) => return .Failed { detail: "microphone read failed" },
+            .Err(e) => match classify_mic_slice(e.kind) {
+                .Retry => {},
+                .Failed => return .Failed { detail: "microphone read failed" },
+            },
         }
     }
     let frame_opt = decode_f32le_frame(m.carry.view_of()[0..MIC_FRAME_BYTES])

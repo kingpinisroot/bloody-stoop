@@ -14,7 +14,7 @@ pub const MCP_MAX_LINE_BYTES: u64 = 1_048_576u64
 
 priv const EMPTY_SCHEMA_JSON: str = "{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}"
 priv const BY_JOB_SCHEMA_JSON: str = "{\"type\":\"object\",\"properties\":{\"job_id\":{\"type\":\"string\",\"minLength\":1,\"pattern\":\"\\\\S\",\"description\":\"Exact ID returned by stoop_run_task.\"}},\"additionalProperties\":false}"
-priv const RUN_TASK_SCHEMA_JSON: str = "{\"type\":\"object\",\"properties\":{\"task\":{\"type\":\"string\",\"minLength\":1,\"pattern\":\"\\\\S\",\"description\":\"A desktop task or instant command, e.g. scroll down.\"},\"access\":{\"type\":\"string\",\"enum\":[\"safe\",\"full\"],\"default\":\"safe\",\"description\":\"Safe asks before critical actions. Full reduces prompts, including for some shortcuts.\"},\"provider\":{\"type\":\"string\",\"enum\":[\"deepseek\",\"gemini\",\"custom\"],\"description\":\"Override the configured provider for this task.\"},\"turbo\":{\"type\":\"boolean\",\"description\":\"Use Gemini when true. Do not combine true with provider.\"},\"monitor\":{\"oneOf\":[{\"type\":\"integer\",\"minimum\":1,\"maximum\":99},{\"type\":\"string\",\"const\":\"all\"}],\"description\":\"Monitor from the left, or all monitors.\"},\"window\":{\"type\":\"boolean\",\"default\":false,\"description\":\"Require a single shared window. Keys still go to the focused window.\"},\"wait\":{\"type\":\"boolean\",\"default\":true,\"description\":\"Wait for the result, or return a job_id for polling and cancellation.\"}},\"required\":[\"task\"],\"additionalProperties\":false,\"not\":{\"anyOf\":[{\"required\":[\"monitor\",\"window\"],\"properties\":{\"window\":{\"const\":true}}},{\"required\":[\"provider\",\"turbo\"],\"properties\":{\"turbo\":{\"const\":true}}}]}}"
+priv const RUN_TASK_SCHEMA_JSON: str = "{\"type\":\"object\",\"properties\":{\"task\":{\"type\":\"string\",\"minLength\":1,\"pattern\":\"\\\\S\",\"description\":\"A desktop task or instant command, e.g. scroll down.\"},\"access\":{\"type\":\"string\",\"enum\":[\"safe\",\"full\"],\"default\":\"safe\",\"description\":\"Safe asks before critical actions. Full reduces prompts, including for some shortcuts.\"},\"provider\":{\"type\":\"string\",\"enum\":[\"deepseek\",\"gemini\",\"custom\"],\"description\":\"Override the configured provider for this task.\"},\"turbo\":{\"type\":\"boolean\",\"description\":\"Use Gemini when true. Do not combine true with provider.\"},\"monitor\":{\"oneOf\":[{\"type\":\"integer\",\"minimum\":1,\"maximum\":99},{\"type\":\"string\",\"const\":\"all\"}],\"description\":\"Monitor from the left, or all monitors.\"},\"window\":{\"type\":\"boolean\",\"default\":false,\"description\":\"Require a single shared window. Keys still go to the focused window.\"},\"wait\":{\"type\":\"boolean\",\"default\":true,\"description\":\"Synchronous execution only. False is rejected before execution.\"}},\"required\":[\"task\"],\"additionalProperties\":false,\"not\":{\"anyOf\":[{\"required\":[\"monitor\",\"window\"],\"properties\":{\"window\":{\"const\":true}}},{\"required\":[\"provider\",\"turbo\"],\"properties\":{\"turbo\":{\"const\":true}}}]}}"
 
 pub fn build_mcp_catalog() -> mcp.Catalog fails { mcp.Error } {
     let run_schema = mcp.Schema.parse(RUN_TASK_SCHEMA_JSON)?
@@ -41,7 +41,7 @@ pub fn build_mcp_catalog() -> mcp.Catalog fails { mcp.Error } {
 
     let t_kill = mcp.Tool.new(
         "stoop_kill",
-        "Emergency stop for all stoopd input, including other clients. Locks stoopd. Only a human can unlock in the terminal or control center.",
+        "Emergency stop for all stoopd input, including other clients. Locks stoopd. Only a human can unlock in the terminal.",
         move empty_schema,
     ).with_annotations(mcp.Tool.Annotations { destructive_hint: .Some(true) })
 
@@ -231,7 +231,7 @@ priv fn make_tool_result(jr: JobResult) -> mcp.Tool.Result {
 }
 
 pub fn dispatch_mcp_call(mut session: mcp.Session, mut mgr: JobManager, move call: mcp.Tool.Call)
-    needs { bloody_stoop.HardGuard, std.sys.Env, std.sys.Fs, std.os.Libc }
+    needs { bloody_stoop.HardGuard, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, DaemonRpc, HostModel }
 {
     // Defense-in-depth initialize gate: never execute tools unless session phase is Ready.
     if !(session.phase() is .Ready { .. }) {
@@ -307,7 +307,7 @@ pub fn dispatch_mcp_call(mut session: mcp.Session, mut mgr: JobManager, move cal
 }
 
 pub fn serve_mcp_stdio(yes_screenshots: bool) -> u8
-    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.os.Libc, bloody_stoop.HardGuard }
+    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, bloody_stoop.HardGuard, DaemonRpc, HostModel }
 {
     let session = new_mcp_session() catch {
         mcp.Error { .. } => {

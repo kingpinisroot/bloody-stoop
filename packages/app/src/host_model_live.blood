@@ -1,0 +1,367 @@
+namespace bloody_stoop_app
+
+// HostModel.Live: the real model port over packages/providers.
+// One linear providers Run (core child session) per task, driven
+// only through the existing ModelBackend prepare/submit/feedback
+// APIs. This file adds no network, SSE or provider-format logic.
+//
+// Safety contract (fail-closed, mirrors host_orchestrator):
+// - open() runs before any desktop session (the orchestrator
+//   guarantees the order) and before any provider network call:
+//   a remote host needs stored providers consent or the operator's
+//   explicit screenshot_consent flag; --yes/a transcript can never
+//   answer a safety.confirm approval.
+// - Screenshot bytes live only in live_images, keyed by the core
+//   image_id, and are dropped as soon as the core lists the id in
+//   pruned_image_ids. They never enter outcomes or diagnostics.
+// - Provider errors map to fixed HostModelError categories; the
+//   provider payload (which may echo request detail) is dropped.
+// - HardGuard stays inside the core Run session: plans reaching
+//   the host already passed planner + HardGuard.Strict, and the
+//   orchestrator still refuses blocked/waits/hold batches.
+//
+// Explicit gaps (no false success claims):
+// - EarlyAction stays at its providers default (Defer): streamed
+//   actions are NOT executed eagerly; only whole plans returned
+//   from submit reach safety.confirm + daemon execution.
+// - hold/wait steps therefore still stop the batch in the
+//   orchestrator; continuing after a decline needs the real
+//   planner_done/sync/decline feedback, which providers feedback
+//   performs internally for Done./declined results only.
+// - A provider call blocked in-process cannot consume a new
+//   cancellation request; the token is re-checked between turns.
+// - start_task spawns the sibling `bloody-stoop` core binary next
+//   to this executable (providers behaviour); without it open
+//   fails as Unavailable instead of pretending to run.
+
+pub fn host_live_map_error(move e: bloody_stoop_providers.ProviderError) -> HostModelError {
+    match move e {
+        .Cancelled => .Cancelled,
+        .ConsentRequired => .Refused,
+        .Refused(_) => .Refused,
+        .Protocol(_) => .Protocol,
+        .Busy(_) => .Unavailable,
+        .Network(_) => .Unavailable,
+        .Storage => .Unavailable,
+    }
+}
+
+pub fn host_live_plan_outcome(move o: bloody_stoop_providers.Outcome) -> HostModelOutcome {
+    match move o {
+        .Refresh => .Refresh,
+        .Interrupted { plan } => .Steps(plan.encode()),
+        .Completed { plan, .. } => .Steps(plan.encode()),
+    }
+}
+
+// A remote provider host needs explicit consent before the first
+// network call: either already stored by the providers consent
+// store or granted by the operator for this process. A local
+// endpoint (no host) needs neither. This never approves actions.
+pub fn host_live_consent_ok(host: Option<str>, stored: bool, explicit_yes: bool) -> bool {
+    match host {
+        .None => true,
+        .Some(_) => stored || explicit_yes,
+    }
+}
+
+pub fn host_live_images_insert(mut images: Map<str, str>, shot_json: str) -> bool {
+    let doc_res = try std.json.Doc.parse(shot_json)
+    let .Ok(doc) = doc_res else { return false }
+    let root = doc.root()
+    if !root.is_object() { return false }
+    let id = match root.get("image_id") { .Some(n) => n.as_str() ?? "", .None => "" }
+    let data = match root.get("data") { .Some(n) => n.as_str() ?? "", .None => "" }
+    if id.is_empty() || data.is_empty() { return false }
+    images.insert(move id, move data)
+    true
+}
+
+pub fn host_live_prune_images(mut images: Map<str, str>, turn_json: str) -> bool {
+    let doc_res = try std.json.Doc.parse(turn_json)
+    let .Ok(doc) = doc_res else { return false }
+    let root = doc.root()
+    if !root.is_object() { return false }
+    let .Some(pruned) = root.get("pruned_image_ids") else { return false }
+    if !pruned.is_array() { return false }
+    // Validate the whole list before dropping anything.
+    let ids: Vec<str> = []
+    let it = pruned.elems()
+    while true {
+        let .Some(item) = it.next(pruned) else { break }
+        let .Some(id) = item.as_str() else { return false }
+        if id.is_empty() { return false }
+        ids.push(move id)
+    }
+    for id in move ids {
+        let _ = images.remove(id)
+    }
+    true
+}
+
+// The core shot without image bytes: whitelisted fields only, in a
+// fixed order. Missing/zero dimensions or mime/id fail closed.
+pub fn host_live_shot_json(shot_json: str) -> Option<str> {
+    let doc_res = try std.json.Doc.parse(shot_json)
+    let .Ok(doc) = doc_res else { return .None }
+    let root = doc.root()
+    if !root.is_object() { return .None }
+    let field_u64 = match root.get("width") { .Some(n) => n.as_u64() ?? 0u64, .None => 0u64 }
+    let height = match root.get("height") { .Some(n) => n.as_u64() ?? 0u64, .None => 0u64 }
+    let image_width = match root.get("image_width") { .Some(n) => n.as_u64() ?? 0u64, .None => 0u64 }
+    let image_height = match root.get("image_height") { .Some(n) => n.as_u64() ?? 0u64, .None => 0u64 }
+    let mime = match root.get("mime") { .Some(n) => n.as_str() ?? "", .None => "" }
+    let image_id = match root.get("image_id") { .Some(n) => n.as_str() ?? "", .None => "" }
+    if field_u64 == 0u64 || height == 0u64 || image_width == 0u64 || image_height == 0u64 || mime.is_empty() || image_id.is_empty() {
+        return .None
+    }
+    let out = "{\"width\":$field_u64,\"height\":$height,\"image_width\":$image_width,\"image_height\":$image_height,\"mime\":${escape_json(mime)},\"image_id\":${escape_json(image_id)}"
+    if root.get("sha1") is .Some(sha_node) {
+        let sha1 = sha_node.as_str() ?? ""
+        if sha1.is_empty() && !sha_node.is_str() { return .None }
+        if !sha1.is_empty() {
+            out.push(",\"sha1\":${escape_json(sha1)}")
+        }
+    }
+    out.push("}")
+    .Some(move out)
+}
+
+priv const LIVE_CRITICAL: str = "true if this call sends or submits something to others, publishes, buys, deletes, overwrites, installs, runs a command, changes settings or permissions, or cannot easily be undone. The user is then asked first. If you are not sure: true."
+priv const LIVE_MODIFIERS: str = r#"{"type":"array","items":{"type":"string","enum":["ctrl","shift","alt","super"]},"description":"Keys that are down meanwhile, for example ctrl to add to a selection or shift to extend it. Leave it out if there are none."}"#
+
+// Canonical `act` tool, byte-for-byte the oracle toolbox(grid)
+// shape (stoop agent/src/tools.ts): same eight actions, same
+// descriptions, same required/optional split. Pixel coordinates
+// without a grid, 0..grid coordinates with one.
+priv fn live_point(grid: Option<u64>, before: str) -> str {
+    let xdesc = match grid {
+        .Some(g) => "From 0 at the left edge of the screenshot to $g at the right edge",
+        .None => "Pixels from the left edge of the screenshot",
+    }
+    let ydesc = match grid {
+        .Some(g) => "From 0 at the top edge of the screenshot to $g at the bottom edge",
+        .None => "Pixels from the top edge of the screenshot",
+    }
+    "\"${before}x\":{\"type\":\"integer\",\"description\":${escape_json(xdesc)}},\"${before}y\":{\"type\":\"integer\",\"description\":${escape_json(ydesc)}}"
+}
+
+priv fn live_action(name: str, description: str, required: str, properties: str) -> str {
+    "{\"type\":\"object\",\"description\":${escape_json(description)},\"additionalProperties\":false,\"required\":[\"action\"$required],\"properties\":{\"action\":{\"type\":\"string\",\"enum\":[\"$name\"]}$properties}}"
+}
+
+pub fn host_act_tool_json(grid: Option<u64>) -> str {
+    let critical = "\"critical\":{\"type\":\"boolean\",\"description\":${escape_json(LIVE_CRITICAL)}}"
+    let modifiers = ",\"modifiers\":$LIVE_MODIFIERS"
+    let target = "\"target\":{\"type\":\"string\",\"description\":\"What is at this point, with its visible label, for example: button Speichern\"}"
+    let to_target = "\"to_target\":{\"type\":\"string\",\"description\":\"What is at the point where it is dropped, for example: folder Archiv\"}"
+    let point = live_point(grid, "")
+    let to_point = live_point(grid, "to_")
+    let click = live_action("click", "Click at one point.", ",\"target\",\"x\",\"y\",\"kind\",\"critical\"",
+        ",$target,$point,\"kind\":{\"type\":\"string\",\"enum\":[\"left\",\"double\",\"triple\",\"right\",\"middle\"]},$critical$modifiers")
+    let drag_target = "\"target\":{\"type\":\"string\",\"description\":\"What is dragged, with its visible label, for example: file bericht.pdf\"}"
+    let drag = live_action("drag", "Press the left mouse button at one point, move to another one and let go there. For files, sliders, windows, tabs and selecting text or an area.", ",\"target\",\"x\",\"y\",\"to_target\",\"to_x\",\"to_y\",\"critical\"",
+        ",$drag_target,$point,$to_target,$to_point,$critical$modifiers")
+    let scroll = live_action("scroll", "Turn the mouse wheel over one point.", ",\"x\",\"y\",\"direction\",\"amount\"",
+        ",$point,\"direction\":{\"type\":\"string\",\"enum\":[\"up\",\"down\",\"left\",\"right\"]},\"amount\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":30,\"description\":\"Wheel clicks. 5 is about half a page.\"}")
+    let key = live_action("key", "Press one key or shortcut, for example Enter, Tab, Escape, BackSpace, PageDown, super, ctrl+l or ctrl+shift+t.", ",\"keys\",\"critical\"",
+        ",\"keys\":{\"type\":\"string\"},$critical")
+    let type_action = live_action("type", "Click a text field and paste text into it, both in one action. Does not press Enter.", ",\"target\",\"replace\",\"text\",\"terminal\",\"critical\"",
+        ",\"target\":{\"type\":\"string\",\"description\":\"Where the text goes, with its visible label, for example: field E-Mail\"},$point,\"replace\":{\"type\":\"boolean\",\"description\":\"true replaces what is in the field, false adds to it\"},\"text\":{\"type\":\"string\"},\"terminal\":{\"type\":\"boolean\",\"description\":\"true if the text goes into a terminal window\"},$critical")
+    let hold = live_action("hold", "Rarely needed: keep modifiers, arrow keys, space or a mouse button down until `release`, for at most 30 seconds. `click` with modifiers and `drag` do that by themselves. No text can be entered meanwhile.", ",\"keys\",\"critical\"",
+        ",\"keys\":{\"type\":\"string\",\"description\":\"For example ctrl, shift+alt, Down, mouse left, mouse right\"},$critical,\"target\":{\"type\":\"string\",\"description\":\"Only for a mouse button: what is there\"},$point")
+    let release = live_action("release", "Let go of everything that `hold` keeps down.", ",\"critical\"",
+        ",$critical,\"target\":{\"type\":\"string\",\"description\":\"Only for a mouse button that should first move somewhere else: what is there\"},$point")
+    let wait = live_action("wait", "Wait, for example while a page loads.", ",\"seconds\"",
+        ",\"seconds\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":10}")
+    "{\"name\":\"act\",\"description\":\"Carry out one or more actions, in this order. Stops at the first one that fails. A new screenshot follows after the last one.\",\"parameters\":{\"type\":\"object\",\"required\":[\"actions\"],\"additionalProperties\":false,\"properties\":{\"actions\":{\"type\":\"array\",\"minItems\":1,\"items\":{\"anyOf\":[$click,$drag,$scroll,$key,$type_action,$hold,$release,$wait]}}}}}"
+}
+
+priv fn host_live_results_vec(results_json: str) -> Option<Vec<std.json.Value>> {
+    let parsed = std.json.Value.parse(results_json) catch {
+        std.json.Bad { .. } => return .None,
+    }
+    if !parsed.is_array() { return .None }
+    let out: Vec<std.json.Value> = []
+    for i in 0u64..parsed.len() {
+        let .Some(item) = parsed.at_view(i) else { return .None }
+        out.push(item.to_owned())
+    }
+    .Some(move out)
+}
+
+priv fn host_live_cancelled(s: ModelConn) -> bool {
+    if s.live_source is .Some(source) {
+        return source.is_cancelled()
+    }
+    false
+}
+
+pub layer HostModel.Live: HostModel needs { bloody_stoop_providers.ModelBackend, bloody_stoop_providers.ModelProvider, std.sys.Process, std.sys.Fs, std.os.Libc, std.sys.Env } {
+    fn open(mut s: ModelConn, task: str, full: bool) -> Result<(), HostModelError> {
+        if s.started || s.live_run is .Some(_) { return .Err(.Protocol) }
+        s.provider_configure_calls += 1u64
+        let chat_res = try bloody_stoop_providers.configure(s.provider_name.clone(), false)
+        let chat = match chat_res {
+            .Ok(c) => move c,
+            .Err(e) => return .Err(host_live_map_error(move e)),
+        }
+        s.provider_describe_calls += 1u64
+        let status_res = try bloody_stoop_providers.ModelProvider.describe(chat)
+        let status = match status_res {
+            .Ok(st) => move st,
+            .Err(e) => return .Err(host_live_map_error(move e)),
+        }
+        if !host_live_consent_ok(status.host.clone(), status.consent_given, s.screenshot_consent) {
+            return .Err(.Refused)
+        }
+        if !status.consent_given && status.host is .Some(_) {
+            // The gate above passed only via the explicit operator
+            // flag; persist that one-time choice before any network
+            // call (providers ask() re-checks consent per turn too).
+            s.provider_approval_calls += 1u64
+            let granted = try bloody_stoop_providers.ModelBackend.send_approval(chat, true)
+            if granted is .Err(e) { return .Err(host_live_map_error(move e)) }
+        }
+        let home = s.home_dir.clone()
+        s.provider_start_calls += 1u64
+        let run_res = try bloody_stoop_providers.ModelBackend.start_task(chat, task, home, full)
+        let run = match run_res {
+            .Ok(r) => move r,
+            .Err(e) => return .Err(host_live_map_error(move e)),
+        }
+        s.live_grid = status.picture.grid
+        s.live_chat = .Some(move chat)
+        let old_run = std.mem.replace(mut s.live_run, .Some(move run))
+        if move old_run is .Some(leaked) { bloody_stoop_providers.close(move leaked) }
+        if s.live_source is .None {
+            let old_source = std.mem.replace(mut s.live_source, .Some(std.tasks.CancelSource.new()))
+            if move old_source is .Some(leaked_source) { leaked_source.close() }
+        }
+        s.live_images = Map.new()
+        s.started = true
+        .Ok(())
+    }
+
+    fn prepare(mut s: ModelConn, shot_json: str, results_json: str) -> Result<str, HostModelError> {
+        if host_live_cancelled(s) { return .Err(.Cancelled) }
+        let .Some(run) = s.live_run.take() else { return .Err(.Unavailable) }
+        let reply = host_live_prepare_turn(mut s, mut run, shot_json, results_json)
+        let old = std.mem.replace(mut s.live_run, .Some(move run))
+        if move old is .Some(leaked) { bloody_stoop_providers.close(move leaked) }
+        reply
+    }
+
+    fn submit(mut s: ModelConn, turn_json: str) -> Result<HostModelOutcome, HostModelError> {
+        s.live_submit_calls += 1u64
+        if host_live_cancelled(s) { return .Err(.Cancelled) }
+        let .Some(run) = s.live_run.take() else { return .Err(.Unavailable) }
+        let .Some(chat) = s.live_chat.take() else {
+            let old = std.mem.replace(mut s.live_run, .Some(move run))
+            if move old is .Some(leaked) { bloody_stoop_providers.close(move leaked) }
+            return .Err(.Unavailable)
+        }
+        let reply = host_live_submit_turn(mut s, mut run, chat, turn_json)
+        let old = std.mem.replace(mut s.live_run, .Some(move run))
+        if move old is .Some(leaked) { bloody_stoop_providers.close(move leaked) }
+        s.live_chat = .Some(move chat)
+        reply
+    }
+
+    fn kill(mut s: ModelConn) {
+        host_live_kill(mut s)
+    }
+}
+
+priv fn host_live_prepare_turn(mut s: ModelConn, mut run: bloody_stoop_providers.Run, shot_json: str, results_json: str) -> Result<str, HostModelError> needs { std.sys.Process } {
+    let .Some(clean) = host_live_shot_json(shot_json) else { return .Err(.Protocol) }
+    if !host_live_images_insert(mut s.live_images, shot_json) { return .Err(.Protocol) }
+    let shot = std.json.Value.parse(clean) catch {
+        std.json.Bad { .. } => return .Err(.Protocol),
+    }
+    let .Some(results) = host_live_results_vec(results_json) else { return .Err(.Protocol) }
+    let turn_res = try bloody_stoop_providers.prepare(mut run, shot, results)
+    let turn = match turn_res {
+        .Ok(t) => move t,
+        .Err(e) => return .Err(host_live_map_error(move e)),
+    }
+    s.prepare_calls += 1u64
+    s.last_results = results_json.clone()
+    s.final_feedback_ok = results_json != "[]"
+    s.final_feedback_pending_resolved = s.final_feedback_ok && bloody_stoop_providers.pending_is_null(mut run)
+    let turn_json = turn.encode()
+    if !host_live_prune_images(mut s.live_images, turn_json) { return .Err(.Protocol) }
+    .Ok(move turn_json)
+}
+
+priv fn host_live_submit_turn(mut s: ModelConn, mut run: bloody_stoop_providers.Run, chat: bloody_stoop_providers.Chat, turn_json: str) -> Result<HostModelOutcome, HostModelError> needs { bloody_stoop_providers.ModelBackend } {
+    let .Some(field_source) = s.live_source else { return .Err(.Unavailable) }
+    let shared = field_source.share()
+    let reply = host_live_submit_token(mut s, mut run, chat, turn_json, shared.token())
+    shared.close()
+    reply
+}
+
+priv fn host_live_record_backend_submit(mut s: ModelConn) {
+    s.backend_submit_calls += 1u64
+}
+
+priv fn host_live_submit_token(mut s: ModelConn, mut run: bloody_stoop_providers.Run, chat: bloody_stoop_providers.Chat, turn_json: str, token: std.tasks.CancelToken) -> Result<HostModelOutcome, HostModelError> needs { bloody_stoop_providers.ModelBackend } {
+    s.submit_calls += 1u64
+    let turn_val = std.json.Value.parse(turn_json) catch {
+        std.json.Bad { .. } => return .Err(.Protocol),
+    }
+    let tool_val = std.json.Value.parse(host_act_tool_json(s.live_grid)) catch {
+        std.json.Bad { .. } => return .Err(.Protocol),
+    }
+    let tools: Vec<std.json.Value> = []
+    tools.push(move tool_val)
+    host_live_record_backend_submit(mut s)
+    let outcome_res = try bloody_stoop_providers.ModelBackend.submit(mut run, chat, turn_val, move tools, s.live_images, token)
+    match outcome_res {
+        .Ok(outcome) => .Ok(host_live_plan_outcome(move outcome)),
+        .Err(e) => .Err(host_live_map_error(move e)),
+    }
+}
+
+// End of every ModelConn scope: closes a still-open Live run
+// (kill already ran on all orchestrator exits, so this is the
+// belt-and-braces path) and drops the session state.
+pub fn host_consume_model(move m: ModelConn) needs { std.sys.Process } {
+    let ModelConn { live_run, live_source, .. } = move m
+    if move live_run is .Some(run) {
+        bloody_stoop_providers.close(move run)
+    }
+    if move live_source is .Some(source) {
+        source.close()
+    }
+}
+
+priv fn host_live_kill(mut s: ModelConn) needs { bloody_stoop_providers.ModelBackend, std.sys.Process } {
+    s.kill_calls += 1u64
+    s.final_pending_at_kill = s.final_feedback_ok && s.final_feedback_pending_resolved
+    if s.live_source is .Some(source) {
+        source.cancel()
+    }
+    let .Some(run) = s.live_run.take() else {
+        s.live_chat = .None
+        s.live_images = Map.new()
+        s.started = false
+        return
+    }
+    let .Some(source) = s.live_source.take() else {
+        bloody_stoop_providers.close(move run)
+        s.live_chat = .None
+        s.live_images = Map.new()
+        s.started = false
+        return
+    }
+    {
+        let token = source.token()
+        bloody_stoop_providers.ModelBackend.kill(move run, token)
+    }
+    source.close()
+    s.live_chat = .None
+    s.live_images = Map.new()
+    s.started = false
+}

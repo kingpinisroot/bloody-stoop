@@ -1,0 +1,834 @@
+namespace bloody_stoop_app
+
+// Gate 8b host orchestration: planner descriptors -> explicit
+// safety.confirm -> daemon RPC execution -> result feedback.
+//
+// Safety contract (all fail-closed):
+// - A step is NEVER reported executed ("Done.") unless every one of
+//   its run descriptors returned an RPC Ok from the daemon.
+// - safety.confirm is the only approval path for steps with a
+//   non-empty ask. `--yes` (screenshot consent) and voice transcripts
+//   never reach it as approval; a deny, a changed screen, a timeout
+//   or an unavailable daemon all stop execution.
+// - Hard-guard-blocked plans never execute a single descriptor.
+// - Cancel is checked before every descriptor; on cancel the host
+//   requires safety.cancel acknowledgement before reporting cancellation.
+// - Screenshot bytes and transcripts are never copied into outcomes,
+//   errors or logs; only fixed host messages reach the outcome.
+//
+// HostModel.Live (host_model_live.blood) wires this port to the
+// providers ModelBackend/Run session. Remaining gaps stay explicit
+// there: eager early execution is deferred (batch path only),
+// hold/wait batches stop before dispatch, and a blocked in-process
+// provider call cannot consume a new cancellation request.
+
+pub const HOST_DECLINED: str = "Not executed because the user declined. The same goes for everything after it in this reply. Do not try to reach the same effect another way. Go on only with parts of the task that do not need it, otherwise stop and explain."
+priv const HOST_MAX_DESCRIPTORS: u64 = 64u64
+priv const HOST_MAX_TURNS: u64 = 50u64
+priv const HOST_FAILED_RESULT: str = "Failed: input failed."
+priv const HOST_INVALID_RESULT: str = "Failed: invalid action."
+
+@derive(Eq, Show)
+pub enum ExecOutcome {
+    Executed(Vec<str>),
+    Failed,
+    Unconfirmed,
+    Cancelled,
+    BadPlan,
+}
+
+priv fn input_method_ok(method: str) -> bool {
+    method == "input.pointer" || method == "input.key" || method == "input.text" || method == "input.release"
+}
+
+// Desktop omits held when empty. Until the model port supports
+// planner_sync, stop immediately on any unexpected held input.
+priv fn input_confirmed(method: str, result: str) -> bool {
+    let .Ok(doc) = try std.json.Doc.parse(result) else { return false }
+    let root = doc.root()
+    if !root.is_object() { return false }
+    let .Some(ms) = root.get("input_ms") else { return false }
+    if ms.as_u64() is .None { return false }
+    if method == "input.text" {
+        if !only_fields(root, ["input_ms","held","delivered","clipboard_lost"]) { return false }
+        let .Some(lost) = root.get("clipboard_lost") else { return false }
+        if lost.as_bool() is .None { return false }
+        let .Some(delivered) = root.get("delivered") else { return false }
+        if delivered.as_bool() != .Some(true) { return false }
+    } else if method == "input.release" {
+        if !only_fields(root, ["input_ms","held","released"]) { return false }
+        let .Some(released) = root.get("released") else { return false }
+        if released.as_bool() is .None { return false }
+    } else if (method != "input.key" && method != "input.pointer") || !only_fields(root, ["input_ms","held"]) {
+        return false
+    }
+    if root.get("held") is .Some(held) {
+        if !held.is_array() || held.len() != 0 { return false }
+    }
+    true
+}
+
+pub fn host_cancel_ack(reply: str) -> bool {
+    let .Ok(doc) = try std.json.Doc.parse(reply) else { return false }
+    let .Some(stopped) = doc.root().get("stopped") else { return false }
+    stopped.as_bool() == .Some(true)
+}
+
+priv fn cancel_session(mut conn: DaemonConn) -> bool needs { DaemonRpc } {
+    let .Ok(reply) = DaemonRpc.call(mut conn, "safety.cancel", "{}") else { return false }
+    host_cancel_ack(reply)
+}
+
+priv fn only_fields(params: std.json.DocNode, allowed: [str]) -> bool {
+    let fields = params.fields()
+    while fields.next(params) is .Some(field) {
+        let key = field.key_str()
+        let found = false
+        for i in 0u64..allowed.len() {
+            if allowed[i] == key { found = true }
+        }
+        if !found { return false }
+    }
+    true
+}
+
+priv fn valid_pointer(params: std.json.DocNode) -> bool {
+    let .Some(action) = params.get("action") else { return false }
+    let op = action.as_str() ?? ""
+    if params.get("button") is .Some(btn) {
+        let name = btn.as_str() ?? ""
+        if name != "left" && name != "middle" && name != "right" { return false }
+    }
+    if params.get("modifiers") is .Some(mods) {
+        if !mods.is_array() { return false }
+        let it = mods.elems()
+        while it.next(mods) is .Some(modifier) {
+            let key = modifier.as_str() ?? ""
+            if key != "ctrl" && key != "alt" && key != "shift" && key != "super" { return false }
+        }
+    }
+    if op == "release" {
+        let .Some(at) = params.get("at") else { return false }
+        return point_json_ok(at) && only_fields(params, ["action","at","button"])
+    }
+    if !numeric_pair(params, "x", "y") { return false }
+    if op == "click" {
+        if params.get("count") is .Some(n) {
+            let count = n.as_u64() ?? 0u64
+            if count < 1 || count > 3 { return false }
+        }
+        return only_fields(params, ["action","x","y","button","count","modifiers"])
+    }
+    if op == "drag" {
+        return numeric_pair(params, "to_x", "to_y") && only_fields(params, ["action","x","y","to_x","to_y","button","modifiers"])
+    }
+    if op == "scroll" {
+        let .Some(x) = params.get("dx") else { return false }
+        let .Some(y) = params.get("dy") else { return false }
+        let dx = x.as_i64() ?? 51i64
+        let dy = y.as_i64() ?? 51i64
+        return dx >= -50 && dx <= 50 && dy >= -50 && dy <= 50 && only_fields(params, ["action","x","y","dx","dy"])
+    }
+    false
+}
+
+// Validate the full descriptor list before sending even its first item.
+priv fn preflight_run(run: std.json.DocNode) -> bool {
+    if !run.is_array() || run.len() == 0 || run.len() > HOST_MAX_DESCRIPTORS { return false }
+    let it = run.elems()
+    while true {
+        let .Some(entry) = it.next(run) else { break }
+        if !entry.is_array() || entry.len() != 2 { return false }
+        let .Some(name) = entry.at(0) else { return false }
+        let .Some(params) = entry.at(1) else { return false }
+        let method = name.as_str() ?? ""
+        if !input_method_ok(method) || !params.is_object() { return false }
+        if host_rpc_request(std.u64.MAX, method, params.encode()) is .None { return false }
+        if method == "input.key" || method == "input.text" {
+            let field = if method == "input.key" { "keys" } else { "text" }
+            let .Some(value) = params.get(field) else { return false }
+            if (value.as_str() ?? "").is_empty() { return false }
+            if method == "input.key" {
+                if !only_fields(params, ["keys"]) { return false }
+            } else {
+                if !only_fields(params, ["text","paste_keys"]) { return false }
+                if params.get("paste_keys") is .Some(v) {
+                    let keys = v.as_str() ?? ""
+                    if keys != "ctrl+v" && keys != "ctrl+shift+v" { return false }
+                }
+            }
+        } else if method == "input.pointer" {
+            if !valid_pointer(params) { return false }
+        } else if !only_fields(params, []) { return false }
+    }
+    true
+}
+
+priv fn numeric_pair(params: std.json.DocNode, x: str, y: str) -> bool {
+    let .Some(a) = params.get(x) else { return false }
+    let .Some(b) = params.get(y) else { return false }
+    std.f64.is_finite(a.as_f64() ?? std.f64.NAN) && std.f64.is_finite(b.as_f64() ?? std.f64.NAN)
+}
+
+// Execute one planner step's run descriptors in order. `run_json` is
+// the raw JSON array from Step.run: [["input.key",{...}], ...].
+pub fn execute_run(mut conn: DaemonConn, run_json: str, cancelled: bool) -> ExecOutcome needs { DaemonRpc } {
+    let doc = try std.json.Doc.parse(run_json)
+    let .Ok(parsed) = doc else { return .BadPlan }
+    let root = parsed.root()
+    if !preflight_run(root) {
+        return .BadPlan
+    }
+
+    let acted = false
+    let it = root.elems()
+    while true {
+        let .Some(entry) = it.next(root) else { break }
+        if cancelled {
+            if cancel_session(mut conn) { return .Cancelled }
+            return .Failed
+        }
+        if !entry.is_array() || entry.len() != 2u64 {
+            return .BadPlan
+        }
+        let .Some(method_node) = entry.at(0u64) else { return .BadPlan }
+        let .Some(params_node) = entry.at(1u64) else { return .BadPlan }
+        if !method_node.is_str() || !params_node.is_object() {
+            return .BadPlan
+        }
+        let method = method_node.as_str() ?? ""
+        if !input_method_ok(method) {
+            return .BadPlan
+        }
+        match DaemonRpc.call(mut conn, method, params_node.encode()) {
+            .Ok(result) => {
+                if !input_confirmed(method, result) { return .Unconfirmed }
+                acted = true
+            },
+            .Err(e) => {
+                // Even a well-formed RPC error can follow emitted input.
+                // A local pre-send failure only proves non-execution for
+                // the whole step if no earlier descriptor ran.
+                if acted { return .Unconfirmed }
+                return match e {
+                    .NotConnected | .BadRequest | .BadPath => .Failed,
+                    _ => .Unconfirmed,
+                }
+            },
+        }
+    }
+    .Executed([])
+}
+
+priv fn point_json_ok(node: std.json.DocNode) -> bool {
+    if !node.is_array() || node.len() != 2u64 {
+        return false
+    }
+    let .Some(a) = node.at(0u64) else { return false }
+    let .Some(b) = node.at(1u64) else { return false }
+    let xf = a.as_f64() ?? std.f64.NAN
+    let yf = b.as_f64() ?? std.f64.NAN
+    std.f64.is_finite(xf) && std.f64.is_finite(yf)
+}
+
+@derive(Copy, Eq, Show)
+pub enum Approval { Allowed, Denied, Changed, Unavailable }
+
+pub fn confirm_step(mut conn: DaemonConn, title: str, text: str, at_json: str, to_json: str) -> Approval needs { DaemonRpc } {
+    if title.trim().is_empty() || text.trim().is_empty() { return .Unavailable }
+    let params = "{\"title\":${escape_json(title)},\"text\":${escape_json(text)}"
+    if !at_json.is_empty() {
+        let .Ok(pt) = try std.json.Doc.parse(at_json) else { return .Unavailable }
+        if !point_json_ok(pt.root()) { return .Unavailable }
+        params.push(",\"at\":$at_json")
+    }
+    if !to_json.is_empty() {
+        let .Ok(pt) = try std.json.Doc.parse(to_json) else { return .Unavailable }
+        if at_json.is_empty() || !point_json_ok(pt.root()) { return .Unavailable }
+        params.push(",\"to\":$to_json")
+    }
+    params.push("}")
+    let .Ok(result) = DaemonRpc.call(mut conn, "safety.confirm", params) else { return .Unavailable }
+    let .Ok(parsed) = try std.json.Doc.parse(result) else { return .Unavailable }
+    let root = parsed.root()
+    let .Some(held) = root.get("held") else { return .Unavailable }
+    if !held.is_array() || held.len() != 0 { return .Unavailable }
+    let .Some(a) = root.get("allowed") else { return .Unavailable }
+    let .Some(c) = root.get("changed") else { return .Unavailable }
+    let .Some(allowed) = a.as_bool() else { return .Unavailable }
+    let .Some(changed) = c.as_bool() else { return .Unavailable }
+    if changed { return .Changed }
+    if allowed { .Allowed } else { .Denied }
+}
+
+priv fn confirm_batch(mut conn: DaemonConn, plan: std.json.DocNode) -> Approval needs { DaemonRpc } {
+    let .Some(p) = plan.get("ask_prompt") else { return .Unavailable }
+    let .Some(t) = p.get("title") else { return .Unavailable }
+    let .Some(body) = p.get("text") else { return .Unavailable }
+    let at = match p.get("at") { .Some(n) => n.encode(), .None => "" }
+    let to = match p.get("to") { .Some(n) => n.encode(), .None => "" }
+    confirm_step(mut conn, t.as_str() ?? "", body.as_str() ?? "", at, to)
+}
+
+pub fn host_daemon_path() -> Option<str> needs { std.sys.Env } {
+    let rt_res = try std.sys.Env.var_strict("XDG_RUNTIME_DIR")
+    let .Ok(rt) = rt_res else { return .None }
+    if rt is .Some(dir) && !dir.is_empty() {
+        return host_socket_path(dir)
+    }
+    // Fallback for shells without XDG_RUNTIME_DIR: the per-user
+    // runtime dir by euid. The Live connect still re-verifies the
+    // 0700/0600 anchored socket shape and the peer uid, so another
+    // user's directory fails closed there.
+    match std.os.current_euid() {
+        .Some(uid) => host_socket_path("/run/user/$uid"),
+        .None => .None,
+    }
+}
+
+priv const DAEMON_UNAVAILABLE: str = "Desktop daemon unavailable. No input was sent."
+priv const SESSION_UNCONFIRMED: str = "Desktop session start was not confirmed. No input was sent."
+
+priv fn start_info_u32(node: std.json.DocNode) -> Option<u64> {
+    match node.as_u64() {
+        .Some(v) => if v <= std.u32.MAX.to_u64() { .Some(v) } else { .None },
+        .None => .None,
+    }
+}
+
+priv fn start_info_rect_ok(node: std.json.DocNode, signed_xy: bool) -> bool {
+    if !node.is_object() || !only_fields(node, ["x", "y", "width", "height"]) { return false }
+    let .Some(x) = node.get("x") else { return false }
+    let .Some(y) = node.get("y") else { return false }
+    if signed_xy {
+        if x.as_i64() is .None || y.as_i64() is .None { return false }
+    } else {
+        if start_info_u32(x) is .None || start_info_u32(y) is .None { return false }
+    }
+    let .Some(w) = node.get("width") else { return false }
+    let .Some(h) = node.get("height") else { return false }
+    match (start_info_u32(w), start_info_u32(h)) {
+        (.Some(wv), .Some(hv)) => wv > 0u64 && hv > 0u64,
+        _ => false,
+    }
+}
+
+priv fn start_info_monitor_ok(node: std.json.DocNode) -> bool {
+    if !node.is_object() || !only_fields(node, ["x", "width", "height", "desktop"]) { return false }
+    let .Some(x) = node.get("x") else { return false }
+    if start_info_u32(x) is .None { return false }
+    let .Some(w) = node.get("width") else { return false }
+    let .Some(h) = node.get("height") else { return false }
+    let size_ok = match (start_info_u32(w), start_info_u32(h)) {
+        (.Some(wv), .Some(hv)) => wv > 0u64 && hv > 0u64,
+        _ => false,
+    }
+    if !size_ok { return false }
+    let .Some(desktop) = node.get("desktop") else { return false }
+    if desktop.is_null() { return true }
+    start_info_rect_ok(desktop, true)
+}
+
+// Exact daemon session.start success shape (desktop runtime.blood
+// start_info): any other JSON-RPC Ok payload is fail-closed and must
+// not be treated as a confirmed session.
+pub fn start_info_valid(result: str, want_capture: bool) -> bool {
+    let .Ok(doc) = try std.json.Doc.parse(result) else { return false }
+    let root = doc.root()
+    if !root.is_object() { return false }
+    if !only_fields(root, ["width", "height", "monitors", "token_used", "clipboard", "portal_ms", "start_ms"]) {
+        return false
+    }
+    let .Some(width_node) = root.get("width") else { return false }
+    let .Some(height_node) = root.get("height") else { return false }
+    let dims_ok = match (start_info_u32(width_node), start_info_u32(height_node)) {
+        (.Some(w), .Some(h)) => w > 0u64 && h > 0u64,
+        _ => false,
+    }
+    if !dims_ok { return false }
+    let .Some(monitors) = root.get("monitors") else { return false }
+    if !monitors.is_array() { return false }
+    if want_capture && monitors.len() == 0u64 { return false }
+    if !want_capture && monitors.len() != 0u64 { return false }
+    let it = monitors.elems()
+    while true {
+        let .Some(mon) = it.next(monitors) else { break }
+        if !start_info_monitor_ok(mon) { return false }
+    }
+    let .Some(token_used) = root.get("token_used") else { return false }
+    let .Some(clipboard) = root.get("clipboard") else { return false }
+    if token_used.as_bool() is .None || clipboard.as_bool() is .None { return false }
+    let .Some(portal_ms) = root.get("portal_ms") else { return false }
+    let .Some(start_ms) = root.get("start_ms") else { return false }
+    if portal_ms.as_u64() is .None || start_ms.as_u64() is .None { return false }
+    true
+}
+
+pub fn host_ensure_session(mut conn: DaemonConn, capture: bool, input: bool, monitor_json: str, window: bool) -> Result<(), str>
+    needs { DaemonRpc, std.sys.Env }
+{
+    if !capture && !input {
+        return .Err("No desktop capability requested.")
+    }
+    let .Some(path) = host_daemon_path() else { return .Err(DAEMON_UNAVAILABLE) }
+    if DaemonRpc.connect(mut conn, path) is .Err(_) {
+        return .Err(DAEMON_UNAVAILABLE)
+    }
+    let params = "{\"capture\":${std.json.encode(capture)},\"input\":${std.json.encode(input)}"
+    if !monitor_json.is_empty() {
+        params.push(",\"monitor\":$monitor_json")
+    }
+    if window {
+        params.push(",\"window\":true")
+    }
+    params.push("}")
+    match DaemonRpc.call(mut conn, "session.start", params) {
+        .Ok(result) => if start_info_valid(result, capture) { .Ok(()) } else { .Err(SESSION_UNCONFIRMED) },
+        .Err(_) => .Err(SESSION_UNCONFIRMED),
+    }
+}
+
+pub fn host_session_stop(mut conn: DaemonConn) needs { DaemonRpc } {
+    let _ = DaemonRpc.call(mut conn, "session.stop", "{}")
+}
+
+@derive(Copy, Eq, Show)
+pub enum HostModelError {
+    Unavailable,
+    Refused,
+    Cancelled,
+    Protocol,
+}
+
+@derive(Eq, Show)
+pub enum HostModelOutcome {
+    Steps(str),
+    Refresh,
+}
+
+// App-owned model session state. Linear because HostModel.Live
+// stores the providers Run (a linear core session) inside it:
+// exactly one owner, consumed via host_consume_model at scope
+// exit. Fields are pub so test fakes in this package can script
+// and observe (same precedent as JobManager). Screenshot bytes
+// are retained only by the Live layer's image map, keyed by id.
+pub linear struct ModelConn {
+    pub started: bool = false,
+    pub script: u64 = 0u64,
+    pub final_prepare_error: u64 = 0u64,
+    pub prepare_calls: u64 = 0u64,
+    pub submit_calls: u64 = 0u64,
+    pub kill_calls: u64 = 0u64,
+    pub final_feedback_ok: bool = false,
+    pub final_feedback_pending_resolved: bool = false,
+    pub final_pending_at_kill: bool = false,
+    pub provider_configure_calls: u64 = 0u64,
+    pub provider_describe_calls: u64 = 0u64,
+    pub provider_approval_calls: u64 = 0u64,
+    pub provider_start_calls: u64 = 0u64,
+    pub live_submit_calls: u64 = 0u64,
+    pub backend_submit_calls: u64 = 0u64,
+    pub last_results: str = "",
+    // HostModel.Live session state (set by run_task before open).
+    // provider_name selects the providers profile; home_dir goes to
+    // the core HardGuard and is never echoed. screenshot_consent is
+    // the operator's explicit --yes/control-center flag ONLY: it
+    // gates sending screenshots to a remote provider, never action
+    // approvals (safety.confirm stays the only approval path).
+    pub provider_name: str = "",
+    pub home_dir: str = "/home/user",
+    pub screenshot_consent: bool = false,
+    pub live_grid: Option<u64> = .None,
+    pub live_chat: Option<bloody_stoop_providers.Chat> = .None,
+    pub live_run: Option<bloody_stoop_providers.Run> = .None,
+    pub live_source: Option<std.tasks.CancelSource> = .None,
+    pub live_images: Map<str, str> = Map.new(),
+}
+
+pub fn ModelConn.new() -> ModelConn {
+    ModelConn {}
+}
+
+pub service HostModel default HostModel.Unavailable {
+    fn open(mut s: ModelConn, task: str, full: bool) -> Result<(), HostModelError>;
+    fn prepare(mut s: ModelConn, shot_json: str, results_json: str) -> Result<str, HostModelError>;
+    fn submit(mut s: ModelConn, turn_json: str) -> Result<HostModelOutcome, HostModelError>;
+    fn kill(mut s: ModelConn);
+}
+
+pub layer HostModel.Unavailable: HostModel {
+    fn open(mut _s: ModelConn, _task: str, _full: bool) -> Result<(), HostModelError> {
+        .Err(.Unavailable)
+    }
+    fn prepare(mut _s: ModelConn, _shot_json: str, _results_json: str) -> Result<str, HostModelError> {
+        .Err(.Unavailable)
+    }
+    fn submit(mut _s: ModelConn, _turn_json: str) -> Result<HostModelOutcome, HostModelError> {
+        .Err(.Unavailable)
+    }
+    fn kill(mut _s: ModelConn) {}
+}
+
+pub struct HostTaskOutcome {
+    pub state: str,
+    pub text: str,
+    pub steps_done: u64,
+}
+
+priv fn shot_hex_id(data: str) -> str {
+    let data_bytes = std.bytes.Bytes.new()
+    data_bytes.push_str(data)
+    let digest = std.crypto.sha1(data_bytes.view_of())
+    let hex: [str; 16] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"]
+    let out = ""
+    for i in 0u64..digest.len() {
+        let b = digest[i]
+        out.push(hex[(b / 16u8).to_u64()])
+        out.push(hex[(b % 16u8).to_u64()])
+    }
+    out
+}
+
+priv fn json_u64(node: std.json.DocNode) -> u64 {
+    node.as_u64() ?? 0u64
+}
+
+// Bounded model-task loop:
+// capture -> HostModel.prepare -> HostModel.submit (core planner +
+// HardGuard plan) -> safety.confirm per ask -> RPC execution ->
+// results back into the next prepare. Ends done only on a core
+// done outcome; every other exit is stopped/error/cancelled with a
+// capped, image-free text. The model session is killed on every
+// exit and the daemon session stopped best-effort.
+pub fn run_host_model_task(
+    mut m: JobManager,
+    mut conn: DaemonConn,
+    mut model: ModelConn,
+    task: str,
+    full: bool,
+    monitor_json: str,
+    window: bool,
+) -> HostTaskOutcome needs { DaemonRpc, HostModel, std.sys.Env } {
+    let capture_params = "{\"max_pixels\":2073600,\"quality\":80}"
+    let state = "error"
+    let text = "Model task was not started."
+    let steps_done: u64 = 0u64
+    let results_json = "[]"
+    let explicitly_denied = false
+    // Opening the model port must precede any desktop or portal contact.
+    let opened = HostModel.open(mut model, task, full)
+    if opened is .Err(_) {
+        HostModel.kill(mut model)
+        if opened is .Err(.Cancelled) {
+            return HostTaskOutcome { state: "cancelled", text: "Cancelled.", steps_done }
+        }
+        return HostTaskOutcome { state: "error", text: "Model backend unavailable. Execution stopped.", steps_done }
+    }
+    if host_ensure_session(mut conn, true, true, monitor_json, window) is .Err(reason) {
+        HostModel.kill(mut model)
+        return HostTaskOutcome { state: "error", text: move reason, steps_done }
+    }
+    let turn: u64 = 0u64
+    let finished = false
+    while turn < HOST_MAX_TURNS && !finished {
+        turn += 1u64
+        if m.cancel_requested {
+            if cancel_session(mut conn) {
+                state = "cancelled"
+                text = "Cancelled."
+            } else {
+                text = "Daemon cancellation not confirmed."
+            }
+            finished = true
+            break
+        }
+        let shot_reply = DaemonRpc.call(mut conn, "capture.screenshot", capture_params)
+        let .Ok(shot_raw) = shot_reply else {
+            text = "Screenshot failed. Nothing further was executed."
+            finished = true
+            break
+        }
+        let sdoc = try std.json.Doc.parse(shot_raw)
+        let .Ok(sparsed) = sdoc else {
+            text = "Screenshot failed. Nothing further was executed."
+            finished = true
+            break
+        }
+        let sroot = sparsed.root()
+        let mime = match sroot.get("mime") {
+            .Some(n) => n.as_str() ?? "",
+            .None => "",
+        }
+        let data = match sroot.get("data") {
+            .Some(n) => n.as_str() ?? "",
+            .None => "",
+        }
+        let width = match sroot.get("width") {
+            .Some(n) => json_u64(n),
+            .None => 0u64,
+        }
+        let height = match sroot.get("height") {
+            .Some(n) => json_u64(n),
+            .None => 0u64,
+        }
+        let image_width = match sroot.get("image_width") {
+            .Some(n) => json_u64(n),
+            .None => 0u64,
+        }
+        let image_height = match sroot.get("image_height") {
+            .Some(n) => json_u64(n),
+            .None => 0u64,
+        }
+        if mime.is_empty() || data.is_empty() || width == 0u64 || height == 0u64 || image_width == 0u64 || image_height == 0u64 {
+            text = "Screenshot failed. Nothing further was executed."
+            finished = true
+            break
+        }
+        let image_id = shot_hex_id(data)
+        let shot_json = "{\"width\":$width,\"height\":$height,\"image_width\":$image_width,\"image_height\":$image_height,\"mime\":${escape_json(mime)},\"image_id\":${escape_json(image_id)},\"data\":${escape_json(data)}}"
+        let turn_reply = HostModel.prepare(mut model, shot_json, results_json)
+        results_json = "[]"
+        if turn_reply is .Err(.Cancelled) {
+            state = "cancelled"
+            text = "Cancelled."
+            finished = true
+            break
+        }
+        if turn_reply is .Err(.Unavailable) {
+            text = "Model backend unavailable. Execution stopped."
+            finished = true
+            break
+        }
+        if turn_reply is .Err(_) {
+            text = "The model turn could not be prepared."
+            finished = true
+            break
+        }
+        let .Ok(turn_raw) = turn_reply else {
+            text = "The model turn could not be prepared."
+            finished = true
+            break
+        }
+        let tdoc = try std.json.Doc.parse(turn_raw)
+        let .Ok(tparsed) = tdoc else {
+            text = "The model turn could not be prepared."
+            finished = true
+            break
+        }
+        if tparsed.root().get("stuck") is .Some(_) {
+            state = "stopped"
+            text = "The task is stuck."
+            finished = true
+            break
+        }
+        let submit_reply = HostModel.submit(mut model, turn_raw)
+        if submit_reply is .Err(.Cancelled) {
+            state = "cancelled"
+            text = "Cancelled."
+            finished = true
+            break
+        }
+        if submit_reply is .Err(.Unavailable) {
+            text = "Model backend unavailable. Execution stopped."
+            finished = true
+            break
+        }
+        if submit_reply is .Err(_) {
+            text = "The model reply failed."
+            finished = true
+            break
+        }
+        let .Ok(submitted) = submit_reply else {
+            text = "The model reply failed."
+            finished = true
+            break
+        }
+        if submitted is .Refresh {
+            continue
+        }
+        let plan_raw = match submitted {
+            .Steps(plan) => move plan,
+            .Refresh => "",
+        }
+        let pdoc = try std.json.Doc.parse(plan_raw)
+        let .Ok(pparsed) = pdoc else {
+            text = "The model plan was malformed. Nothing further was executed."
+            finished = true
+            break
+        }
+        let proot = pparsed.root()
+        let status = match proot.get("status") {
+            .Some(n) => n.as_str() ?? "",
+            .None => "",
+        }
+        if status == "blocked" {
+            state = "stopped"
+            text = "Blocked by the hard guard."
+            finished = true
+            break
+        }
+        if status == "done" || status == "failed" {
+            // Free-form model text may contain any fragment of any
+            // screenshot. Publish only locally authored outcome categories.
+            if status == "done" {
+                let .Some(oc) = proot.get("outcome") else { break }
+                let .Some(done) = oc.get("done") else { break }
+                if done.as_bool() != .Some(true) { break }
+                state = "done"
+                text = "Done."
+            } else {
+                text = "The model task failed."
+            }
+            finished = true
+            break
+        }
+        if status == "question" {
+            state = "stopped"
+            text = "The model asked a question."
+            finished = true
+            break
+        }
+        if status != "act" && status != "ask" {
+            text = "The model plan was malformed. Nothing further was executed."
+            finished = true
+            break
+        }
+        let next_step_index: u64 = 1u64
+        let .Some(steps_node) = proot.get("steps") else {
+            text = "The model plan was malformed. Nothing further was executed."
+            finished = true
+            break
+        }
+        if !steps_node.is_array() {
+            text = "The model plan was malformed. Nothing further was executed."
+            finished = true
+            break
+        }
+        // Validate the entire batch before asking or dispatching.
+        let has_ask = false
+        let unsafe_batch = false
+        let check = steps_node.elems()
+        while true {
+            let .Some(step) = check.next(steps_node) else { break }
+            let blocked = match step.get("hard_guard_blocked") {
+                .Some(n) => n.as_bool() ?? true, .None => true,
+            }
+            let waits = match step.get("waits") {
+                .Some(n) => n.as_bool() ?? true, .None => false,
+            }
+            if blocked || waits {
+                unsafe_batch = true
+                text = if blocked { "Blocked by the hard guard." } else { "Held input is unsupported. No action in this batch was executed." }
+                break
+            }
+            let index = match step.get("step_index") { .Some(n) => json_u64(n), .None => 0u64 }
+            let valid_run = match step.get("run") { .Some(run) => preflight_run(run), .None => false }
+            if index != next_step_index || !valid_run ||
+                step.get("seconds") is .Some(_) || step.get("error") is .Some(_) {
+                unsafe_batch = true
+                text = "Invalid or unsupported action. No action in this batch was executed."
+                break
+            }
+            next_step_index += 1u64
+            if step.get("ask") is .Some(n) {
+                if !n.is_str() { unsafe_batch = true }
+                if !(n.as_str() ?? "").is_empty() { has_ask = true }
+            }
+        }
+        if unsafe_batch || has_ask != (status == "ask") {
+            state = "stopped"
+            finished = true
+            break
+        }
+        let approval = if has_ask { confirm_batch(mut conn, proot) } else { Approval.Allowed }
+        let stop_after_feedback = false
+        let results: Vec<str> = []
+        let sit = steps_node.elems()
+        while true {
+            let .Some(step) = sit.next(steps_node) else { break }
+            let step_index = match step.get("step_index") {
+                .Some(n) => json_u64(n), .None => 0u64,
+            }
+            if step_index == 0 {
+                finished = true
+                text = "Invalid step index."
+                break
+            }
+            let result = HOST_FAILED_RESULT
+            if approval == .Denied {
+                result = HOST_DECLINED
+                state = "stopped"
+                text = "Not done, because the request was declined."
+                explicitly_denied = true
+            } else if approval == .Changed {
+                result = "The user agreed, but the target looks different now, so this was not executed. Answering the question probably closed a menu. Look at the new screenshot. If a menu has to be open, send the actions that open it and this one together in one reply."
+                state = "stopped"
+                text = "Target changed. No action was executed."
+            } else if approval == .Unavailable {
+                text = "Approval unavailable. No action was executed."
+            } else {
+                let run = match step.get("run") { .Some(n) => n.encode(), .None => "" }
+                let invalid = match step.get("error") { .Some(n) => (n.as_str() ?? "?") != "", .None => false }
+                let exec = if invalid { ExecOutcome.BadPlan } else { execute_run(mut conn, run, m.cancel_requested) }
+                match exec {
+                    .Executed(_) => {
+                        steps_done += 1
+                        result = "Done."
+                    },
+                    .Cancelled => {
+                        state = "cancelled"
+                        text = "Cancelled."
+                        finished = true
+                        break
+                    },
+                    .Failed => { text = "Input request failed before dispatch." },
+                    .Unconfirmed => {
+                        result = "Failed: Unconfirmed."
+                        text = "Unconfirmed. Some actions may have run."
+                    },
+                    .BadPlan => {
+                        result = HOST_INVALID_RESULT
+                        text = "Invalid action. Some actions may have run."
+                    },
+                }
+            }
+            results.push("{\"step_index\":$step_index,\"result\":${escape_json(result)}}")
+            if result != "Done." {
+                stop_after_feedback = true
+                break
+            }
+        }
+        results_json = "[${std.text.join(results,",")}]"
+        if stop_after_feedback {
+            // Finalize the confirmed prefix without requesting another
+            // screenshot, model response or action after failure.
+            let final_reply = HostModel.prepare(mut model, shot_json, results_json)
+            match final_reply {
+                .Err(.Cancelled) => {
+                    if !explicitly_denied {
+                        state = "cancelled"
+                    }
+                    text = "$text Final model feedback could not be processed (cancelled)."
+                },
+                .Err(.Unavailable) => {
+                    text = "$text Final model feedback could not be processed (backend unavailable)."
+                },
+                .Err(.Refused) => {
+                    text = "$text Final model feedback could not be processed (model refused)."
+                },
+                .Err(.Protocol) => {
+                    text = "$text Final model feedback could not be processed (protocol error)."
+                },
+                .Ok(_) => {},
+            }
+            finished = true
+            break
+        }
+    }
+    if !finished {
+        text = "Not finished after $HOST_MAX_TURNS steps."
+    }
+    HostModel.kill(mut model)
+    host_session_stop(mut conn)
+    HostTaskOutcome { state: move state, text: move text, steps_done }
+}

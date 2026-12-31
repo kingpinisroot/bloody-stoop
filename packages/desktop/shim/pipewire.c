@@ -57,7 +57,8 @@ static void on_state_changed(void *userdata,
     (void)old_state;
     (void)error;
     PwCapture *cap = (PwCapture *)userdata;
-    if (state == PW_STREAM_STATE_ERROR) {
+    if (state == PW_STREAM_STATE_ERROR ||
+        (state == PW_STREAM_STATE_UNCONNECTED && old_state != PW_STREAM_STATE_UNCONNECTED)) {
         pthread_mutex_lock(&cap->mu);
         cap->broken = 1;
         pthread_mutex_unlock(&cap->mu);
@@ -76,6 +77,15 @@ static void on_param_changed(void *userdata, uint32_t id, const struct spa_pod *
     }
     cap->video_info = info;
     cap->has_format = 1;
+    if (cap->is_window) {
+        uint8_t buffer[256];
+        struct spa_pod_builder b = SPA_POD_BUILDER_INIT(buffer, sizeof(buffer));
+        const struct spa_pod *meta = spa_pod_builder_add_object(&b,
+            SPA_TYPE_OBJECT_ParamMeta, SPA_PARAM_Meta,
+            SPA_PARAM_META_type, SPA_POD_Id(SPA_META_VideoCrop),
+            SPA_PARAM_META_size, SPA_POD_Int((int32_t)sizeof(struct spa_meta_region)));
+        pw_stream_update_params(cap->stream, &meta, 1);
+    }
 }
 
 static void on_process(void *userdata) {
@@ -196,6 +206,10 @@ static void on_process(void *userdata) {
                src_base + (size_t)y * (size_t)stride,
                (size_t)row_bytes);
     }
+    if (cap->video_info.format == SPA_VIDEO_FORMAT_BGRx ||
+        cap->video_info.format == SPA_VIDEO_FORMAT_RGBx) {
+        for (size_t i = 3; i < dst_bytes; i += 4) cap->buf[i] = 255;
+    }
     cap->buf_len = (size_t)dst_bytes;
     cap->width = w;
     cap->height = h;
@@ -255,6 +269,7 @@ uint64_t bs_pw_connect(int32_t pw_fd, uint32_t node_id, int32_t is_window) {
         return 0;
     }
 
+    // PipeWire takes ownership even on error (see pipewire/core.h).
     cap->core = pw_context_connect_fd(cap->context, pw_fd, NULL, 0);
     if (cap->core == NULL) {
         pw_context_destroy(cap->context);
@@ -341,6 +356,15 @@ uint64_t bs_pw_connect(int32_t pw_fd, uint32_t node_id, int32_t is_window) {
     }
 
     return (uint64_t)(uintptr_t)cap;
+}
+
+int32_t bs_pw_broken(uint64_t handle) {
+    if (!handle) return 1;
+    PwCapture *cap = (PwCapture *)(uintptr_t)handle;
+    pthread_mutex_lock(&cap->mu);
+    int32_t broken = cap->broken;
+    pthread_mutex_unlock(&cap->mu);
+    return broken;
 }
 
 void bs_pw_disconnect(uint64_t handle) {

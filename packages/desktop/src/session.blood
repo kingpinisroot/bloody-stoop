@@ -26,6 +26,7 @@ pub const RPC_ERR_KILLED: i64 = -32006i64
 pub const RPC_ERR_BUSY: i64 = -32007i64
 pub const RPC_ERR_CANCELLED: i64 = -32008i64
 pub const RPC_ERR_BLOCKED: i64 = -32009i64
+pub const RPC_ERR_STALE_UNLOCK: i64 = -32010i64
 
 pub struct RpcError {
     pub code: i64,
@@ -38,6 +39,27 @@ pub enum RpcReply {
 }
 
 pub struct ActiveSession {
+    pub path: Vec<u8> = [],
+    pub closed_watch: u64 = 0,
+    pub eis_fd: i32 = -1,
+    pub pw: Vec<u64> = [],
+    pub strict: bool = false,
+    pub window: bool = false,
+    pub keymap_generation: u64 = 0,
+    pub pointer_generation: u64 = 0,
+    pub mapped_keyboard: u64 = 0,
+    pub mapped_pointer: u64 = 0,
+    pub frames_seen: u64 = 0,
+    pub broken: bool = false,
+    pub orb: Option<OrbSubprocess> = .None,
+    pub orb_pump_handle: u64 = 0,
+    pub orb_last_unmarked: u64 = 0,
+    pub orb_carry: Vec<u8> = [],
+    pub pointer_pos: Option<(f32, f32)> = .None,
+    pub marker_id: u64 = 0,
+    pub marker_deadline: u64 = 0,
+    pub marker_points: Vec<MarkPoint> = [],
+    pub visible_marks: Vec<MarkPoint> = [],
     pub session_id: u64,
     pub guard_generation: u64,
     pub has_capture: bool,
@@ -55,12 +77,15 @@ pub struct ActiveSession {
     pub view: CaptureView,
     pub early_encode: EarlyEncodeCache,
     pub last_request_ms: u64,
-    pub last_client_ms: u64,
     pub session_clients: u64,
     pub last_notify_id: u32,
 }
 
 pub struct DaemonState {
+    pub home: str,
+    pub state_dir: str,
+    pub registered: bool = false,
+    pub restore_tokens_disabled: bool = false,
     pub kill: KillLatch,
     pub busy: bool,
     pub next_client_id: u64,
@@ -69,15 +94,11 @@ pub struct DaemonState {
     pub feature_capture: bool,
     pub feature_input: bool,
     pub last_notify_id: u32,
-    // Optional test-injected clipboard text for paste-stroke guard verification
-    pub clipboard_read_override: Option<str>,
-    pub clipboard_read_fail_override: str,
 }
 
 pub fn daemon_state_new(home: str, folder: str) -> DaemonState {
-    let _ = home
-    let _ = folder
     DaemonState {
+        home: home.clone(), state_dir: folder.clone(),
         kill: KillLatch.new(),
         busy: false,
         next_client_id: 1u64,
@@ -86,8 +107,6 @@ pub fn daemon_state_new(home: str, folder: str) -> DaemonState {
         feature_capture: true,
         feature_input: true,
         last_notify_id: 0u32,
-        clipboard_read_override: .None,
-        clipboard_read_fail_override: "",
     }
 }
 
@@ -105,7 +124,7 @@ pub fn daemon_state_label(d: DaemonState) -> str {
 
 // Idle expiration check (5s without client, 120s without request).
 pub fn session_is_idle_expired(s: ActiveSession, now_ms: u64) -> bool {
-    if s.session_clients == 0u64 && now_ms >= sat_add_u64(s.last_client_ms, IDLE_WITHOUT_CLIENT_MS) {
+    if s.session_clients == 0u64 && now_ms >= sat_add_u64(s.last_request_ms, IDLE_WITHOUT_CLIENT_MS) {
         return true
     }
     now_ms >= sat_add_u64(s.last_request_ms, IDLE_WITHOUT_REQUEST_MS)
@@ -129,7 +148,8 @@ pub fn build_status_json(d: DaemonState, state_override: Option<str>) -> str {
     }
     let fc = if d.feature_capture { "true" } else { "false" }
     let fi = if d.feature_input { "true" } else { "false" }
-    "{\"protocol\":$PROTOCOL_VERSION,\"version\":\"$DAEMON_VERSION\",\"features\":{\"capture\":$fc,\"input\":$fi,\"atspi\":false,\"overlay\":false},\"state\":${json_quote_str(st)},\"killed_by\":$kb}"
+    let kg = if d.kill.generation_exhausted { "null" } else { std.json.encode(KillLatch.kill_generation(d.kill)) }
+    "{\"protocol\":$PROTOCOL_VERSION,\"version\":\"$DAEMON_VERSION\",\"features\":{\"capture\":$fc,\"input\":$fi,\"atspi\":false,\"overlay\":false},\"state\":${json_quote_str(st)},\"killed_by\":$kb,\"kill_generation\":$kg}"
 }
 
 priv fn check_unknown_keys(obj: std.json.DocNode, allowed: [str]) -> Option<str> {
@@ -200,8 +220,8 @@ priv fn input_success_reply(
     start_us: u64,
     base_fields: str,
 ) -> RpcReply needs { DesktopShim } {
-    s.last_acted = .Some(Acted { started_ms: now_ms, finished_ms: now_ms })
     let input_ms = elapsed_ms(start_us)
+    s.last_acted = .Some(Acted { started_ms: now_ms, finished_ms: sat_add_u64(now_ms, input_ms) })
     let names = holding_names(s.holding)
     .Ok(format_input_result(base_fields, input_ms, names.view_of()))
 }
@@ -225,12 +245,6 @@ priv fn release_on_input_error(mut s: ActiveSession, now_us: u64, base_msg: str)
     "$base_msg. Everything that was held is released."
 }
 
-priv fn pointer_rpc_error(mut s: ActiveSession, pdev: u64, now_us: u64, base_msg: str) -> RpcError {
-    let msg = release_on_input_error(mut s, now_us, base_msg)
-    ei_grip_release(mut s.ei, pdev)
-    RpcError { code: RPC_ERR_INPUT, message: msg }
-}
-
 priv fn check_allowed_for_session(d: DaemonState, client_id: u64) -> Option<RpcError> {
     if KillLatch.is_killed(d.kill) {
         let why = KillLatch.killed_by(d.kill) ?? "unknown"
@@ -248,15 +262,22 @@ priv fn check_allowed_for_session(d: DaemonState, client_id: u64) -> Option<RpcE
     .None
 }
 
+priv fn wait_seen(root: std.json.DocNode) -> str fails { RpcError } {
+    if check_unknown_keys(root,["state"]) is .Some(err) { fail bad_params(err) }
+    let .Some(node) = root.get("state") else { fail bad_params("missing field `state`") }
+    let .Some(seen) = node.as_str() else { fail bad_params("state must be a string") }
+    seen
+}
+
 // Complete 15-method JSON-RPC dispatcher.
 // Requires bloody_stoop.HardGuard (HardGuard.Strict default) and DesktopShim.
-pub fn daemon_dispatch(
+priv fn dispatch_method(
     mut d: DaemonState,
     client_id: u64,
     method: str,
     params_json: str,
     now_ms: u64,
-) -> RpcReply needs { bloody_stoop.HardGuard, DesktopShim } {
+) -> RpcReply needs { bloody_stoop.HardGuard, DesktopShim, DesktopIO } {
     if method == "daemon.hello" || method == "daemon.status" {
         return .Ok(build_status_json(d, .None))
     }
@@ -265,26 +286,33 @@ pub fn daemon_dispatch(
         let doc = std.json.Doc.parse(params_json) catch {
             std.json.Bad { .. } => return .Err(RpcError { code: RPC_ERR_INVALID_PARAMS, message: "invalid params" }),
         }
-        let root = doc.root()
-        if check_unknown_keys(root, ["state"]) is .Some(err) {
-            return .Err(RpcError { code: RPC_ERR_INVALID_PARAMS, message: err })
-        }
-        match root.get("state") {
-            .Some(n) => {
-                if !n.is_str() {
-                    return .Err(RpcError { code: RPC_ERR_INVALID_PARAMS, message: "state must be a string" })
-                }
-            },
-            .None => return .Err(RpcError { code: RPC_ERR_INVALID_PARAMS, message: "missing field `state`" }),
-        }
-        return .Err(RpcError { code: RPC_ERR_DISABLED, message: "daemon.wait long-poll wiring is deferred" })
+        wait_seen(doc.root()) catch { err => return .Err(err) }
+        return .Ok(build_status_json(d, .Some(wait_state(d))))
     }
 
     if method == "daemon.reset" {
+        let doc = std.json.Doc.parse(params_json) catch {
+            std.json.Bad { .. } => return .Err(RpcError { code: RPC_ERR_INVALID_PARAMS, message: "invalid params" }),
+        }
+        let root = doc.root()
+        if check_unknown_keys(root, ["expect"]) is .Some(err) {
+            return .Err(RpcError { code: RPC_ERR_INVALID_PARAMS, message: err })
+        }
+        let expected: Option<u64> = .None
+        if root.get("expect") is .Some(node) {
+            match node.as_u64() {
+                .Some(v) => expected = .Some(v),
+                .None => return .Err(RpcError { code: RPC_ERR_INVALID_PARAMS, message: "expect must be an unsigned integer" }),
+            }
+        }
         if d.busy || d.session is .Some(_) {
             return .Err(RpcError { code: RPC_ERR_BUSY, message: "The session is still closing" })
         }
-        match try KillLatch.reset(mut d.kill, now_ms) {
+        let reset_result = match expected {
+            .Some(gen) => try KillLatch.reset_bound(mut d.kill, now_ms, gen),
+            .None => try KillLatch.reset(mut d.kill, now_ms),
+        }
+        match reset_result {
             .Ok(_) => {},
             .Err(e) => return .Err(RpcError { code: KillError.code(e), message: KillError.message(e) }),
         }
@@ -294,23 +322,8 @@ pub fn daemon_dispatch(
     if method == "safety.kill" {
         let kill_start_us = DesktopShim.clock_monotonic_us()
         let _ = KillLatch.trigger(mut d.kill, "safety.kill", now_ms)
-        KillLatch.set_closing(mut d.kill, true)
-        let closed = false
-        let release_failures: u64 = 0
-        match move d.session {
-            .Some(s) => {
-                let rel = holding_close_and_drain(mut s.holding)
-                release_failures = ei_release_entries(mut s.ei, rel.view_of(), ms_to_us(now_ms))
-                ei_client_close_fds(mut s.ei)
-                let _ = clipboard_execute_restore_now(mut s.clipboard)
-                d.session = .None
-                closed = true
-            },
-            .None => {
-                d.session = .None
-            },
-        }
-        KillLatch.set_closing(mut d.kill, false)
+        let closed = d.session is .Some(_)
+        let release_failures = stop_session(mut d)
         if release_failures > 0u64 {
             return .Err(RpcError { code: RPC_ERR_INPUT, message: "session closed, but held-input release emission failed" })
         }
@@ -321,23 +334,10 @@ pub fn daemon_dispatch(
 
     if method == "safety.cancel" {
         let cancel_start_us = DesktopShim.clock_monotonic_us()
-        d.next_client_id = sat_add_u64(d.next_client_id, 1u64)
-        KillLatch.cancel_before(mut d.kill, d.next_client_id)
-        let stopped = false
-        let release_failures: u64 = 0
-        match move d.session {
-            .Some(s) => {
-                let rel = holding_close_and_drain(mut s.holding)
-                release_failures = ei_release_entries(mut s.ei, rel.view_of(), ms_to_us(now_ms))
-                ei_client_close_fds(mut s.ei)
-                let _ = clipboard_execute_restore_now(mut s.clipboard)
-                d.session = .None
-                stopped = true
-            },
-            .None => {
-                d.session = .None
-            },
-        }
+        // Cancel revokes existing connections, closes their session, and leaves
+        // the next connection free to start a new one without clearing a kill.
+        let stopped = d.session is .Some(_)
+        let release_failures = cancel_session(mut d)
         if release_failures > 0u64 {
             return .Err(RpcError { code: RPC_ERR_INPUT, message: "session stopped, but held-input release emission failed" })
         }
@@ -368,9 +368,14 @@ pub fn daemon_dispatch(
             },
             .None => return .Err(RpcError { code: RPC_ERR_INVALID_PARAMS, message: "missing text" }),
         }
-        let _ = title
-        let _ = text
-        return .Err(RpcError { code: RPC_ERR_DISABLED, message: "desktop.notify is not wired in this build" })
+        if !d.feature_capture || !d.feature_input { return .Err(rpc_error(RPC_ERR_DISABLED, "Notifications disabled")) }
+        let prior = d.last_notify_id
+        d.last_notify_id = 0
+        let result = try notify_show_live(prior,title,text)
+        if interrupted() is .Some(err) { return .Err(err) }
+        let .Ok(id) = result else { return .Err(rpc_error(RPC_ERR_PORTAL, "Notification failed")) }
+        d.last_notify_id = id
+        return .Ok("{}")
     }
 
     if method == "session.stop" {
@@ -381,21 +386,8 @@ pub fn daemon_dispatch(
                 message: "This run was cancelled. A new connection can start a new one",
             })
         }
-        let stopped = false
-        let release_failures: u64 = 0
-        match move d.session {
-            .Some(s) => {
-                let rel = holding_close_and_drain(mut s.holding)
-                release_failures = ei_release_entries(mut s.ei, rel.view_of(), ms_to_us(now_ms))
-                ei_client_close_fds(mut s.ei)
-                let _ = clipboard_execute_restore_now(mut s.clipboard)
-                d.session = .None
-                stopped = true
-            },
-            .None => {
-                d.session = .None
-            },
-        }
+        let stopped = d.session is .Some(_)
+        let release_failures = stop_session(mut d)
         if release_failures > 0u64 {
             return .Err(RpcError { code: RPC_ERR_INPUT, message: "session stopped, but held-input release emission failed" })
         }
@@ -405,18 +397,17 @@ pub fn daemon_dispatch(
     }
 
     if method == "session.start" {
-        if check_allowed_for_session(d, client_id) is .Some(err) {
-            return .Err(err)
-        }
-        if d.session is .Some(_) {
-            return .Err(RpcError { code: RPC_ERR_BUSY, message: "A session is already running" })
-        }
         let doc = std.json.Doc.parse(params_json) catch {
             std.json.Bad { .. } => return .Err(RpcError { code: RPC_ERR_INVALID_PARAMS, message: "invalid params" }),
         }
         let root = doc.root()
         if check_unknown_keys(root, ["capture", "input", "monitor", "window"]) is .Some(err) {
             return .Err(RpcError { code: RPC_ERR_INVALID_PARAMS, message: err })
+        }
+        for key in ["capture", "input", "window"] {
+            if root.get(key) is .Some(n) && !n.is_bool() {
+                return .Err(rpc_error(RPC_ERR_INVALID_PARAMS, "Expected boolean"))
+            }
         }
         let want_cap = match root.get("capture") {
             .Some(n) => n.as_bool() ?? d.feature_capture,
@@ -445,9 +436,10 @@ pub fn daemon_dispatch(
             } else if mn.is_number() {
                 match mn.as_u64() {
                     .Some(v) => {
-                        if v == 0u64 || v > 1000u64 {
+                        if v == 0u64 {
                             return .Err(RpcError { code: RPC_ERR_INVALID_PARAMS, message: "monitors are counted from 1" })
                         }
+                        if v > std.u32.MAX.to_u64() { return .Err(bad_params("invalid monitor number")) }
                         mon_num = .Some(v.to_u32())
                     },
                     .None => return .Err(RpcError { code: RPC_ERR_INVALID_PARAMS, message: "invalid monitor number" }),
@@ -459,16 +451,26 @@ pub fn daemon_dispatch(
         if (mon_all || (mon_num is .Some(_)) || want_win) && !want_cap {
             return .Err(RpcError { code: RPC_ERR_INVALID_PARAMS, message: "monitor and window need capture" })
         }
-        let _choice = choice_from_params(mon_all, mon_num, want_win) catch {
+        let choice = choice_from_params(mon_all, mon_num, want_win) catch {
             PortalError.BadChoice(m) => return .Err(RpcError { code: RPC_ERR_INVALID_PARAMS, message: m }),
             _ => return .Err(RpcError { code: RPC_ERR_PORTAL, message: "invalid source choice" }),
         }
-        return .Err(RpcError { code: RPC_ERR_DISABLED, message: "live GNOME session wiring is deferred" })
+        if (want_cap && !d.feature_capture) || (want_inp && !d.feature_input) {
+            return .Err(rpc_error(RPC_ERR_DISABLED,"Desktop capability disabled"))
+        }
+        if check_allowed_for_session(d, client_id) is .Some(err) {
+            return .Err(err)
+        }
+        if d.session is .Some(_) {
+            return .Err(RpcError { code: RPC_ERR_BUSY, message: "A session is already running" })
+        }
+        return start_session(mut d, want_cap, want_inp, choice)
     }
 
-    // All remaining methods require an active session & allowed client.
-    if check_allowed_for_session(d, client_id) is .Some(err) {
-        return .Err(err)
+    if method == "input.pointer" || method == "input.key" || method == "input.text" || method == "input.release" {
+        if check_allowed_for_session(d,client_id) is .Some(err) { return .Err(err) }
+        let .Some(s) = d.session else { return .Err(rpc_error(RPC_ERR_NO_SESSION,"No session, call session.start first")) }
+        if !s.has_input { return .Err(input_error("This session runs without input")) }
     }
 
     if method == "capture.screenshot" {
@@ -557,6 +559,7 @@ pub fn daemon_dispatch(
                 }
             }
         }
+        if check_allowed_for_session(d,client_id) is .Some(err) { return .Err(err) }
         match move d.session {
             .None => {
                 d.session = .None
@@ -575,37 +578,13 @@ pub fn daemon_dispatch(
                 let acted_now = s.last_acted
                 s.last_acted = .None
                 let capture_started_us = DesktopShim.clock_monotonic_us()
-                let (w, h, rgba) = view_composite_rgba(s.view) catch {
-                    CaptureError.NoFrame(m) => return .Err(RpcError { code: RPC_ERR_CAPTURE, message: m }),
-                    _ => return .Err(RpcError { code: RPC_ERR_CAPTURE, message: "invalid frame" }),
-                }
-                if has_marker_in_frame(rgba.view_of(), w, h, marks.view_of()) {
-                    return .Err(RpcError { code: RPC_ERR_CAPTURE, message: "click marker is still visible; screenshot is not calm" })
-                }
-                let calm_since_ms: u64 = 0
-                let frame_seq: u64 = 0
-                for i in 0u64..s.view.frames.len() {
-                    if s.view.frames[i].calm_since_ms > calm_since_ms {
-                        calm_since_ms = s.view.frames[i].calm_since_ms
-                    }
-                    if s.view.frames[i].seq > frame_seq {
-                        frame_seq = s.view.frames[i].seq
-                    }
-                }
                 let opts = SettleOpts { calm_ms: calm_ms, react_ms: react_ms, timeout_ms: timeout_ms }
-                let step = settle_evaluate(now_ms, now_ms, calm_since_ms, acted_now, opts, false)
+                let (rgba, settled) = settle_live(mut s, acted_now, opts, marks.view_of(), max_pixels, quality) catch {
+                    e => return .Err(e),
+                }
+                let (w, h) = view_size(s.view)
+                let frame_seq = s.frames_seen
                 let encode_started_us = DesktopShim.clock_monotonic_us()
-                if step.should_early_encode {
-                    early_cache_prepare(
-                        mut s.early_encode, frame_seq, rgba.view_of(), w, h, max_pixels, quality,
-                    ) catch {
-                        CaptureError.BadParams(m) => return .Err(RpcError { code: RPC_ERR_INVALID_PARAMS, message: m }),
-                        _ => return .Err(RpcError { code: RPC_ERR_CAPTURE, message: "early frame encoding failed" }),
-                    }
-                }
-                if !step.ready_now {
-                    return .Err(RpcError { code: RPC_ERR_CAPTURE, message: "frame has not settled; no frame pump is wired to wait" })
-                }
                 let shot = early_cache_finish(
                     mut s.early_encode, frame_seq, rgba.view_of(), w, h, max_pixels, quality,
                 ) catch {
@@ -616,7 +595,7 @@ pub fn daemon_dispatch(
                 let finished_us = DesktopShim.clock_monotonic_us()
                 let capture_ms = std.u64.saturating_sub(encode_started_us, capture_started_us) / 1000u64
                 let encode_ms = std.u64.saturating_sub(finished_us, encode_started_us) / 1000u64
-                let calm = if step.settled { "true" } else { "false" }
+                let calm = if settled { "true" } else { "false" }
                 return .Ok("{\"mime\":\"image/jpeg\",\"data\":${json_quote_str(shot.base64)},\"width\":${shot.width},\"height\":${shot.height},\"image_width\":${shot.image_width},\"image_height\":${shot.image_height},\"calm\":$calm,\"capture_ms\":$capture_ms,\"encode_ms\":$encode_ms}")
             },
         }
@@ -630,9 +609,6 @@ pub fn daemon_dispatch(
             },
             .Some(s) => {
                 defer d.session = .Some(move s)
-                if !s.has_input {
-                    return .Err(RpcError { code: RPC_ERR_INPUT, message: "This session runs without input" })
-                }
                 let input_start_us = DesktopShim.clock_monotonic_us()
                 s.last_request_ms = now_ms
                 let rel = holding_take_all_reverse(mut s.holding)
@@ -685,125 +661,9 @@ pub fn daemon_dispatch(
             },
             .Some(s) => {
                 defer d.session = .Some(move s)
-                if !s.has_input {
-                    return .Err(RpcError { code: RPC_ERR_INPUT, message: "This session runs without input" })
-                }
                 let input_start_us = DesktopShim.clock_monotonic_us()
                 s.last_request_ms = now_ms
-                let km = match s.keymap {
-                    .Some(m) => m,
-                    .None => return .Err(RpcError { code: RPC_ERR_INPUT, message: "keyboard keymap not ready" }),
-                }
-                let codes = keymap_chord(km, keys_str, s.ei.layout_group) catch {
-                    KeyError.BadKey(m) => {
-                        let msg = release_on_input_error(mut s, ms_to_us(now_ms), m)
-                        return .Err(RpcError { code: RPC_ERR_INPUT, message: msg })
-                    },
-                }
-
-                // Release is always safe: skips HardGuard, releases matching held keys in reverse order.
-                if action == "release" {
-                    let i = codes.len()
-                    while i > 0u64 {
-                        i -= 1u64
-                        if holding_take_item(mut s.holding, .Key, codes[i]) is .Some(entry) {
-                            if !ei_release_entry(mut s.ei, entry, ms_to_us(now_ms)) {
-                                s.holding.entries.push(move entry)
-                                let msg = release_on_input_error(mut s, ms_to_us(now_ms), "key release emission failed")
-                                return .Err(RpcError { code: RPC_ERR_INPUT, message: msg })
-                            }
-                        }
-                    }
-                    return input_success_reply(mut s, now_ms, input_start_us, "")
-                }
-
-                // Hold checks is_holdable BEFORE any EI emission!
-                if action == "hold" {
-                    for i in 0u64..codes.len() {
-                        if !keymap_is_holdable(km, codes[i], s.ei.layout_group) {
-                            let kname = keymap_key_name(km, codes[i], s.ei.layout_group)
-                            let msg = release_on_input_error(
-                                mut s, ms_to_us(now_ms),
-                                "\"$kname\" cannot be held. Only modifiers, arrows, space and keys such as Home, PageDown or F5 can",
-                            )
-                            return .Err(RpcError { code: RPC_ERR_INPUT, message: msg })
-                        }
-                    }
-                }
-
-                // §3.2 exact ordering: strokes(in held context) -> if Paste read clipboard under turn lock
-                // -> HardGuard.check_text -> HardGuard.check_stroke -> emit with KeyEmitProof.
-                let held_codes = holding_key_codes(s.holding)
-                let stks = keymap_strokes(km, keys_str, s.ei.layout_group, held_codes.view_of()) catch {
-                    KeyError.BadKey(m) => {
-                        let msg = release_on_input_error(mut s, ms_to_us(now_ms), m)
-                        return .Err(RpcError { code: RPC_ERR_INPUT, message: msg })
-                    },
-                }
-
-                let clip_text: Option<str> = .None
-                let clip_err: str = ""
-                if strokes_contain_paste(stks.view_of()) {
-                    s.clipboard.turn_locked = true
-                    if !d.clipboard_read_fail_override.is_empty() {
-                        clip_err = d.clipboard_read_fail_override.clone()
-                    } else if d.clipboard_read_override is .Some(ct) {
-                        clip_text = .Some(ct.clone())
-                    } else {
-                        clip_err = "clipboard unavailable for paste guard check"
-                    }
-                    s.clipboard.turn_locked = false
-                }
-
-                let proof_generation = sat_add_u64(s.guard_generation, 1u64)
-                s.guard_generation = proof_generation
-                let proof = guard_check_key_press(
-                    mut s.guard,
-                    stks.view_of(),
-                    clip_text,
-                    clip_err,
-                    codes.view_of(),
-                    s.session_id,
-                    client_id,
-                    proof_generation,
-                ) catch {
-                    GuardBridgeError.Blocked(why) => {
-                        let msg = release_on_input_error(mut s, ms_to_us(now_ms), why)
-                        return .Err(RpcError { code: RPC_ERR_BLOCKED, message: msg })
-                    },
-                }
-
-                let kdev = s.ei.active_keyboard_dev
-                if action == "hold" {
-                    for i in 0u64..codes.len() {
-                        let kname = keymap_key_name(km, codes[i], s.ei.layout_group)
-                        let _ = holding_record_hold(mut s.holding, .Key, codes[i], kname, kdev, now_ms) catch {
-                            _ => {
-                                discard_key_proof(move proof)
-                                let msg = release_on_input_error(mut s, ms_to_us(now_ms), "hold failed")
-                                return .Err(RpcError { code: RPC_ERR_INPUT, message: msg })
-                            },
-                        }
-                    }
-                    let emitted = ei_emit_hold_guarded(
-                        mut s.ei, kdev, codes.view_of(), stks.view_of(), move proof,
-                        s.session_id, client_id, proof_generation, ms_to_us(now_ms),
-                    )
-                    if !emitted.ok || emitted.grips != codes.len() {
-                        let msg = release_on_input_error(mut s, ms_to_us(now_ms), "keyboard hold emission failed")
-                        return .Err(RpcError { code: RPC_ERR_INPUT, message: msg })
-                    }
-                    holding_mark_grips(mut s.holding, kdev, true)
-                } else {
-                    let emitted = ei_emit_chord_guarded(
-                        mut s.ei, kdev, codes.view_of(), stks.view_of(), move proof,
-                        s.session_id, client_id, proof_generation, ms_to_us(now_ms),
-                    )
-                    if emitted != codes.len() {
-                        let msg = release_on_input_error(mut s, ms_to_us(now_ms), "keyboard emission failed")
-                        return .Err(RpcError { code: RPC_ERR_INPUT, message: msg })
-                    }
-                }
+                live_key(mut s,client_id,keys_str,action) catch { e => return .Err(e) }
                 return input_success_reply(mut s, now_ms, input_start_us, "")
             },
         }
@@ -841,9 +701,6 @@ pub fn daemon_dispatch(
             },
             .Some(s) => {
                 defer d.session = .Some(move s)
-                if !s.has_input {
-                    return .Err(RpcError { code: RPC_ERR_INPUT, message: "This session runs without input" })
-                }
                 s.last_request_ms = now_ms
                 if !holding_is_empty(s.holding) {
                     let hnames = holding_names(s.holding)
@@ -853,7 +710,7 @@ pub fn daemon_dispatch(
                         joined.push_str(hnames[i])
                     }
                     let hs = std.text.from_utf8_lossy(joined.view_of())
-                    let msg = release_on_input_error(mut s, ms_to_us(now_ms), "Text cannot be entered while something is held: $hs.")
+                    let msg = "Text cannot be entered while something is held: $hs."
                     return .Err(RpcError { code: RPC_ERR_INPUT, message: msg })
                 }
                 if !s.clipboard.enabled {
@@ -872,19 +729,18 @@ pub fn daemon_dispatch(
                 }
                 let proof_generation = sat_add_u64(s.guard_generation, 1u64)
                 s.guard_generation = proof_generation
-                // Run the guard even though delivery is unavailable, so a hostile request
-                // can never learn that the unwired path would have bypassed the guard.
+                let start_us = DesktopShim.clock_monotonic_us()
                 let pproof = guard_check_text_paste(
                     mut s.guard, text, paste_strokes.view_of(), paste_codes.view_of(),
                     s.session_id, client_id, proof_generation,
                 ) catch {
                     GuardBridgeError.Blocked(why) => return .Err(RpcError { code: RPC_ERR_BLOCKED, message: why }),
                 }
-                discard_paste_proof(move pproof)
-                return .Err(RpcError {
-                    code: RPC_ERR_PORTAL,
-                    message: "clipboard save/offer/paste/restore is not wired; text was not delivered",
-                })
+                let outcome = paste_live(mut s,client_id,text,paste_codes.view_of(),paste_strokes.view_of(),move pproof) catch {
+                    e => return .Err(e),
+                }
+                return input_success_reply(mut s,now_ms,start_us,
+                    "\"delivered\":${outcome.delivered},\"clipboard_lost\":${outcome.clipboard_lost}")
             },
         }
     }
@@ -908,185 +764,11 @@ pub fn daemon_dispatch(
             },
             .Some(s) => {
                 defer d.session = .Some(move s)
-                if !s.has_input {
-                    return .Err(RpcError { code: RPC_ERR_INPUT, message: "This session runs without input" })
-                }
                 let input_start_us = DesktopShim.clock_monotonic_us()
                 s.last_request_ms = now_ms
-                if action == "click" {
-                    if check_unknown_keys(root, ["action", "x", "y", "button", "count", "modifiers"]) is .Some(err) {
-                        return .Err(RpcError { code: RPC_ERR_INVALID_PARAMS, message: err })
-                    }
-                    if root.get("modifiers") is .Some(mods) {
-                        if !mods.is_array() {
-                            return .Err(RpcError { code: RPC_ERR_INVALID_PARAMS, message: "modifiers must be an array" })
-                        }
-                        if mods.len() > 0u64 {
-                            return .Err(RpcError { code: RPC_ERR_INPUT, message: "click modifiers are not yet wired" })
-                        }
-                    }
-                    let count = match root.get("count") {
-                        .Some(n) => n.as_u64() ?? 1u64,
-                        .None => 1u64,
-                    }
-                    if count < 1u64 || count > 3u64 {
-                        return .Err(RpcError { code: RPC_ERR_INVALID_PARAMS, message: "count must be 1 to 3" })
-                    }
-                    let x = match root.get("x") { .Some(n) => n.as_f64() ?? -1.0, .None => return .Err(RpcError { code: RPC_ERR_INVALID_PARAMS, message: "missing x" }) }
-                    let y = match root.get("y") { .Some(n) => n.as_f64() ?? -1.0, .None => return .Err(RpcError { code: RPC_ERR_INVALID_PARAMS, message: "missing y" }) }
-                    let spot = match view_spot(s.view, x, y) {
-                        .Some(sp) => sp,
-                        .None => return .Err(RpcError { code: RPC_ERR_INVALID_PARAMS, message: "Point $x,$y is outside of what is shared (${s.width}x${s.height})" }),
-                    }
-                    let btn_str = match root.get("button") { .Some(n) => n.as_str() ?? "left", .None => "left" }
-                    let btn = match parse_mouse_button(btn_str) {
-                        .Some(b) => b,
-                        .None => return .Err(RpcError { code: RPC_ERR_INVALID_PARAMS, message: "invalid button" }),
-                    }
-                    let bcode = button_evdev_code(btn)
-                    if holding_has_button(s.holding, bcode) {
-                        let msg = release_on_input_error(mut s, ms_to_us(now_ms), "button is already held; release it first")
-                        return .Err(RpcError { code: RPC_ERR_INPUT, message: msg })
-                    }
-                    if spot.stream >= s.regions.len() {
-                        return .Err(RpcError { code: RPC_ERR_INPUT, message: "the pointer cannot reach this screen" })
-                    }
-                    let pdev = s.ei.active_pointer_dev
-                    if pdev == 0u64 || !ei_grip_acquire(mut s.ei, pdev) {
-                        return .Err(RpcError { code: RPC_ERR_INPUT, message: "the pointer is not available" })
-                    }
-                    let now_us = ms_to_us(now_ms)
-                    let (ax, ay) = spot_to_area_coords(s.regions[spot.stream], spot.fx, spot.fy)
-                    if !ei_emit_motion_abs(mut s.ei, pdev, ax, ay, now_us) {
-                        return .Err(pointer_rpc_error(mut s, pdev, now_us, "pointer motion emission failed"))
-                    }
-                    let failure: str = ""
-                    for c_idx in 0u64..count {
-                        let _ = holding_record_hold(
-                            mut s.holding, .Button, bcode, button_display_name(btn), pdev, now_ms,
-                        ) catch {
-                            _ => return .Err(pointer_rpc_error(mut s, pdev, now_us, "could not track pointer button")),
-                        }
-                        let ts = sat_add_u64(now_us, sat_mul_u64(c_idx, ms_to_us(DOUBLE_CLICK_GAP_MS)))
-                        if !ei_emit_button(mut s.ei, pdev, bcode, true, sat_add_u64(ts, ms_to_us(INPUT_HOLD_MS))) {
-                            failure = "pointer button press emission failed"
-                            break
-                        }
-                        if !ei_emit_button(mut s.ei, pdev, bcode, false, sat_add_u64(ts, ms_to_us(INPUT_HOLD_MS * 2u64))) {
-                            failure = "pointer button release emission failed"
-                            break
-                        }
-                        let _ = holding_take_item(mut s.holding, .Button, bcode)
-                    }
-                    if !failure.is_empty() {
-                        return .Err(pointer_rpc_error(mut s, pdev, now_us, failure))
-                    }
-                    ei_grip_release(mut s.ei, pdev)
-                    return input_success_reply(mut s, now_ms, input_start_us, "")
-                } else if action == "move" {
-                    if check_unknown_keys(root, ["action", "x", "y"]) is .Some(err) {
-                        return .Err(RpcError { code: RPC_ERR_INVALID_PARAMS, message: err })
-                    }
-                    let x = match root.get("x") { .Some(n) => n.as_f64() ?? -1.0, .None => return .Err(RpcError { code: RPC_ERR_INVALID_PARAMS, message: "missing x" }) }
-                    let y = match root.get("y") { .Some(n) => n.as_f64() ?? -1.0, .None => return .Err(RpcError { code: RPC_ERR_INVALID_PARAMS, message: "missing y" }) }
-                    let spot = match view_spot(s.view, x, y) {
-                        .Some(sp) => sp,
-                        .None => return .Err(RpcError { code: RPC_ERR_INVALID_PARAMS, message: "Point $x,$y is outside of what is shared (${s.width}x${s.height})" }),
-                    }
-                    if spot.stream >= s.regions.len() {
-                        return .Err(RpcError { code: RPC_ERR_INPUT, message: "the pointer cannot reach this screen" })
-                    }
-                    let pdev = s.ei.active_pointer_dev
-                    if pdev == 0u64 || !ei_grip_acquire(mut s.ei, pdev) {
-                        return .Err(RpcError { code: RPC_ERR_INPUT, message: "the pointer is not available" })
-                    }
-                    let now_us = ms_to_us(now_ms)
-                    let (ax, ay) = spot_to_area_coords(s.regions[spot.stream], spot.fx, spot.fy)
-                    if !ei_emit_motion_abs(mut s.ei, pdev, ax, ay, now_us) {
-                        return .Err(pointer_rpc_error(mut s, pdev, now_us, "pointer motion emission failed"))
-                    }
-                    ei_grip_release(mut s.ei, pdev)
-                    return input_success_reply(mut s, now_ms, input_start_us, "")
-                } else if action == "scroll" {
-                    if check_unknown_keys(root, ["action", "x", "y", "dx", "dy"]) is .Some(err) {
-                        return .Err(RpcError { code: RPC_ERR_INVALID_PARAMS, message: err })
-                    }
-                    let dx = match root.get("dx") {
-                        .Some(n) => match n.as_i64() {
-                            .Some(v) => {
-                                if v < std.i32.MIN.to_i64() || v > std.i32.MAX.to_i64() {
-                                    return .Err(RpcError { code: RPC_ERR_INVALID_PARAMS, message: "dx is out of range" })
-                                }
-                                v.to_i32()
-                            },
-                            .None => return .Err(RpcError { code: RPC_ERR_INVALID_PARAMS, message: "dx must be an integer" }),
-                        },
-                        .None => 0,
-                    }
-                    let dy = match root.get("dy") {
-                        .Some(n) => match n.as_i64() {
-                            .Some(v) => {
-                                if v < std.i32.MIN.to_i64() || v > std.i32.MAX.to_i64() {
-                                    return .Err(RpcError { code: RPC_ERR_INVALID_PARAMS, message: "dy is out of range" })
-                                }
-                                v.to_i32()
-                            },
-                            .None => return .Err(RpcError { code: RPC_ERR_INVALID_PARAMS, message: "dy must be an integer" }),
-                        },
-                        .None => 0,
-                    }
-                    let adx = std.i32.unsigned_abs(dx).to_u64()
-                    let ady = std.i32.unsigned_abs(dy).to_u64()
-                    let max_n = if adx > ady { adx } else { ady }
-                    if max_n > MAX_SCROLL_CLICKS.to_u64() {
-                        return .Err(RpcError { code: RPC_ERR_INVALID_PARAMS, message: "at most 50 wheel clicks at once" })
-                    }
-                    let x = match root.get("x") { .Some(n) => n.as_f64() ?? -1.0, .None => return .Err(RpcError { code: RPC_ERR_INVALID_PARAMS, message: "missing x" }) }
-                    let y = match root.get("y") { .Some(n) => n.as_f64() ?? -1.0, .None => return .Err(RpcError { code: RPC_ERR_INVALID_PARAMS, message: "missing y" }) }
-                    let spot = match view_spot(s.view, x, y) {
-                        .Some(sp) => sp,
-                        .None => return .Err(RpcError { code: RPC_ERR_INVALID_PARAMS, message: "Point $x,$y is outside of what is shared (${s.width}x${s.height})" }),
-                    }
-                    if spot.stream >= s.regions.len() {
-                        return .Err(RpcError { code: RPC_ERR_INPUT, message: "the pointer cannot reach this screen" })
-                    }
-                    let pdev = s.ei.active_pointer_dev
-                    if pdev == 0u64 || !ei_grip_acquire(mut s.ei, pdev) {
-                        return .Err(RpcError { code: RPC_ERR_INPUT, message: "the pointer is not available" })
-                    }
-                    let now_us = ms_to_us(now_ms)
-                    let (ax, ay) = spot_to_area_coords(s.regions[spot.stream], spot.fx, spot.fy)
-                    if !ei_emit_motion_abs(mut s.ei, pdev, ax, ay, now_us) {
-                        return .Err(pointer_rpc_error(mut s, pdev, now_us, "pointer motion emission failed"))
-                    }
-                    let failure = for n_idx in 0u64..max_n {
-                        let sx = if n_idx < adx {
-                            if dx > 0 { SCROLL_NOTCH } else if dx < 0 { -SCROLL_NOTCH } else { 0 }
-                        } else {
-                            0
-                        }
-                        let sy = if n_idx < ady {
-                            if dy > 0 { SCROLL_NOTCH } else if dy < 0 { -SCROLL_NOTCH } else { 0 }
-                        } else {
-                            0
-                        }
-                        let ts = sat_add_u64(now_us, sat_mul_u64(n_idx + 1u64, ms_to_us(SCROLL_GAP_MS)))
-                        if !ei_emit_scroll_discrete(mut s.ei, pdev, sx, sy, ts) {
-                            break true
-                        }
-                    } else {
-                        false
-                    }
-                    if failure {
-                        return .Err(pointer_rpc_error(mut s, pdev, now_us, "pointer scroll emission failed"))
-                    }
-                    ei_grip_release(mut s.ei, pdev)
-                    return input_success_reply(mut s, now_ms, input_start_us, "")
-                } else if action == "drag" || action == "hold" || action == "release" {
-                    return .Err(RpcError { code: RPC_ERR_INPUT, message: "pointer drag/hold/release is not yet wired" })
-                } else {
-                    return .Err(RpcError { code: RPC_ERR_INVALID_PARAMS, message: "unknown pointer action" })
-                }
+                let result = try pointer_live(mut s,client_id,root,action)
+                if result is .Err(err) { return .Err(err) }
+                return input_success_reply(mut s,now_ms,input_start_us,"")
             },
         }
     }
@@ -1113,11 +795,30 @@ pub fn daemon_dispatch(
             },
             .None => return .Err(RpcError { code: RPC_ERR_INVALID_PARAMS, message: "missing text" }),
         }
-        let _ = title
-        let _ = text
-        // A blocking ask cannot be raced against kill/cancel in the offline core.
-        // Refuse it explicitly rather than asking before lifting keys or faking snapshots.
-        return .Err(RpcError { code: RPC_ERR_DISABLED, message: "safety.confirm live ask/snapshot wiring is deferred" })
+        let at = point_param(root,"at") catch { e => return .Err(e) }
+        let to = point_param(root,"to") catch { e => return .Err(e) }
+        let timeout = match root.get("timeout_ms") {
+            .None => DEFAULT_CONFIRM_TIMEOUT_MS,
+            .Some(n) => match n.as_u64() {
+                .Some(v) => v,
+                .None => return .Err(bad_params("Invalid timeout")),
+            },
+        }
+        if check_allowed_for_session(d,client_id) is .Some(err) { return .Err(err) }
+        match move d.session {
+            .None => {
+                d.session = .None
+                return .Err(rpc_error(RPC_ERR_NO_SESSION, "No session, call session.start first"))
+            },
+            .Some(s) => {
+                defer d.session = .Some(move s)
+                s.last_request_ms = now_ms
+                let result = confirm_live(mut s,d.kill,client_id,title,text,at,to,timeout) catch {
+                    e => return .Err(e),
+                }
+                return .Ok(result)
+            },
+        }
     }
 
     .Err(RpcError { code: RPC_ERR_METHOD_NOT_FOUND, message: "Unknown method $method" })

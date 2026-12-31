@@ -441,3 +441,262 @@ priv fn run_drag_with_cutoff(
 
     (events, cancelled)
 }
+
+priv fn bad_params(msg: str) -> RpcError { rpc_error(RPC_ERR_INVALID_PARAMS, msg) }
+priv fn input_error(msg: str) -> RpcError { rpc_error(RPC_ERR_INPUT, msg) }
+
+priv fn pause_input(mut s: ActiveSession, ms: u64) needs { DesktopShim, DesktopIO } fails { RpcError } {
+    if !flush_input(mut s) { fail input_error("EIS write failed") }
+    let pointer = s.ei.active_pointer_dev
+    let pointer_generation = s.pointer_generation
+    let keyboard = s.ei.active_keyboard_dev
+    let keymap_generation = s.keymap_generation
+    let group = s.ei.layout_group
+    let end = sat_add_u64(clock_ms(), ms)
+    while true {
+        if interrupted() is .Some(err) { fail err }
+        if s.closed_watch != 0 && DesktopIO.portal_session_closed_poll(s.closed_watch) != 0 {
+            s.broken = true
+            fail input_error("Session closed")
+        }
+        if !read_devices(mut s) {
+            s.broken = true
+            fail input_error("Input connection closed")
+        }
+        if pointer != s.ei.active_pointer_dev || pointer_generation != s.pointer_generation ||
+            keyboard != s.ei.active_keyboard_dev || keymap_generation != s.keymap_generation || group != s.ei.layout_group {
+            fail input_error("Input device changed")
+        }
+        let now = clock_ms()
+        if now >= end { break }
+        DesktopShim.sleep_ms(if end-now > 8 { 8 } else { (end-now).to_u32() })
+    }
+}
+
+priv fn release_one(mut s: ActiveSession, kind: HeldKind, code: u32) needs { DesktopShim } fails { RpcError } {
+    if holding_take_item(mut s.holding, kind, code) is .Some(entry) {
+        if !ei_release_entry(mut s.ei, entry, DesktopShim.clock_monotonic_us()) {
+            s.holding.entries.push(move entry)
+            fail input_error("Release emission failed")
+        }
+    }
+}
+
+priv fn live_position(s: ActiveSession, at: MarkPoint) -> Spot fails { RpcError } {
+    if s.has_capture {
+        if view_spot(s.view, at.x, at.y) is .Some(pt) { return pt }
+    } else if at.x >= 0.0 && at.y >= 0.0 && at.x < s.width.to_f64() && at.y < s.height.to_f64() {
+        return Spot { stream: 0, fx: (at.x+0.5)/s.width.to_f64(), fy: (at.y+0.5)/s.height.to_f64() }
+    }
+    fail bad_params("Point is outside of what is shared")
+}
+
+priv fn place(s: ActiveSession, at: MarkPoint) -> (f32,f32) fails { RpcError } {
+    let point = live_position(s, at)?
+    if point.stream >= s.regions.len() { fail input_error("The pointer cannot reach this screen") }
+    spot_to_area_coords(s.regions[point.stream], point.fx, point.fy)
+}
+
+priv fn point_param(root: std.json.DocNode, key: str) -> Option<MarkPoint> fails { RpcError } {
+    let .Some(n) = root.get(key) else { return .None }
+    if n.is_null() { return .None }
+    if !n.is_array() || n.len() != 2 { fail bad_params("Expected a point [x,y]") }
+    let .Some(x) = n.at(0) else { fail bad_params("Missing x") }
+    let .Some(y) = n.at(1) else { fail bad_params("Missing y") }
+    .Some(make_point(x, y)?)
+}
+
+priv fn make_point(x: std.json.DocNode, y: std.json.DocNode) -> MarkPoint fails { RpcError } {
+    let a = x.as_f64() ?? std.f64.NAN
+    let b = y.as_f64() ?? std.f64.NAN
+    if !std.f64.is_finite(a) || !std.f64.is_finite(b) { fail bad_params("Invalid coordinates") }
+    MarkPoint { x: a, y: b }
+}
+
+priv fn xy(root: std.json.DocNode, x: str, y: str) -> MarkPoint fails { RpcError } {
+    let .Some(a) = root.get(x) else { fail bad_params("Missing $x") }
+    let .Some(b) = root.get(y) else { fail bad_params("Missing $y") }
+    make_point(a,b)?
+}
+
+priv fn motion(mut s: ActiveSession, pos: (f32,f32)) needs { DesktopShim } fails { RpcError } {
+    let dev = s.ei.active_pointer_dev
+    if !ei_emit_motion_abs(mut s.ei, dev, pos.0, pos.1, DesktopShim.clock_monotonic_us()) {
+        fail input_error("Pointer motion failed")
+    }
+    s.pointer_pos = .Some(pos)
+}
+
+priv fn glide(mut s: ActiveSession, to: (f32,f32)) needs { DesktopShim, DesktopIO } fails { RpcError } {
+    let from = s.pointer_pos ?? to
+    let dx = to.0 - from.0
+    let dy = to.1 - from.1
+    let steps = drag_step_count(dx.to_f64(), dy.to_f64())
+    for i in 1u32..=steps {
+        let t = i.to_f32()/steps.to_f32()
+        motion(mut s, (from.0+dx*t, from.1+dy*t))?
+        pause_input(mut s, DRAG_STEP_MS)?
+    }
+    pause_input(mut s, DRAG_DWELL_MS)?
+}
+
+priv fn button_down(mut s: ActiveSession, button: MouseButton) needs { DesktopShim } fails { RpcError } {
+    let dev = s.ei.active_pointer_dev
+    let code = button_evdev_code(button)
+    let _ = holding_record_hold(mut s.holding, .Button, code, button_display_name(button), dev, clock_ms()) catch {
+        _ => fail input_error("Button already held"),
+    }
+    if !ei_grip_acquire(mut s.ei, dev) { fail input_error("Pointer unavailable") }
+    s.holding.entries[s.holding.entries.len()-1].grip_acquired = true
+    if !ei_emit_button(mut s.ei, dev, code, true, DesktopShim.clock_monotonic_us()) {
+        fail input_error("Pointer press failed")
+    }
+}
+
+priv fn wheel_delta(root: std.json.DocNode, name: str) -> i32 fails { RpcError } {
+    let .Some(n) = root.get(name) else { return 0 }
+    let .Some(v) = n.as_i64() else { fail bad_params("Wheel deltas must be integers") }
+    if v < -50 || v > 50 { fail bad_params("at most 50 wheel clicks at once") }
+    v.to_i32()
+}
+
+priv fn notch(delta: i32, index: u32) -> i32 {
+    if index >= std.i32.unsigned_abs(delta) { return 0 }
+    if delta > 0 { SCROLL_NOTCH } else { -SCROLL_NOTCH }
+}
+
+priv fn pointer_live(mut s: ActiveSession, client: u64, root: std.json.DocNode, action: str)
+    needs { DesktopShim, DesktopIO, bloody_stoop.HardGuard } fails { RpcError } {
+    let allowed: Vec<str> = match action {
+        "move" => ["action","x","y"],
+        "click" => ["action","x","y","button","count","modifiers"],
+        "drag" => ["action","x","y","to_x","to_y","button","modifiers"],
+        "hold" => ["action","x","y","button"],
+        "release" => ["action","button","at"],
+        "scroll" => ["action","x","y","dx","dy"],
+        _ => fail bad_params("Unknown pointer action"),
+    }
+    if check_unknown_keys(root, allowed.view_of()) is .Some(m) { fail bad_params(m) }
+    let btn = match root.get("button") {
+        .Some(n) => n.as_str() ?? "",
+        .None => "left",
+    }
+    let .Some(button) = parse_mouse_button(btn) else { fail bad_params("Invalid button") }
+    let code = button_evdev_code(button)
+    let count = match root.get("count") {
+        .Some(n) => n.as_u64() ?? 0u64,
+        .None => 1u64,
+    }
+    if count < 1 || count > 3 { fail bad_params("count must be 1 to 3") }
+    let dx = wheel_delta(root,"dx")?
+    let dy = wheel_delta(root,"dy")?
+    let mods = ""
+    if root.get("modifiers") is .Some(arr) {
+        if !arr.is_array() { fail bad_params("Expected modifiers array") }
+        let it = arr.elems()
+        while it.next(arr) is .Some(n) {
+            let key = n.as_str() ?? ""
+            if key != "ctrl" && key != "shift" && key != "alt" && key != "super" {
+                fail bad_params("Invalid modifier")
+            }
+            if !mods.is_empty() { mods.push("+") }
+            mods.push(key)
+        }
+    }
+    if !mods.is_empty() && s.keymap is .None { fail input_error("Keyboard unavailable") }
+    let dev = s.ei.active_pointer_dev
+    if !ei_grip_acquire(mut s.ei, dev) { fail input_error("Pointer unavailable") }
+    defer ei_grip_release(mut s.ei, dev)
+    if action == "release" {
+        let at = point_param(root,"at")?
+        if at is .Some(pt) && holding_has_button(s.holding, code) {
+            let dest = place(s,pt)?
+            glide(mut s,dest)?
+        }
+        release_one(mut s,.Button,code)?
+        return
+    }
+    let at = xy(root,"x","y")?
+    let start = place(s,at)?
+    let dest = start
+    let to: Option<MarkPoint> = .None
+    if action == "drag" {
+        let pt = xy(root,"to_x","to_y")?
+        dest = place(s,pt)?
+        to = .Some(pt)
+    }
+    if action != "move" && action != "scroll" && holding_has_button(s.holding,code) {
+        fail input_error("Button already held, release it first")
+    }
+    if action == "click" || action == "drag" { begin_marker(mut s, at, to) }
+    motion(mut s,start)?
+    if action == "move" { return }
+    pause_input(mut s, INPUT_HOLD_MS)?
+    if action == "scroll" {
+        for n in 0u32..MAX_SCROLL_CLICKS.to_u32() {
+            let a = notch(dx,n)
+            let b = notch(dy,n)
+            if a == 0 && b == 0 { break }
+            if !ei_emit_scroll_discrete(mut s.ei, dev, a,b,DesktopShim.clock_monotonic_us()) {
+                fail input_error("Wheel unavailable")
+            }
+            pause_input(mut s, SCROLL_GAP_MS)?
+        }
+        return
+    }
+    let before = s.holding.entries.len()
+    let deadline = s.holding.deadline_ms
+    if !mods.is_empty() { live_key(mut s,client,mods,"hold")? }
+    for n in 0u64..count {
+        if n > 0 { pause_input(mut s, DOUBLE_CLICK_GAP_MS)? }
+        button_down(mut s,button)?
+        if action == "drag" {
+            pause_input(mut s, INPUT_HOLD_MS*2)?
+            glide(mut s,dest)?
+        } else {
+            pause_input(mut s, INPUT_HOLD_MS)?
+            if action == "hold" { return }
+        }
+        release_one(mut s,.Button,code)?
+    }
+    if action == "drag" || !mods.is_empty() { pause_input(mut s, INPUT_HOLD_MS)? }
+    release_since(mut s,before)?
+    s.holding.deadline_ms = deadline
+}
+
+priv fn live_key(mut s: ActiveSession, client: u64, keys: str, action: str)
+    needs { DesktopShim, DesktopIO, bloody_stoop.HardGuard } fails { RpcError } {
+    let .Some(km) = s.keymap else { fail input_error("keyboard keymap not ready") }
+    let group = s.ei.layout_group
+    let codes = keymap_chord(km,keys,group) catch { _ => fail input_error("Unknown key on this layout") }
+    if action == "release" {
+        let i = s.holding.entries.len()
+        while i > 0 {
+            i -= 1
+            let code = s.holding.entries[i].code
+            if s.holding.entries[i].kind is .Key && contains_code(codes.view_of(),code) {
+                release_one(mut s,.Key,code)?
+            }
+        }
+        return
+    }
+    if action == "hold" {
+        for code in codes {
+            if !keymap_is_holdable(km,code,group) { fail input_error("Key cannot be held") }
+        }
+    }
+    let held = holding_key_codes(s.holding)
+    let strokes = keymap_strokes(km,keys,group,held.view_of()) catch { _ => fail input_error("Unknown chord") }
+    let clip: Option<str> = .None
+    s.clipboard.turn_locked = true
+    defer s.clipboard.turn_locked = false
+    if strokes_contain_paste(strokes.view_of()) {
+        clip = checked_clipboard(mut s.clipboard,s.path.view_of())
+    }
+    s.guard_generation += 1
+    let proof = guard_check_key_press(mut s.guard,strokes.view_of(),clip,"",codes.view_of(),
+        s.session_id,client,s.guard_generation) catch {
+        GuardBridgeError.Blocked(why) => fail rpc_error(RPC_ERR_BLOCKED,why),
+    }
+    emit_keys_live(mut s,client,codes.view_of(),strokes.view_of(),move proof,action == "hold")?
+}

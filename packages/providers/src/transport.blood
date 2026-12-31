@@ -64,7 +64,7 @@ priv fn connect(mut run: Run, req: http.ClientRequest, cancel: std.tasks.CancelT
 
 // http.tls.Live loads tls.TrustStore.system() in prepare_conn. HttpStream
 // requests HTTP/1.1 with alpn_h2 false. There is no plaintext retry.
-priv layer Transport.Live: Transport needs { http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks,
+pub layer Transport.Live: Transport needs { http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks,
     std.sys.Process, EarlyAction, std.sys.Random, std.sys.TlsRoots } {
     fn send(mut run: Run, req: http.ClientRequest, cancel: std.tasks.CancelToken, mut f: Frame) fails { ProviderError } {
         let end = std.sync.Atomic.new(f.refreshed+req.timeout.idle_ms*1_000_000)
@@ -83,7 +83,7 @@ priv fn watched(mut run: Run, req: http.ClientRequest, cancel: std.tasks.CancelT
 }
 
 pub layer ModelProvider.Live: ModelProvider needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env, std.os.Libc,
-    std.tasks.Tasks, std.sys.Dns, std.sys.Net, std.sys.Poll, EarlyAction, std.sys.Random, std.sys.TlsRoots } {
+    std.tasks.Tasks, std.sys.Dns, std.sys.Net, std.sys.Poll, EarlyAction, std.sys.Random, std.sys.TlsRoots, Transport } {
     fn describe(chat: Chat) -> Status fails { ProviderError } {
         let granted = if chat.host is .None { true } else {
             has(allowed(read_file(directory(false)?,"consent.json")?)?,chat)
@@ -99,9 +99,7 @@ pub layer ModelProvider.Live: ModelProvider needs { std.sys.Process, std.sys.Clo
         pace(directory(true)?,chat.rpm,false)?
     }
     fn next(mut run: Run, chat: Chat, input: Request, cancel: std.tasks.CancelToken) -> Outcome fails { ProviderError } {
-        provide { http.DnsLookup, Transport.Live } {
-            next_turn(mut run,chat,input,cancel)?
-        }
+        next_turn(mut run,chat,input,cancel)?
     }
     fn cancel(token: std.tasks.CancelToken) { token.cancel() }
 }

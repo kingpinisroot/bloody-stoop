@@ -192,9 +192,9 @@
     tick();
   });
 
-  // Verification suites that ran green for Stage 1 (see Measured below).
+  // Historical checks of the headless core.
   const HITS = [
-    ["Verification suites", [["Live smokes", 25, 25, "0 crashes"], ["Mutants caught", 26, 26, "M01–M26"], ["G4 regressions", 31, 31, "all green"]]],
+    ["Verification suites", [["Live smokes", 25, 25, "0 crashes"], ["Mutants caught", 26, 26, "M01–M26"], ["Core regressions", 31, 31, "all green"]]],
     ["Security & parity probes", [["Loop guard attacks", 24, 24, "0 bypasses"], ["Target/focus matrix", 60, 60, "fail-closed"], ["Stream abort recovery", 4, 4, "100 %"]]],
   ];
   $("hits").append(...HITS.map(([group, suites]) => create("div", { className: "model" }, create("h4", { textContent: group }),

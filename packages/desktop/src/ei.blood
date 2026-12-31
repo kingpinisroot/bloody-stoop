@@ -66,6 +66,7 @@ pub const EI_DEV_REQ_RELEASE: u32 = 0u32
 pub const EI_DEV_REQ_START_EMULATING: u32 = 1u32
 pub const EI_DEV_REQ_STOP_EMULATING: u32 = 2u32
 pub const EI_DEV_REQ_FRAME: u32 = 3u32
+pub const EI_DEV_REQ_DEVICE_READY: u32 = 4u32
 pub const EI_DEV_EV_DESTROYED: u32 = 0u32
 pub const EI_DEV_EV_NAME: u32 = 1u32
 pub const EI_DEV_EV_DEVICE_TYPE: u32 = 2u32
@@ -168,7 +169,7 @@ pub fn ei_read_u32(buf: [u8], mut pos: u64) -> u32 fails { EiError } {
     b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)
 }
 
-pub fn ei_read_i32(buf: [u8], mut pos: u64) -> i32 fails { EiError } {
+priv fn ei_read_i32(buf: [u8], mut pos: u64) -> i32 fails { EiError } {
     let u = ei_read_u32(buf, mut pos)?
     if u < 0x8000_0000u32 {
         u.to_i32()
@@ -395,6 +396,9 @@ pub struct EiCapEntry {
 }
 
 pub struct EiDeviceState {
+    pub version: u32 = 1,
+    pub ready_sent: bool = false,
+    pub lost_grips: bool = false,
     pub id: u64,
     pub name: str,
     pub device_type: u32,
@@ -597,6 +601,15 @@ pub fn ei_client_close_fds(mut c: EiClient) needs { DesktopShim } {
     ei_decoder_close_all_fds(mut c.dec)
 }
 
+// Mutter releases every grip on pause. Preserve that edge even if the
+// subsequent resume is decoded in the very same socket read.
+priv fn ei_retire(mut c: EiClient, idx: u64) needs { DesktopShim } {
+    c.devices[idx].retired = true
+    c.devices[idx].lost_grips = true
+    c.devices[idx].emulating_refs = 0
+    ei_close_device_keymap(mut c, idx)
+}
+
 priv fn ei_close_device_keymap(mut c: EiClient, idx: u64) needs { DesktopShim } {
     if c.devices[idx].keymap_fd >= 0i32 {
         let _ = DesktopShim.fd_close(c.devices[idx].keymap_fd)
@@ -712,6 +725,7 @@ priv fn ei_handle_msg(mut c: EiClient, msg: EiRawMsg) needs { DesktopShim } fail
                 if pos != p.len() { fail .MessageLength }
                 ei_register_obj(mut c, dev_id, .Device, dev_id)
                 c.devices.push(EiDeviceState {
+                    version: _ver,
                     id: dev_id,
                     name: "",
                     device_type: 0u32,
@@ -739,8 +753,7 @@ priv fn ei_handle_msg(mut c: EiClient, msg: EiRawMsg) needs { DesktopShim } fail
                 if pos != p.len() { fail .MessageLength }
                 c.serial = serial
                 c.devices[idx].resumed = false
-                c.devices[idx].retired = true
-                ei_close_device_keymap(mut c, idx)
+                ei_retire(mut c, idx)
                 if c.active_pointer_dev == msg.object_id { c.active_pointer_dev = 0u64 }
                 if c.active_keyboard_dev == msg.object_id { c.active_keyboard_dev = 0u64 }
             } else if msg.opcode == EI_DEV_EV_NAME {
@@ -796,6 +809,12 @@ priv fn ei_handle_msg(mut c: EiClient, msg: EiRawMsg) needs { DesktopShim } fail
                 } else {
                     ei_register_obj(mut c, child_id, .Other, msg.object_id)
                 }
+            } else if msg.opcode == EI_DEV_EV_DONE {
+                if c.devices[idx].version >= 3 && !c.devices[idx].ready_sent {
+                    let empty: Vec<u8> = []
+                    ei_queue_msg(mut c, msg.object_id, EI_DEV_REQ_DEVICE_READY, empty.view_of())
+                    c.devices[idx].ready_sent = true
+                }
             } else if msg.opcode == EI_DEV_EV_RESUMED {
                 let serial = ei_read_u32(p, mut pos)?
                 if pos != p.len() { fail .MessageLength }
@@ -806,8 +825,7 @@ priv fn ei_handle_msg(mut c: EiClient, msg: EiRawMsg) needs { DesktopShim } fail
                     // Retire any previous pointer device
                     if c.active_pointer_dev != 0u64 && c.active_pointer_dev != msg.object_id {
                         if ei_find_device_idx(c, c.active_pointer_dev) is .Some(old_i) {
-                            c.devices[old_i].retired = true
-                            ei_close_device_keymap(mut c, old_i)
+                            ei_retire(mut c, old_i)
                         }
                     }
                     c.active_pointer_dev = msg.object_id
@@ -816,8 +834,7 @@ priv fn ei_handle_msg(mut c: EiClient, msg: EiRawMsg) needs { DesktopShim } fail
                     // Retire any previous keyboard device (layout switch replaces device wholesale)
                     if c.active_keyboard_dev != 0u64 && c.active_keyboard_dev != msg.object_id {
                         if ei_find_device_idx(c, c.active_keyboard_dev) is .Some(old_i) {
-                            c.devices[old_i].retired = true
-                            ei_close_device_keymap(mut c, old_i)
+                            ei_retire(mut c, old_i)
                         }
                     }
                     c.active_keyboard_dev = msg.object_id
@@ -827,8 +844,7 @@ priv fn ei_handle_msg(mut c: EiClient, msg: EiRawMsg) needs { DesktopShim } fail
                 if pos != p.len() { fail .MessageLength }
                 c.serial = serial
                 c.devices[idx].resumed = false
-                c.devices[idx].retired = true
-                ei_close_device_keymap(mut c, idx)
+                ei_retire(mut c, idx)
                 if c.active_pointer_dev == msg.object_id { c.active_pointer_dev = 0u64 }
                 if c.active_keyboard_dev == msg.object_id { c.active_keyboard_dev = 0u64 }
             }
@@ -865,13 +881,12 @@ priv fn ei_handle_msg(mut c: EiClient, msg: EiRawMsg) needs { DesktopShim } fail
                 let group = ei_read_u32(p, mut pos)?
                 if pos != p.len() { fail .MessageLength }
                 c.serial = serial
-                c.layout_group = group
+                if !c.devices[idx].retired { c.layout_group = group }
             } else if msg.opcode == EI_KBD_EV_DESTROYED {
                 let serial = ei_read_u32(p, mut pos)?
                 if pos != p.len() { fail .MessageLength }
                 c.serial = serial
-                c.devices[idx].retired = true
-                ei_close_device_keymap(mut c, idx)
+                ei_retire(mut c, idx)
             }
         },
         .Pingpong | .Other => {},
@@ -1043,7 +1058,7 @@ priv fn ei_key_proof_valid(
     )
 }
 
-pub fn ei_emit_chord_guarded(
+priv fn ei_emit_chord_guarded(
     mut c: EiClient,
     dev_id: u64,
     codes: [u32],
@@ -1101,7 +1116,7 @@ pub struct EiHoldEmission {
     pub grips: u64,
 }
 
-pub fn ei_emit_hold_guarded(
+priv fn ei_emit_hold_guarded(
     mut c: EiClient,
     dev_id: u64,
     codes: [u32],
@@ -1223,4 +1238,65 @@ pub fn ei_socket_recv_once(mut c: EiClient, sockfd: i32, timeout_ms: i32) -> u64
             fail e
         },
     }
+}
+
+priv fn release_since(mut s: ActiveSession, before: u64) needs { DesktopShim } fails { RpcError } {
+    while s.holding.entries.len() > before {
+        if s.holding.entries[s.holding.entries.len()-1].kind != .Key { fail input_error("Unexpected held button") }
+        let code = s.holding.entries[s.holding.entries.len()-1].code
+        release_one(mut s,.Key,code)?
+    }
+}
+
+// Single live key-down path for chords, holds, click modifiers and approval
+// restoration. Track before sending, preserving keys already held by the user.
+priv fn emit_keys_live(mut s: ActiveSession, client: u64, codes: [u32],
+    strokes: [bloody_stoop.Stroke], move proof: KeyEmitProof, hold: bool)
+    needs { DesktopShim, DesktopIO } fails { RpcError } {
+    if !ei_key_proof_valid(move proof,codes,strokes,s.session_id,client,s.guard_generation) {
+        fail input_error("Invalid key proof")
+    }
+    let dev = s.ei.active_keyboard_dev
+    let group = s.ei.layout_group
+    let before = s.holding.entries.len()
+    let deadline = s.holding.deadline_ms
+    let map_version = s.keymap_generation
+    let paste = strokes_contain_paste(strokes)
+    let owner = s.clipboard.owner_seq
+    for i in 0u64..codes.len() {
+        if interrupted() is .Some(err) { fail err }
+        if paste && (!s.clipboard.turn_locked ||
+            !clip_drain(mut s.clipboard,s.path.view_of(),clock_ms()+100,false) || owner != s.clipboard.owner_seq) {
+            fail rpc_error(RPC_ERR_BLOCKED,"Clipboard changed after the paste check")
+        }
+        if paste {
+            if interrupted() is .Some(err) { fail err }
+        }
+        if (s.closed_watch != 0 && DesktopIO.portal_session_closed_poll(s.closed_watch) != 0) || !read_devices(mut s) {
+            s.broken = true
+            fail input_error("Input connection closed")
+        }
+        if dev != s.ei.active_keyboard_dev || group != s.ei.layout_group || map_version != s.keymap_generation {
+            fail input_error("Keyboard changed")
+        }
+        let .Some(km) = s.keymap else { fail input_error("No keymap") }
+        let name = keymap_key_name(km,codes[i],group)
+        let n = s.holding.entries.len()
+        let _ = holding_record_hold(mut s.holding,.Key,codes[i],name,dev,clock_ms()) catch {
+            _ => fail input_error("Session closing"),
+        }
+        if s.holding.entries.len() == n { continue }
+        if !ei_grip_acquire(mut s.ei,dev) { fail input_error("Keyboard unavailable") }
+        s.holding.entries[n].grip_acquired = true
+        if !ei_emit_key_press_unlocked(mut s.ei,dev,codes[i],DesktopShim.clock_monotonic_us()) {
+            fail input_error("Keyboard emission failed")
+        }
+        pause_input(mut s,CHORD_GAP_MS)?
+    }
+    if !hold {
+        pause_input(mut s,INPUT_HOLD_MS)?
+        release_since(mut s,before)?
+        s.holding.deadline_ms = deadline
+    }
+    if !flush_input(mut s) { fail input_error("Cannot flush input") }
 }

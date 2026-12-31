@@ -1,0 +1,973 @@
+namespace bloody_stoop_voice
+
+// Gate 8b: encapsulated local inference over vendored transcribe-cpp 0.6.0
+// (CPU only, generic baseline archives in ../vendor/, rebuilt reproducibly
+// by ../tools/build-transcribe.sh - no downloads, no /tmp dependencies).
+//
+// Layering: Blood sees only the C shim in transcribe_shim.c (u64 handles,
+// i32 status codes, PCM slices, borrowed C strings). All C struct_size/init
+// handling and backend selection stay in C. This file is the ONLY place
+// that touches TranscribeNative; everything else uses owner structs or the
+// Transcriber.Local / VadOracle.SileroLive layers below.
+//
+// Safety contract (mirrors the C API's own threading law):
+//   - Owners and handle bundles are LINEAR: they cannot be cloned or
+//     copied in Blood, so no second owner or alias can be created by
+//     accident. The shim additionally registers every native object in
+//     a generation-tagged handle table: a stale/aliased id (e.g. from a
+//     layer used after its owner closed) fails cleanly with a status
+//     error instead of use-after-free or double-free. That registry is
+//     the hard guarantee; linearity is the ergonomics on top.
+//   - At most one compute call (STT run or VAD feed) may be in flight
+//     process-wide. Owner structs enforce this per-engine with a busy
+//     flag (re-entrant/nested calls fail clean Busy errors); the shim
+//     serializes with a compute lock acquired with a timed wait, so a
+//     queued compute is delayed, never silently dropped. A run and its
+//     transcript copy happen atomically under ONE lock acquisition
+//     (bst_run_text); lifecycle calls (free/reset) block until an
+//     in-flight compute finishes. No borrowed library pointer ever
+//     reaches Blood.
+//   - Backend initialization runs exactly once (pthread_once in the
+//     shim, before any model use). Model loads use no_mmap so weights
+//     are copied, never mapped from a mutable file.
+//   - A model must outlive every session/VAD session derived from it;
+//     the shim refuses to free a model with live children. close()
+//     frees session first, then model, and CONSUMES the owner (a
+//     second close is a compile error). Use after close is
+//     LocalSttError.Closed before FFI, or a clean native stale-handle
+//     status through a layer - never a crash.
+//   - The TranscribeNative service is `priv`: foreign packages cannot
+//     even name it (compile-fail probe:
+//     tools/probe-service-privacy.sh). Every op is nevertheless
+//     safe-by-validation (generation handles, catalog-bound loads),
+//     so the boundary does not rest on naming alone.
+//   - PCM is validated in Blood before FFI (non-empty, fits the C int
+//     sample count, every sample finite); the library would reject
+//     non-finite audio anyway, but failing here keeps native state and
+//     previous results untouched and gives precise errors.
+//   - Error messages never contain model paths, audio content, or any
+//     other caller data - only fixed texts and numeric native status.
+
+priv extern service TranscribeNative {
+    fn init_backends() -> i32 = "bst_init_backends"
+    fn version() -> std.ffi.CStr = "bst_version"
+    fn status_string(code: i32) -> std.ffi.CStr = "bst_status_string"
+    fn load_model_fd(fd: i32, model_id: std.ffi.CStr, mut out_model: u64) -> i32 = "bst_load_model_fd"
+    fn model_free(model: u64) -> i32 = "bst_model_free"
+    fn session_init(model: u64, n_threads: i32, mut out_session: u64) -> i32 = "bst_session_init"
+    fn session_free(session: u64) -> i32 = "bst_session_free"
+    fn run_text(session: u64, pcm: [f32], lang: i32, mut out_handle: u64) -> i32 = "bst_run_text"
+    fn text_len(handle: u64, mut out_len: u64) -> i32 = "bst_text_len"
+    fn text_copy(handle: u64, mut buf: [u8], mut out_len: u64) -> i32 = "bst_text_copy"
+    fn release_text(handle: u64) -> i32 = "bst_release_text"
+    fn load_count() -> u64 = "bst_load_count"
+    fn vad_session_init(model: u64, mut out_vad: u64) -> i32 = "bst_vad_session_init"
+    fn vad_session_free(vad: u64) -> i32 = "bst_vad_session_free"
+    fn vad_feed_batch(vad: u64, frame: [f32], mut first: i64, mut probs: [f32], mut n: i32) -> i32 = "bst_vad_feed_batch"
+    fn vad_flush_batch(vad: u64, mut first: i64, mut probs: [f32], mut n: i32) -> i32 = "bst_vad_flush_batch"
+    fn vad_reset(vad: u64) -> i32 = "bst_vad_reset"
+    fn abi_size(which: i32) -> u64 = "bst_abi_size"
+    fn abi_align(which: i32) -> u64 = "bst_abi_align"
+}
+
+// Root wiring bundle: a foreign root (app main/tests) provides this
+// bundle to satisfy the TranscribeNative needs of the live-session
+// entry points. The bundle exposes PROVIDING only - the service and
+// its ops stay `priv`, so foreign code still cannot name or call them
+// (compile-fail probe: tools/probe-service-privacy.sh).
+pub bundle TranscribeNativeRoot = { TranscribeNative }
+
+pub const NATIVE_BACKEND_CPU: i32 = 1
+pub const NATIVE_STATUS_BUSY: i32 = -100
+pub const NATIVE_STATUS_BAD_ARG: i32 = -102
+pub const NATIVE_STATUS_FULL: i32 = -103
+pub const NATIVE_STATUS_OOM: i32 = -104
+pub const NATIVE_STATUS_PROTOCOL: i32 = -105
+pub const NATIVE_STATUS_NO_PROBS: i32 = -106
+pub const NATIVE_STATUS_HASH: i32 = -107
+pub const NATIVE_STATUS_UNKNOWN_ID: i32 = -108
+pub const MAX_PCM_SAMPLES: u64 = 2_147_483_647u64
+pub const SILERO_FRAME_SAMPLES: u64 = 512u64
+pub const NATIVE_ABI_MAX_ID: i32 = 33
+
+@derive(Eq, Show)
+pub enum LocalSttError {
+    InvalidPath,
+    LoadFailed { status: i32 },
+    SessionFailed { status: i32 },
+    VadLoadFailed { status: i32 },
+    VadSessionFailed { status: i32 },
+    EmptyAudio,
+    AudioTooLong,
+    NonFiniteAudio { index: u64 },
+    Busy,
+    Closed,
+    NoProbabilityYet,
+    VadResetRequired,
+    NativeFailed { status: i32 },
+    TranscriptNotUtf8,
+    NotInstalled,
+    SizeMismatch,
+    HashMismatch,
+    SnapshotChanged,
+    CorruptModel,
+    WrongFrameSize { len: u64 },
+    InvalidThreads,
+    UnknownModelId,
+    WrongRole,
+    LoadPreparationFailed,
+}
+
+pub fn LocalSttError.message(e: LocalSttError) -> str {
+    match e {
+        .InvalidPath => "local STT: invalid model path",
+        .LoadFailed { status } => "local STT: model load failed (status $status)",
+        .SessionFailed { status } => "local STT: session init failed (status $status)",
+        .VadLoadFailed { status } => "local STT: VAD model load failed (status $status)",
+        .VadSessionFailed { status } => "local STT: VAD session init failed (status $status)",
+        .EmptyAudio => "local STT: empty audio",
+        .AudioTooLong => "local STT: audio too long",
+        .NonFiniteAudio { index } => "local STT: non-finite sample at index $index",
+        .Busy => "local STT: another compute call is in flight",
+        .Closed => "local STT: engine is closed",
+        .NoProbabilityYet => "local STT: VAD has not judged a frame yet",
+        .VadResetRequired => "local STT: VAD reset required",
+        .NativeFailed { status } => "local STT: native call failed (status $status)",
+        .TranscriptNotUtf8 => "local STT: transcript is not valid UTF-8",
+        .NotInstalled => "local STT: model file not installed",
+        .SizeMismatch => "local STT: model file has the wrong size",
+        .HashMismatch => "local STT: model file hash mismatch",
+        .SnapshotChanged => "local STT: model file changed during load",
+        .CorruptModel => "local STT: model file is corrupt or not a regular file",
+        .WrongFrameSize { len } => "local STT: VAD frame must be 512 samples (got $len)",
+        .InvalidThreads => "local STT: thread count must not be negative",
+        .UnknownModelId => "local STT: unknown model id (not in compiled catalog)",
+        .WrongRole => "local STT: model has the wrong role for this opener",
+        .LoadPreparationFailed => "local STT: could not prepare the private verified model copy",
+    }
+}
+
+// Pure mapping from a native/shim status code to a typed error.
+// 0 is success and must never be passed here by callers.
+pub fn error_for_status(status: i32) -> LocalSttError {
+    if status == NATIVE_STATUS_BUSY {
+        return .Busy
+    }
+    .NativeFailed { status }
+}
+
+// Pure PCM validation shared by STT runs and VAD frames.
+// Returns the sample count on success.
+pub fn validate_pcm(pcm: [f32]) -> Result<u64, LocalSttError> {
+    if pcm.is_empty() {
+        return .Err(.EmptyAudio)
+    }
+    if pcm.len() > MAX_PCM_SAMPLES {
+        return .Err(.AudioTooLong)
+    }
+    for i in 0u64..pcm.len() {
+        let v = pcm[i].to_f64()
+        if !std.f64.is_finite(v) {
+            return .Err(.NonFiniteAudio { index: i })
+        }
+    }
+    .Ok(pcm.len())
+}
+
+// Pure model-path validation: non-empty, not whitespace-only, no NUL,
+// and must fit comfortably (paths crossing FFI are copied). Existence is
+// deliberately NOT checked here - that is the resolver's job (Fs stat),
+// and a missing file must surface as the native LoadFailed status 3.
+pub fn validate_model_path(path: str) -> bool {
+    if path.is_empty() {
+        return false
+    }
+    if path.trim().is_empty() {
+        return false
+    }
+    for i in 0u64..path.len() {
+        if path.byte(i) == 0u8 {
+            return false
+        }
+    }
+    true
+}
+
+pub fn language_code(language: Language) -> i32 {
+    match language {
+        .Auto => 0,
+        .De => 1,
+        .En => 2,
+    }
+}
+
+// Defensive clamp for probabilities coming back over FFI: non-finite
+// becomes 0.0 (silence), everything else clamps into [0.0, 1.0].
+pub fn clamp_probability(p: f32) -> f32 {
+    let v = p.to_f64()
+    if !std.f64.is_finite(v) || v <= 0.0 {
+        return 0.0
+    }
+    if v >= 1.0 {
+        return 1.0
+    }
+    p
+}
+
+priv fn native_detail(code: i32) -> str needs { TranscribeNative } {
+    TranscribeNative.status_string(code).to_str() ?? "unknown native status"
+}
+
+pub fn native_transcribe_version() -> Result<str, LocalSttError> needs { TranscribeNative } {
+    match try TranscribeNative.version().to_str() {
+        .Ok(s) => .Ok(move s),
+        .Err(_) => .Err(.NativeFailed { status: NATIVE_STATUS_BAD_ARG }),
+    }
+}
+
+// sizeof() of a public C struct by ABI enum id (see transcribe.h:
+// 0 model_load_params, 1 session_params, 2 run_params, 24 vad_info,
+// 25 vad_session_params, 27 vad_result). Unknown ids return 0.
+pub fn native_init_backends() -> i32 needs { TranscribeNative } {
+    TranscribeNative.init_backends()
+}
+
+// Number of successful native model loads in this process (shim-side
+// counter). Tests use it to prove rejected models never reach the
+// native loader.
+pub fn native_load_count() -> u64 needs { TranscribeNative } {
+    TranscribeNative.load_count()
+}
+
+pub fn native_abi_struct_size(which: i32) -> u64 needs { TranscribeNative } {
+    if which < 0 || which > NATIVE_ABI_MAX_ID {
+        return 0u64
+    }
+    TranscribeNative.abi_size(which)
+}
+
+pub fn native_abi_struct_alignment(which: i32) -> u64 needs { TranscribeNative } {
+    if which < 0 || which > NATIVE_ABI_MAX_ID {
+        return 0u64
+    }
+    TranscribeNative.abi_align(which)
+}
+
+// Exact ABI expectations for the pinned transcribe-cpp 0.6.0 headers on
+// LP64 (x86_64 Linux): sizes [32, 24, 112, 16, 16, 32] for ids
+// [0, 1, 2, 24, 25, 27], alignment 8 for each. Anything else means the
+// linked native ABI is not the one this code was written against.
+priv fn abi_exact(id: i32, size: u64) -> bool needs { TranscribeNative } {
+    native_abi_struct_size(id) == size && native_abi_struct_alignment(id) == 8u64
+}
+
+// Truthful readiness probe: true only when the linked native engine
+// actually answers (version + ABI surface). File presence alone never
+// sets this - that claim belongs to inspect_local_model's note.
+pub fn local_engine_ready() -> bool needs { TranscribeNative } {
+    if native_init_backends() != 0 {
+        return false
+    }
+    match native_transcribe_version() {
+        .Ok(v) => {
+            v == "0.6.0"
+                && abi_exact(0, 32u64)
+                && abi_exact(1, 24u64)
+                && abi_exact(2, 112u64)
+                && abi_exact(24, 16u64)
+                && abi_exact(25, 16u64)
+                && abi_exact(27, 32u64)
+        },
+        .Err(_) => false,
+    }
+}
+
+pub fn local_engine_status_text() -> str needs { TranscribeNative } {
+    if local_engine_ready() {
+        "local engine ready (transcribe-cpp 0.6.0, CPU)"
+    } else {
+        "local engine unavailable"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// LocalStt owner: one model + one session, CPU backend, serialized compute.
+// ---------------------------------------------------------------------------
+
+pub linear struct LocalSttHandles {
+    model_h: u64,
+    session_h: u64,
+}
+
+pub linear struct LocalStt {
+    model_h: u64 = 0u64,
+    session_h: u64 = 0u64,
+    busy: bool = false,
+    closed: bool = true,
+}
+
+pub fn LocalStt.new_closed() -> LocalStt {
+    LocalStt { model_h: 0u64, session_h: 0u64, busy: false, closed: true }
+}
+
+pub fn LocalStt.is_closed(e: LocalStt) -> bool {
+    e.closed
+}
+
+pub fn LocalStt.is_busy(e: LocalStt) -> bool {
+    e.busy
+}
+
+pub fn LocalStt.handles(e: LocalStt) -> LocalSttHandles {
+    LocalSttHandles { model_h: e.model_h, session_h: e.session_h }
+}
+
+// Consume borrowed handles after their provide block has ended. The
+// linear destructuring itself is sealed to this package (privacy), so
+// foreign hosts (the app live session) drop handles through here; the
+// owners stay authoritative and are closed by their own close().
+pub fn discard_stt_handles(move h: LocalSttHandles) {
+    let LocalSttHandles { model_h: _, session_h: _ } = move h
+}
+
+pub fn discard_vad_handles(move h: VadHandles) {
+    let VadHandles { model_h: _, vad_h: _ } = move h
+}
+
+// PRIVATE fd loaders: the shim verifies size+SHA-256 over the fd's
+// inode and loads that same inode via /proc/self/fd. Only the verified
+// pin openers below may call these, with the private-copy fd.
+priv fn load_stt_from_fd(fd_raw: i32, model_id: str, n_threads: i32) -> LocalStt
+    needs { TranscribeNative } fails { LocalSttError }
+{
+    if n_threads < 0 {
+        fail .InvalidThreads
+    }
+    let init_st = TranscribeNative.init_backends()
+    if init_st != 0 {
+        fail .NativeFailed { status: init_st }
+    }
+    provide { std.mem.Arena } {
+        let cs = match try std.ffi.CStr.from_str(model_id) {
+            .Ok(c) => c,
+            .Err(_) => fail .UnknownModelId,
+        }
+        let mh: u64 = 0u64
+        let st = TranscribeNative.load_model_fd(fd_raw, cs, mut mh)
+        if st != 0 || mh == 0u64 {
+            if mh != 0u64 {
+                let _ = TranscribeNative.model_free(mh)
+            }
+            if st == NATIVE_STATUS_HASH {
+                fail .HashMismatch
+            }
+            if st == NATIVE_STATUS_UNKNOWN_ID {
+                fail .UnknownModelId
+            }
+            fail .LoadFailed { status: st }
+        }
+        let sh: u64 = 0u64
+        let st2 = TranscribeNative.session_init(mh, n_threads, mut sh)
+        if st2 != 0 || sh == 0u64 {
+            if sh != 0u64 {
+                let _ = TranscribeNative.session_free(sh)
+            }
+            let _ = TranscribeNative.model_free(mh)
+            fail .SessionFailed { status: st2 }
+        }
+        LocalStt { model_h: mh, session_h: sh, busy: false, closed: false }
+    }
+}
+
+priv fn run_and_copy(pcm: [f32], move handles: NativeHandles, language: Language) -> Result<str, LocalSttError> needs { TranscribeNative } {
+    let NativeHandles { model: _, session } = move handles
+    let th: u64 = 0u64
+    let st = TranscribeNative.run_text(session, pcm, language_code(language), mut th)
+    if st != 0 {
+        return .Err(error_for_status(st))
+    }
+    let tl: u64 = 0u64
+    let lst = TranscribeNative.text_len(th, mut tl)
+    if lst != 0 {
+        let _ = TranscribeNative.release_text(th)
+        return .Err(error_for_status(lst))
+    }
+    if tl > 67108864u64 {
+        let _ = TranscribeNative.release_text(th)
+        return .Err(.NativeFailed { status: NATIVE_STATUS_PROTOCOL })
+    }
+    let buf: Vec<u8> = []
+    for _i in 0u64..(tl + 1u64) {
+        buf.push(0u8)
+    }
+    let cl: u64 = 0u64
+    let cst = TranscribeNative.text_copy(th, mut buf.slice_mut(0u64, tl + 1u64), mut cl)
+    let rst = TranscribeNative.release_text(th)
+    if cst != 0 {
+        return .Err(error_for_status(cst))
+    }
+    if rst != 0 {
+        return .Err(.NativeFailed { status: NATIVE_STATUS_BAD_ARG })
+    }
+    match try std.text.from_utf8_slice(buf.view_of()[0u64..tl]) {
+        .Ok(txt) => .Ok(txt.trim()),
+        .Err(_) => .Err(.TranscriptNotUtf8),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Owners, borrowed-handle entry points, verified loading helpers, layers.
+// ---------------------------------------------------------------------------
+
+priv linear struct NativeHandles {
+    model: u64,
+    session: u64,
+}
+
+pub linear struct VadHandles {
+    model_h: u64,
+    vad_h: u64,
+}
+
+// Consuming close: frees the session first, then the model (the C API
+// requires sessions to die before their model) and consumes the owner,
+// so a second close is a compile error, not a double-free. Closing an
+// already-closed placeholder (new_closed) is a no-op free.
+pub fn LocalStt.close(move e: LocalStt) needs { TranscribeNative } {
+    let LocalStt { model_h, session_h, busy: _, closed } = move e
+    if closed {
+        return
+    }
+    if session_h != 0u64 {
+        let _ = TranscribeNative.session_free(session_h)
+    }
+    if model_h != 0u64 {
+        let _ = TranscribeNative.model_free(model_h)
+    }
+}
+
+pub fn LocalStt.transcribe(
+    mut e: LocalStt, pcm: [f32], language: Language
+) -> Result<str, LocalSttError> needs { TranscribeNative } {
+    if e.closed || e.session_h == 0u64 {
+        return .Err(.Closed)
+    }
+    if e.busy {
+        return .Err(.Busy)
+    }
+    let _n = match validate_pcm(pcm) {
+        .Ok(n) => n,
+        .Err(err) => return .Err(move err),
+    }
+    e.busy = true
+    let result = run_and_copy(
+        pcm,
+        NativeHandles { model: e.model_h, session: e.session_h },
+        language,
+    )
+    e.busy = false
+    result
+}
+
+// Borrowed-handle entry point for layers. Serialization is enforced by
+// the shim try-lock (concurrent compute fails with Busy); the owner must
+// stay open for the handles to remain valid.
+pub fn transcribe_with_handles(
+    handles: LocalSttHandles, pcm: [f32], language: Language
+) -> Result<str, LocalSttError> needs { TranscribeNative } {
+    if handles.session_h == 0u64 {
+        return .Err(.Closed)
+    }
+    let _n = match validate_pcm(pcm) {
+        .Ok(n) => n,
+        .Err(err) => return .Err(move err),
+    }
+    run_and_copy(
+        pcm,
+        NativeHandles { model: handles.model_h, session: handles.session_h },
+        language,
+    )
+}
+
+pub layer Transcriber.Local(handles: LocalSttHandles): Transcriber needs { TranscribeNative } {
+    fn transcribe(pcm: [f32], language: Language) -> str fails { TranscribeError } {
+        match transcribe_with_handles(handles, pcm, language) {
+            .Ok(t) => t,
+            .Err(err) => {
+                let base = err.message()
+                let code: i32 = match err {
+                    .LoadFailed { status } => status,
+                    .NativeFailed { status } => status,
+                    _ => 0,
+                }
+                if code != 0 {
+                    fail TranscribeError { message: "$base: ${native_detail(code)}" }
+                }
+                fail TranscribeError { message: base }
+            },
+        }
+    }
+    fn glance_ms() -> u64 {
+        STT_GLANCE_LOCAL_MS
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Silero VAD owner + batch judgement.
+// ---------------------------------------------------------------------------
+
+pub linear struct SileroVad {
+    model_h: u64 = 0u64,
+    vad_h: u64 = 0u64,
+    busy: bool = false,
+    closed: bool = true,
+    next_index: u64 = 0u64,
+    next_judgement: u64 = 0u64,
+    reset_required: bool = false,
+}
+
+pub fn SileroVad.new_closed() -> SileroVad {
+    SileroVad { model_h: 0u64, vad_h: 0u64, busy: false, closed: true, next_index: 0u64 }
+}
+
+pub fn SileroVad.is_closed(v: SileroVad) -> bool {
+    v.closed
+}
+
+pub fn SileroVad.is_busy(v: SileroVad) -> bool {
+    v.busy
+}
+
+pub fn SileroVad.handles(v: SileroVad) -> VadHandles {
+    VadHandles { model_h: v.model_h, vad_h: v.vad_h }
+}
+
+// Consuming close: VAD session first, then its model (see LocalStt).
+pub fn SileroVad.close(move v: SileroVad) needs { TranscribeNative } {
+    let SileroVad { model_h, vad_h, busy: _, closed, next_index: _, next_judgement: _, reset_required: _ } = move v
+    if closed {
+        return
+    }
+    if vad_h != 0u64 {
+        let _ = TranscribeNative.vad_session_free(vad_h)
+    }
+    if model_h != 0u64 {
+        let _ = TranscribeNative.model_free(model_h)
+    }
+}
+
+priv fn validate_vad_frame(frame: [f32]) -> Result<u64, LocalSttError> {
+    if frame.len() != SILERO_FRAME_SAMPLES {
+        return .Err(.WrongFrameSize { len: frame.len() })
+    }
+    validate_pcm(frame)
+}
+
+// The two C entry points publish the same result shape under the same lock.
+priv fn read_vad_batch(
+    vad_h: u64, frame: [f32], flush: bool
+) -> Result<VadJudgement, LocalSttError> needs { TranscribeNative } {
+    if vad_h == 0u64 {
+        return .Err(.Closed)
+    }
+    let buf: Vec<f32> = []
+    for _i in 0u64..16u64 {
+        buf.push(0.0f32)
+    }
+    let first: i64 = 0i64
+    let n: i32 = 0
+    let st = if flush {
+        TranscribeNative.vad_flush_batch(vad_h, mut first, mut buf.slice_mut(0u64, 16u64), mut n)
+    } else {
+        TranscribeNative.vad_feed_batch(vad_h, frame, mut first, mut buf.slice_mut(0u64, 16u64), mut n)
+    }
+    if st != 0 {
+        return .Err(error_for_status(st))
+    }
+    if n == 0 {
+        return .Err(.NoProbabilityYet)
+    }
+    if n < 0 || n > 16 {
+        return .Err(.NativeFailed { status: NATIVE_STATUS_PROTOCOL })
+    }
+    let probs: Vec<f32> = []
+    for i2 in 0u64..n.to_u64() {
+        let pv = buf[i2]
+        if !std.f64.is_finite(pv.to_f64()) {
+            return .Err(.NativeFailed { status: NATIVE_STATUS_PROTOCOL })
+        }
+        probs.push(pv)
+    }
+    .Ok(VadJudgement { first_frame: first, probs })
+}
+
+// Indexed owner feed: the caller names the frame index and the owner
+// enforces strictly sequential consumption (next_index). The returned
+// batch may judge this frame and/or earlier buffered frames; a lag is
+// .NoProbabilityYet (the frame WAS consumed and still counts).
+pub fn SileroVad.probability_indexed(
+    mut v: SileroVad, frame: [f32], index: u64
+) -> Result<VadJudgement, LocalSttError> needs { TranscribeNative } {
+    if v.reset_required {
+        return .Err(.VadResetRequired)
+    }
+    match validate_vad_frame(frame) {
+        .Ok(_) => {},
+        .Err(err) => return .Err(move err),
+    }
+    if v.closed || v.vad_h == 0u64 {
+        return .Err(.Closed)
+    }
+    if v.busy {
+        return .Err(.Busy)
+    }
+    if index != v.next_index || index > std.i64.MAX.to_u64() {
+        return .Err(.NativeFailed { status: NATIVE_STATUS_BAD_ARG })
+    }
+    v.busy = true
+    let result = read_vad_batch(v.vad_h, frame, false)
+    v.busy = false
+    match result {
+        .Ok(j) => {
+            v.next_index += 1u64
+            let buffered = v.next_index - v.next_judgement
+            if classify_vad_batch(j.first_frame, j.probs.view_of(), v.next_judgement, buffered) != .Valid {
+                v.reset_required = true
+                return .Err(.NativeFailed { status: NATIVE_STATUS_PROTOCOL })
+            }
+            v.next_judgement += j.probs.len()
+        },
+        .Err(.NoProbabilityYet) => v.next_index += 1u64,
+        // Only the shim's lock timeout is known to precede native feed.
+        .Err(.Busy) => {},
+        .Err(_) => v.reset_required = true,
+    }
+    result
+}
+
+// End the indexed stream and check that all outstanding frames were judged.
+// Successful flush and reset both start a new stream at frame zero.
+pub fn SileroVad.flush(mut v: SileroVad) -> Result<Option<VadJudgement>, LocalSttError> needs { TranscribeNative } {
+    if v.reset_required {
+        return .Err(.VadResetRequired)
+    }
+    if v.closed || v.vad_h == 0u64 {
+        return .Err(.Closed)
+    }
+    if v.busy {
+        return .Err(.Busy)
+    }
+    v.busy = true
+    let result = read_vad_batch(v.vad_h, [], true)
+    v.busy = false
+    let buffered = v.next_index - v.next_judgement
+    let tail: Option<VadJudgement> = match result {
+        .Ok(j) => {
+            if j.probs.len() != buffered ||
+                classify_vad_batch(j.first_frame, j.probs.view_of(), v.next_judgement, buffered) != .Valid {
+                v.reset_required = true
+                return .Err(.NativeFailed { status: NATIVE_STATUS_PROTOCOL })
+            }
+            .Some(j.clone())
+        },
+        .Err(.NoProbabilityYet) => {
+            if buffered != 0u64 {
+                v.reset_required = true
+                return .Err(.NativeFailed { status: NATIVE_STATUS_PROTOCOL })
+            }
+            .None
+        },
+        .Err(.Busy) => return .Err(.Busy),
+        .Err(err) => {
+            v.reset_required = true
+            return .Err(err.clone())
+        },
+    }
+    v.next_index = 0u64
+    v.next_judgement = 0u64
+    .Ok(move tail)
+}
+
+pub fn SileroVad.reset(mut v: SileroVad) -> Result<(), LocalSttError> needs { TranscribeNative } {
+    if v.closed || v.vad_h == 0u64 {
+        return .Err(.Closed)
+    }
+    if v.busy {
+        return .Err(.Busy)
+    }
+    v.busy = true
+    let st = TranscribeNative.vad_reset(v.vad_h)
+    v.busy = false
+    if st != 0 {
+        return .Err(error_for_status(st))
+    }
+    v.next_index = 0u64
+    v.next_judgement = 0u64
+    v.reset_required = false
+    .Ok(())
+}
+
+// Borrowed-handle entry point for layers (same lifetime rule as STT).
+// This returns the FULL batch judgement; the old
+// `silero_probability_with_handles` helper kept only the last probability
+// and dropped earlier catch-up frames, so it was removed.
+pub fn silero_judgement_with_handles(
+    handles: VadHandles, frame: [f32]
+) -> Result<VadJudgement, LocalSttError> needs { TranscribeNative } {
+    match validate_vad_frame(frame) {
+        .Ok(_) => read_vad_batch(handles.vad_h, frame, false),
+        .Err(err) => .Err(move err),
+    }
+}
+
+pub fn silero_reset_with_handles(handles: VadHandles) -> Result<(), LocalSttError> needs { TranscribeNative } {
+    if handles.vad_h == 0u64 {
+        return .Err(.Closed)
+    }
+    let st = TranscribeNative.vad_reset(handles.vad_h)
+    if st != 0 {
+        return .Err(error_for_status(st))
+    }
+    .Ok(())
+}
+
+// Real Silero probabilities for the voice engine, reassigned to PCM
+// frames by first_frame in the engine's pending queue. Lookahead lag
+// is NotJudgedYet (never fabricated silence); any other native error
+// is a visible Failed, never a substitute probability.
+// Index contract: the owner (SileroVad.probability_indexed) enforces
+// strictly sequential indices for direct callers. This layer holds
+// borrowed handles (stateless), so it validates what it can locally -
+// the index must fit the i64 frame numbering and batches must not
+// start negative - while sequentiality across calls is enforced by
+// the engine's pending-queue accounting (classify_vad_batch rejects
+// duplicates/gaps/non-finite batches as a visible VAD failure).
+pub layer VadOracle.SileroLive(handles: VadHandles): VadOracle needs { TranscribeNative } {
+    fn probability(frame: [f32], index: u64) -> Result<VadJudgement, VadError> {
+        if index > 9_223_372_036_854_775_807u64 {
+            return .Err(.Failed { detail: "silero vad failed" })
+        }
+        match silero_judgement_with_handles(handles, frame) {
+            .Ok(j) => {
+                if j.first_frame < 0i64 {
+                    .Err(.Failed { detail: "silero vad failed" })
+                } else {
+                    .Ok(j.clone())
+                }
+            },
+            .Err(.NoProbabilityYet) => .Err(.NotJudgedYet),
+            .Err(_) => .Err(.Failed { detail: "silero vad failed" }),
+        }
+    }
+    fn flush() -> Result<Option<VadJudgement>, VadError> {
+        match read_vad_batch(handles.vad_h, [], true) {
+            .Ok(j) => .Ok(.Some(j.clone())),
+            .Err(.NoProbabilityYet) => .Ok(.None),
+            .Err(_) => .Err(.Failed { detail: "silero vad flush failed" }),
+        }
+    }
+    fn reset() -> Result<(), VadError> {
+        match silero_reset_with_handles(handles) {
+            .Ok(()) => .Ok(()),
+            .Err(_) => .Err(.Failed { detail: "silero vad reset failed" }),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Verified-loading helpers (catalog pin -> open fd -> shim hash+load).
+// ---------------------------------------------------------------------------
+
+priv fn load_vad_from_fd(fd_raw: i32, model_id: str) -> SileroVad
+    needs { TranscribeNative } fails { LocalSttError }
+{
+    let init_st = TranscribeNative.init_backends()
+    if init_st != 0 {
+        fail .NativeFailed { status: init_st }
+    }
+    provide { std.mem.Arena } {
+        let cs = match try std.ffi.CStr.from_str(model_id) {
+            .Ok(c) => c,
+            .Err(_) => fail .UnknownModelId,
+        }
+        let mh: u64 = 0u64
+        let st = TranscribeNative.load_model_fd(fd_raw, cs, mut mh)
+        if st != 0 || mh == 0u64 {
+            if mh != 0u64 {
+                let _ = TranscribeNative.model_free(mh)
+            }
+            if st == NATIVE_STATUS_HASH {
+                fail .HashMismatch
+            }
+            if st == NATIVE_STATUS_UNKNOWN_ID {
+                fail .UnknownModelId
+            }
+            fail .VadLoadFailed { status: st }
+        }
+        let vh: u64 = 0u64
+        let st2 = TranscribeNative.vad_session_init(mh, mut vh)
+        if st2 != 0 || vh == 0u64 {
+            if vh != 0u64 {
+                let _ = TranscribeNative.vad_session_free(vh)
+            }
+            let _ = TranscribeNative.model_free(mh)
+            fail .VadSessionFailed { status: st2 }
+        }
+        SileroVad { model_h: mh, vad_h: vh, busy: false, closed: false, next_index: 0u64 }
+    }
+}
+
+// Open the verified original by path (following per the inspected
+// snapshot's link policy) and hand the OPEN fd to the shim. The shim
+// re-hashes this inode in a single pass into a sealed memfd and loads
+// exactly those bytes - no temp copy, no path re-open after open, no
+// cleanup residue. A path swap before open yields a different inode,
+// which the catalog hash rejects; a write during the shim pass
+// likewise only ever causes rejection.
+priv fn open_verified_fd(path: str, linked: bool) -> std.os.Fd
+    needs { std.sys.Fs } fails { LocalSttError }
+{
+    let how = if linked {
+        std.sys.OpenHow.ReadNonBlock
+    } else {
+        std.sys.OpenHow.ReadNonBlockNoFollow
+    }
+    match try std.sys.Fs.open(path, how) {
+        .Ok(f) => f,
+        .Err(_) => fail .LoadPreparationFailed,
+    }
+}
+
+priv fn verified_candidate(
+    models_dir: str, pin: ModelPin
+) -> Result<(str, Snapshot), LocalSttError> needs { std.sys.Fs, std.os.Libc } {
+    if !simple_basename(pin.file) {
+        return .Err(.InvalidPath)
+    }
+    let clean_dir = match validate_abs_path(models_dir) {
+        .Some(c) => move c,
+        .None => return .Err(.InvalidPath),
+    }
+    let path = "$clean_dir/${pin.file}"
+    let st = match try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) {
+        .Ok(s) => s,
+        .Err(_) => return .Err(.NotInstalled),
+    }
+    if st.kind != .File {
+        return .Err(.NotInstalled)
+    }
+    if st.len != pin.bytes {
+        return .Err(.SizeMismatch)
+    }
+    let part = model_part_in(clean_dir, pin)
+    let (state1, snap1) = inspect_part(part)
+    if state1 != .Installed {
+        return .Err(.CorruptModel)
+    }
+    if verify_part(part) != .Verified {
+        return .Err(.HashMismatch)
+    }
+    let (state2, snap2) = inspect_part(part)
+    if state2 != .Installed || snap2 != snap1 {
+        return .Err(.SnapshotChanged)
+    }
+    .Ok((move path, snap1))
+}
+
+priv fn snapshot_still_matches(clean_dir: str, pin: ModelPin, snap: Snapshot) -> bool
+    needs { std.sys.Fs }
+{
+    let part = model_part_in(clean_dir, pin)
+    let (state, after) = inspect_part(part)
+    state == .Installed && after == snap
+}
+
+// Verified STT opener: model_id must name a non-VAD catalog entry.
+
+pub fn open_local_stt_pin(
+    models_dir: str, model_id: str, n_threads: i32 = 0
+) -> LocalStt needs { std.sys.Fs, std.os.Libc, TranscribeNative } fails { LocalSttError } {
+    if n_threads < 0 {
+        fail .InvalidThreads
+    }
+    let pin = match catalog_pin(model_id) {
+        .Some(p) => p,
+        .None => fail .UnknownModelId,
+    }
+    if pin.is_vad {
+        fail .WrongRole
+    }
+    let clean_dir = match validate_abs_path(models_dir) {
+        .Some(c) => move c,
+        .None => fail .InvalidPath,
+    }
+    let (path, snap) = match verified_candidate(clean_dir, pin) {
+        .Ok(v) => v,
+        .Err(e) => fail move e,
+    }
+    let fd = open_verified_fd(path, snap.linked)?
+    let fd_raw = fd.borrow().raw_fd()
+    let engine = try { load_stt_from_fd(fd_raw, pin.id, n_threads)? } catch {
+        e => {
+            std.sys.Fs.close_quiet(move fd)
+            fail e
+        },
+    }
+    std.sys.Fs.close_quiet(move fd)
+    if snapshot_still_matches(clean_dir, pin, snap) {
+        engine
+    } else {
+        LocalStt.close(move engine)
+        fail .SnapshotChanged
+    }
+}
+
+// Verified Silero VAD opener: model_id must name the VAD catalog entry.
+pub fn open_silero_vad_pin(
+    models_dir: str, model_id: str
+) -> SileroVad needs { std.sys.Fs, std.os.Libc, TranscribeNative } fails { LocalSttError } {
+    let pin = match catalog_pin(model_id) {
+        .Some(p) => p,
+        .None => fail .UnknownModelId,
+    }
+    if !pin.is_vad {
+        fail .WrongRole
+    }
+    let clean_dir = match validate_abs_path(models_dir) {
+        .Some(c) => move c,
+        .None => fail .InvalidPath,
+    }
+    let (path, snap) = match verified_candidate(clean_dir, pin) {
+        .Ok(v) => v,
+        .Err(e) => fail move e,
+    }
+    let fd = open_verified_fd(path, snap.linked)?
+    let fd_raw = fd.borrow().raw_fd()
+    let vad = try { load_vad_from_fd(fd_raw, pin.id)? } catch {
+        e => {
+            std.sys.Fs.close_quiet(move fd)
+            fail e
+        },
+    }
+    std.sys.Fs.close_quiet(move fd)
+    if snapshot_still_matches(clean_dir, pin, snap) {
+        vad
+    } else {
+        SileroVad.close(move vad)
+        fail .SnapshotChanged
+    }
+}
+
+// Explicit live configuration for Silero VAD: a live voice session must
+// name its models directory and catalog model id up front; there is no
+// implicit/default model source.
+pub struct SileroVadConfig {
+    models_dir: str,
+    model_id: str,
+}
+
+pub fn open_silero_vad_configured(
+    cfg: SileroVadConfig
+) -> SileroVad needs { std.sys.Fs, std.os.Libc, TranscribeNative } fails { LocalSttError } {
+    open_silero_vad_pin(cfg.models_dir, cfg.model_id)?
+}

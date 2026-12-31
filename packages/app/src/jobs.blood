@@ -14,9 +14,12 @@ pub struct CorePlanOutcome {
     error: str = "",
     ask: str = "",
     hard_guard_blocked: bool = false,
+    run_json: str = "",
+    at_json: str = "",
+    to_json: str = "",
 }
 
-priv fn escape_json(s: str) -> str {
+pub fn escape_json(s: str) -> str {
     let b = std.bytes.Bytes.new()
     std.json.push_str(mut b, s)
     b.to_str() ?? "\"\""
@@ -107,12 +110,27 @@ pub fn plan_call_through_core(
     } else {
         ""
     }
+    let run_json = match step.get("run") {
+        .Some(n) => n.encode(),
+        .None => "",
+    }
+    let at_json = match step.get("at") {
+        .Some(n) => n.encode(),
+        .None => "",
+    }
+    let to_json = match step.get("to") {
+        .Some(n) => n.encode(),
+        .None => "",
+    }
     CorePlanOutcome {
         ok: true,
         label: move label,
         error: move final_err,
         ask: move ask,
         hard_guard_blocked: blocked,
+        run_json: move run_json,
+        at_json: move at_json,
+        to_json: move to_json,
     }
 }
 
@@ -133,6 +151,23 @@ pub fn plan_instant_through_core(
             plan_call_through_core(access, home, "key", args, pre_stroke_text)
         },
     }
+}
+
+// Voice summaries are printed on a terminal. Only fixed categories
+// cross this boundary, never task, provider, daemon or model strings.
+pub fn job_error_text(json: str) -> str {
+    let .Ok(doc) = try std.json.Doc.parse(json) else { return "Task failed." }
+    let root = doc.root()
+    if root.get("consent_required") is .Some(_) { return "Screenshot consent required." }
+    if root.get("outcome") is .Some(oc) && oc.get("text") is .Some(t) {
+        let msg = t.as_str() ?? ""
+        if msg.starts_with("Unconfirmed:") || msg.starts_with("Unconfirmed.") { return "Unconfirmed. Some actions may have run." }
+        if msg == DAEMON_UNAVAILABLE { return "Desktop daemon unavailable." }
+        if msg == SESSION_UNCONFIRMED { return "Desktop session start was not confirmed." }
+        if msg == "Not executed: daemon or approval unavailable." { return "Approval unavailable." }
+        if msg == "Not done, because the request was declined." { return "Request declined." }
+    }
+    "Task failed."
 }
 
 pub fn redact_sensitive(text: str, secrets: [str]) -> str {
@@ -180,6 +215,7 @@ pub struct JobRecord {
     step_label: Option<str> = .None,
     outcome_done: Option<bool> = .None,
     outcome_text: Option<str> = .None,
+    execution_uncertain: bool = false,
     error: Option<str> = .None,
     consent_required_provider: Option<str> = .None,
     consent_required_host: Option<str> = .None,
@@ -198,8 +234,17 @@ pub fn JobRecord.to_json(j: JobRecord) -> str {
         .Some(e) => escape_json(e),
         .None => "null",
     }
+    let step_result = if j.outcome_done == .Some(true) {
+        "Done."
+    } else if j.state == "cancelled" {
+        "Cancelled."
+    } else if j.execution_uncertain {
+        "Unconfirmed."
+    } else {
+        "Not executed."
+    }
     let steps_json = match j.step_label {
-        .Some(lbl) => "[{\"step\":1,\"actions\":[{\"label\":${escape_json(lbl)},\"result\":\"Done.\"}],\"total_ms\":0,\"tokens\":{\"input\":0,\"cached\":0,\"output\":0}}]",
+        .Some(lbl) => "[{\"step\":1,\"actions\":[{\"label\":${escape_json(lbl)},\"result\":${escape_json(step_result)}}],\"total_ms\":0,\"tokens\":{\"input\":0,\"cached\":0,\"output\":0}}]",
         .None => "[]",
     }
     let extra = match (j.consent_required_provider, j.consent_required_host) {
@@ -220,8 +265,9 @@ pub struct JobManager {
     next_seq: u64 = 1u64,
     active_id: Option<str> = .None,
     last: Option<JobRecord> = .None,
-    // Human click approval callback state for testing/control; --yes NEVER sets this true.
-    human_approves_critical: bool = false,
+    // Set by cancel()/kill(); checked by the host path before every
+    // daemon descriptor. Voice and --yes never set it.
+    cancel_requested: bool = false,
     home: str = "/home/user",
 }
 
@@ -249,7 +295,7 @@ priv fn collect_env_secrets() -> Vec<str> needs { std.sys.Env } {
 
 pub fn JobManager.run_task(mut m: JobManager, req: TaskRequest, scope: bloody_stoop_voice.Scope = .All)
     -> JobResult
-    needs { bloody_stoop.HardGuard, std.sys.Env, std.sys.Fs, std.os.Libc }
+    needs { bloody_stoop.HardGuard, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, DaemonRpc, HostModel }
 {
     if m.active_id is .Some(aid) {
         return JobResult {
@@ -257,6 +303,9 @@ pub fn JobManager.run_task(mut m: JobManager, req: TaskRequest, scope: bloody_st
             is_error: true,
         }
     }
+    m.active_id = .Some("job-${m.next_seq}")
+    defer m.active_id = .None
+    defer m.cancel_requested = false
     let secrets = collect_env_secrets()
     let clean_task = redact_sensitive(req.task, secrets.view_of())
     let job_id = "job-${m.next_seq}"
@@ -279,8 +328,9 @@ pub fn JobManager.run_task(mut m: JobManager, req: TaskRequest, scope: bloody_st
 
     // Instant command fast path: ALWAYS routed through core planner + HardGuard.Strict!
     if bloody_stoop_voice.at_once(req.task, scope) is .Some(inst) {
-        let planned = plan_instant_through_core(inst.clone(), req.access, m.home)
-        if planned.hard_guard_blocked || !planned.error.is_empty() {
+        if !req.wait { return unsupported_async(mut m, job_id, clean_task, req.access, "instant") }
+        let planned = plan_instant_through_core(inst, req.access, m.home)
+        if !planned.ok || planned.hard_guard_blocked || !planned.error.is_empty() {
             let reason = if !planned.error.is_empty() { planned.error.clone() } else { "Blocked by the hard guard." }
             let j = JobRecord {
                 job_id: job_id.clone(),
@@ -297,8 +347,17 @@ pub fn JobManager.run_task(mut m: JobManager, req: TaskRequest, scope: bloody_st
             m.last = .Some(move j)
             return JobResult { json: move out, is_error: true }
         }
-        // --yes NEVER approves a critical action prompt! Only an explicit human click approval does.
-        if !planned.ask.is_empty() && !m.human_approves_critical {
+        let conn = DaemonConn.new()
+        let session = host_ensure_session(mut conn, !planned.ask.is_empty(), true, "", false)
+        let started = session is .Ok(_)
+        let approval = if !started { Approval.Unavailable }
+            else if planned.ask.is_empty() { Approval.Allowed }
+            else { confirm_step(mut conn, "Allow the agent to do this?", "${planned.label}. ${planned.ask}", planned.at_json, planned.to_json) }
+        if approval != .Allowed {
+            if started {
+                host_session_stop(mut conn)
+            }
+            DaemonRpc.close(move conn)
             let j = JobRecord {
                 job_id: job_id.clone(),
                 state: "stopped",
@@ -308,27 +367,100 @@ pub fn JobManager.run_task(mut m: JobManager, req: TaskRequest, scope: bloody_st
                 provider: "instant",
                 step_label: .Some(planned.label.clone()),
                 outcome_done: .Some(false),
-                outcome_text: .Some("Not done, because you declined."),
+                outcome_text: .Some(match approval {
+                    .Denied => "Not done, because the request was declined.",
+                    .Changed => "Target changed. No action was executed.",
+                    _ => match session {
+                        .Err(reason) => move reason,
+                        .Ok(_) => "Not executed: daemon or approval unavailable.",
+                    },
+                }),
             }
             let out = j.to_json()
             m.last = .Some(move j)
             return JobResult { json: move out, is_error: true }
         }
-        let j = JobRecord {
-            job_id: job_id.clone(),
-            state: "done",
-            phase: .None,
-            task: move clean_task,
-            access: req.access.clone(),
-            provider: "instant",
-            step_label: .Some(planned.label.clone()),
-            outcome_done: .Some(true),
-            outcome_text: .Some(inst.said.clone()),
+        let exec = if started {
+            execute_run(mut conn, planned.run_json, m.cancel_requested)
+        } else {
+            ExecOutcome.Failed
         }
-        let out = j.to_json()
-        m.last = .Some(move j)
-        return JobResult { json: move out, is_error: false }
+        if started {
+            host_session_stop(mut conn)
+        }
+        DaemonRpc.close(move conn)
+        match exec {
+            .Executed(_) => {
+                let j = JobRecord {
+                    job_id: job_id.clone(),
+                    state: "done",
+                    phase: .None,
+                    task: move clean_task,
+                    access: req.access.clone(),
+                    provider: "instant",
+                    step_label: .Some(planned.label.clone()),
+                    outcome_done: .Some(true),
+                    outcome_text: .Some(inst.said.clone()),
+                }
+                let out = j.to_json()
+                m.last = .Some(move j)
+                return JobResult { json: move out, is_error: false }
+            },
+            .Cancelled => {
+                let j = JobRecord {
+                    job_id: job_id.clone(),
+                    state: "cancelled",
+                    phase: .None,
+                    task: move clean_task,
+                    access: req.access.clone(),
+                    provider: "instant",
+                    step_label: .Some(planned.label.clone()),
+                    outcome_done: .Some(false),
+                    error: .Some("Cancelled."),
+                }
+                let out = j.to_json()
+                m.last = .Some(move j)
+                return JobResult { json: move out, is_error: true }
+            },
+            .Unconfirmed => {
+                let j = JobRecord {
+                    job_id: job_id.clone(),
+                    state: "stopped",
+                    phase: .None,
+                    task: move clean_task,
+                    access: req.access.clone(),
+                    provider: "instant",
+                    step_label: .Some(planned.label.clone()),
+                    outcome_done: .Some(false),
+                    outcome_text: .Some("Unconfirmed: the input may have been executed, but the daemon did not confirm it."),
+                    execution_uncertain: true,
+                }
+                let out = j.to_json()
+                m.last = .Some(move j)
+                return JobResult { json: move out, is_error: true }
+            },
+            _ => {
+                let j = JobRecord {
+                    job_id: job_id.clone(),
+                    state: "stopped",
+                    phase: .None,
+                    task: move clean_task,
+                    access: req.access.clone(),
+                    provider: "instant",
+                    step_label: .Some(planned.label.clone()),
+                    outcome_done: .Some(false),
+                    outcome_text: .Some("Not executed: the daemon did not confirm execution."),
+                }
+                let out = j.to_json()
+                m.last = .Some(move j)
+                return JobResult { json: move out, is_error: true }
+            },
+        }
     }
+
+    // Asynchronous execution is rejected before provider lookup or
+    // desktop-session preflight, so every wait=false request fails closed.
+    if !req.wait { return unsupported_async(mut m, job_id, clean_task, req.access, "model") }
 
     // Model task path: check provider key presence and screenshot consent (--yes permits screenshots ONLY).
     let provs = inspect_providers()
@@ -348,10 +480,12 @@ pub fn JobManager.run_task(mut m: JobManager, req: TaskRequest, scope: bloody_st
     }
     let has_key = false
     let host_opt: Option<str> = .None
+    let consent_given = false
     for i in 0u64..provs.len() {
         if provs[i].name == wanted_name {
             has_key = provs[i].key_set
             host_opt = provs[i].host.clone()
+            consent_given = provs[i].consent_given
         }
     }
     if !has_key && wanted_name != "custom" {
@@ -369,7 +503,7 @@ pub fn JobManager.run_task(mut m: JobManager, req: TaskRequest, scope: bloody_st
         return JobResult { json: move out, is_error: true }
     }
     if host_opt is .Some(host) {
-        if !m.yes_screenshots {
+        if !m.yes_screenshots && !consent_given {
             let j = JobRecord {
                 job_id: job_id.clone(),
                 state: "error",
@@ -377,7 +511,7 @@ pub fn JobManager.run_task(mut m: JobManager, req: TaskRequest, scope: bloody_st
                 task: move clean_task,
                 access: req.access.clone(),
                 provider: wanted_name.clone(),
-                error: .Some("Screenshots go to $host ($wanted_name). Agree in the control center or start bloody-stoop mcp with --yes."),
+                error: .Some("Screenshots would go to $host ($wanted_name). If you agree, rerun with --yes. This saves consent for this provider and host for future tasks before the desktop session starts. It does not approve actions."),
                 consent_required_provider: .Some(wanted_name.clone()),
                 consent_required_host: .Some(move host),
             }
@@ -387,35 +521,45 @@ pub fn JobManager.run_task(mut m: JobManager, req: TaskRequest, scope: bloody_st
         }
     }
 
-    // Screenshot consent passed (or local custom), but model execution still requires desktop daemon.
-    if !req.wait {
-        let j = JobRecord {
-            job_id: job_id.clone(),
-            state: "running",
-            phase: .Some("starting"),
-            task: move clean_task,
-            access: req.access.clone(),
-            provider: wanted_name.clone(),
-        }
-        m.active_id = .Some(job_id.clone())
-        m.last = .Some(move j)
-        return JobResult {
-            json: "{\"job_id\":${escape_json(job_id)},\"state\":\"running\"}",
-            is_error: false,
-        }
+    // Screenshot consent passed (or local custom): run the bounded
+    // host orchestration (capture -> model prepare/submit -> core
+    // planner/HardGuard plan -> safety.confirm -> daemon execution
+    // -> feedback). With the default HostModel layer this fails
+    // honestly as unavailable; it never claims "running" or "done"
+    // without daemon-acknowledged execution.
+    let monitor_json = ""
+    if req.monitor is .Some(.All) {
+        monitor_json = "\"all\""
+    } else if req.monitor is .Some(.Number(n)) {
+        monitor_json = "$n"
     }
+    let conn = DaemonConn.new()
+    let model = ModelConn.new()
+    // Live wiring inputs. screenshot_consent mirrors the operator's
+    // --yes flag (CLI/MCP process argument) exactly like the gate
+    // above; a voice transcript never sets it, and it never reaches
+    // safety.confirm as an approval.
+    model.provider_name = wanted_name.clone()
+    model.home_dir = m.home.clone()
+    model.screenshot_consent = m.yes_screenshots
+    let host_outcome = run_host_model_task(mut m, mut conn, mut model, req.task.clone(), req.access == "full", monitor_json, req.window)
+    host_consume_model(move model)
+    DaemonRpc.close(move conn)
+    let is_done = host_outcome.state == "done"
+    let safe_text = redact_sensitive(host_outcome.text, secrets.view_of())
     let j = JobRecord {
         job_id: job_id.clone(),
-        state: "error",
+        state: host_outcome.state.clone(),
         phase: .None,
         task: move clean_task,
         access: req.access.clone(),
         provider: wanted_name.clone(),
-        error: .Some("Cannot start. Check stoop_providers and stoop_status."),
+        outcome_done: .Some(is_done),
+        outcome_text: .Some(move safe_text),
     }
     let out = j.to_json()
     m.last = .Some(move j)
-    JobResult { json: move out, is_error: true }
+    JobResult { json: move out, is_error: !is_done }
 }
 
 pub fn JobManager.status(m: JobManager, wanted_id: Option<str>) -> JobResult {
@@ -430,64 +574,64 @@ pub fn JobManager.status(m: JobManager, wanted_id: Option<str>) -> JobResult {
     JobResult { json: j.to_json(), is_error: false }
 }
 
-pub fn JobManager.cancel(mut m: JobManager, wanted_id: Option<str>) -> JobResult {
-    let .Some(aid) = m.active_id else {
-        return JobResult { json: "{\"error\":\"No matching running task.\"}", is_error: true }
+priv fn unsupported_async(mut m: JobManager, id: str, task: str, access: str, provider: str) -> JobResult {
+    let j = JobRecord {
+        job_id: id.clone(), task: task.clone(), access: access.clone(), provider: provider.clone(),
+        phase: .None, state: "error", error: .Some("Background jobs are unavailable. Use wait=true."),
     }
-    if wanted_id is .Some(id) {
-        if aid != id {
-            return JobResult { json: "{\"error\":\"No matching running task.\"}", is_error: true }
-        }
-    }
-    m.active_id = .None
-    if std.mem.take(mut m.last) is .Some(prev) {
-        let mut_j = move prev
-        mut_j.state = "cancelled"
-        mut_j.phase = .None
-        mut_j.error = .Some("Cancelled.")
-        let out = mut_j.to_json()
-        m.last = .Some(move mut_j)
-        return JobResult { json: move out, is_error: false }
-    }
-    JobResult { json: "{\"error\":\"No matching running task.\"}", is_error: true }
+    let out = j.to_json()
+    m.last = .Some(move j)
+    JobResult { json: move out, is_error: true }
 }
 
-pub fn JobManager.kill(mut m: JobManager) -> JobResult {
+// A separate connection lets the desktop pump interrupt another session.
+// No task history is overwritten by a control request.
+priv fn control_rpc(method: str) -> Option<str> needs { DaemonRpc, std.sys.Env } {
+    let .Some(path) = host_daemon_path() else { return .None }
+    let conn = DaemonConn.new()
+    let reply: Result<str, HostRpcError> = if DaemonRpc.connect(mut conn, path) is .Ok(_) {
+        DaemonRpc.call(mut conn, method, "{}")
+    } else { .Err(.NotConnected) }
+    DaemonRpc.close(move conn)
+    match reply { .Ok(s) => .Some(move s), .Err(_) => .None }
+}
+
+pub fn host_daemon_state() -> str needs { DaemonRpc, std.sys.Env } {
+    let .Some(reply) = control_rpc("daemon.status") else { return "unavailable" }
+    let .Ok(doc) = try std.json.Doc.parse(reply) else { return "unavailable" }
+    let .Some(field) = doc.root().get("state") else { return "unavailable" }
+    let state = field.as_str() ?? ""
+    if state == "idle" || state == "active" || state == "busy" || state == "killed" { state } else { "unavailable" }
+}
+
+pub fn JobManager.cancel(mut m: JobManager, wanted_id: Option<str>) -> JobResult needs { DaemonRpc, std.sys.Env } {
+    let missing = JobResult { json: r#"{"error":"No matching running task."}"#, is_error: true }
+    let .Some(aid) = m.active_id else { return missing }
+    if wanted_id is .Some(id) && aid != id { return missing }
+    m.cancel_requested = true
+    let failure = JobResult { json: r#"{"error":"Daemon cancellation not confirmed."}"#, is_error: true }
+    let .Some(reply) = control_rpc("safety.cancel") else { return failure }
+    if !host_cancel_ack(reply) { return failure }
+    JobResult { json: "{\"job_id\":${escape_json(aid)},\"stopped\":true}", is_error: false }
+}
+
+pub fn JobManager.kill(mut m: JobManager) -> JobResult needs { DaemonRpc, std.sys.Env } {
+    if m.active_id is .Some(_) { m.cancel_requested = true }
+    let failure = JobResult { json: r#"{"error":"Daemon kill not confirmed."}"#, is_error: true }
+    let .Some(reply) = control_rpc("safety.kill") else { return failure }
+    let .Ok(doc) = try std.json.Doc.parse(reply) else { return failure }
+    let .Some(state) = doc.root().get("state") else { return failure }
+    if (state.as_str() ?? "") != "killed" { return failure }
     m.killed = true
-    let job_json = "null"
-    if m.active_id is .Some(_) {
-        m.active_id = .None
-        if std.mem.take(mut m.last) is .Some(prev) {
-            let mut_j = move prev
-            mut_j.state = "killed"
-            mut_j.phase = .None
-            mut_j.error = .Some("Kill switch activated. Only a human can unlock bloody-stoopd.")
-            job_json = mut_j.to_json()
-            m.last = .Some(move mut_j)
-        }
-    }
-    let rep = control_kill(false)
-    JobResult {
-        json: "{\"message\":${escape_json(rep.text)},\"job\":$job_json}",
-        is_error: false,
-    }
+    JobResult { json: r#"{"state":"killed","message":"Daemon kill confirmed."}"#, is_error: false }
 }
 
-pub fn JobManager.daemon_status(m: JobManager) -> JobResult {
-    let state = if m.killed {
-        "killed"
-    } else if m.active_id is .Some(_) {
-        "busy"
-    } else {
-        "not running"
-    }
-    let job_json = match m.last {
-        .Some(j) => j.to_json(),
-        .None => "null",
-    }
+pub fn JobManager.daemon_status(m: JobManager) -> JobResult needs { DaemonRpc, std.sys.Env } {
+    let state = host_daemon_state()
+    let job_json = match m.last { .Some(j) => j.to_json(), .None => "null" }
     JobResult {
         json: "{\"state\":${escape_json(state)},\"job\":$job_json}",
-        is_error: false,
+        is_error: state == "unavailable",
     }
 }
 

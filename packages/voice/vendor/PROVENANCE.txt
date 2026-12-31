@@ -1,0 +1,10 @@
+transcribe-cpp 0.6.0 (transcribe-cpp-sys-0.6.0)
+source: /home/leon211/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/transcribe-cpp-sys-0.6.0
+cargo-lock version line: version = "0.6.0"
+crate pin: tree-sha256:144ce6d70a8771d7b9f25021cf218e48327cd0deca29c36e6aca4be22788afcb crate-sha256:7f20aca77f01e07a7080ee850286b03518e65514b7478348287d2c7a7c69473e
+transcribe.abihash: bbf5386cbd965136
+mode: generic-baseline
+cmake: -DCMAKE_BUILD_TYPE=Release -DTRANSCRIBE_BUILD_SHARED=OFF -DTRANSCRIBE_BUILD_TESTS=OFF -DTRANSCRIBE_BUILD_EXAMPLES=OFF -DTRANSCRIBE_BUILD_TOOLS=OFF -DTRANSCRIBE_VULKAN=OFF -DTRANSCRIBE_METAL=OFF -DTRANSCRIBE_CUDA=OFF -DTRANSCRIBE_HIP=OFF -DGGML_VULKAN=OFF -DGGML_BLAS=OFF -DTRANSCRIBE_USE_SYSTEM_BLAS=OFF -DTRANSCRIBE_USE_OPENMP=OFF -DTRANSCRIBE_LTO=OFF -DTRANSCRIBE_INSTALL=ON -DGGML_NATIVE=OFF -DTRANSCRIBE_X86_CONSERVATIVE=ON
+cmake version: cmake version 4.2.3
+cc version: cc (Ubuntu 15.2.0-16ubuntu1) 15.2.0
+c++ version: c++ (Ubuntu 15.2.0-16ubuntu1) 15.2.0

@@ -3,7 +3,7 @@ namespace bloody_stoop_desktop
 // Socketpair regressions for fair nonblocking client service and production FD framing.
 
 test "daemon_idle_client_does_not_starve_kill_reset_or_sigusr1" {
-    provide { bloody_stoop.HardGuard.Strict, DesktopShim, std.sys.Signals.Test } {
+    provide { bloody_stoop.HardGuard.Strict, DesktopShim, DesktopIO.Live, std.sys.Signals.Test } {
         let idle_fd: i32 = -1
         let idle_peer: i32 = -1
         assert DesktopShim.unix_socketpair(1, mut idle_fd, mut idle_peer) == 0i32

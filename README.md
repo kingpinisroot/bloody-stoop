@@ -2,33 +2,52 @@
 
 # bloody-stoop
 
-**Don't Skydive, stoop — rewritten in pure-std Blood.**
+**Don't Skydive, stoop — a GNOME Wayland agent written in Blood.**
 
-Pipe in a model’s reply. One native binary turns it into desktop steps, asks before risky ones and stops commands that could wipe your machine.
+Give the agent a task and the app can ask a model for a list of actions. A
+headless core checks where each click or keystroke would go and which steps
+need approval. A separate desktop daemon handles screen capture and input.
 
-**[Try the demo in your browser](https://kingpinisroot.github.io/bloody-stoop/)** or build the headless core in the **[Quickstart](#quickstart)**.
+**Experimental · Gate 8b remains open.** The text CLI connects the live
+components. Tests have verified status and emergency stop between the real
+app and daemon in isolation. A complete task with GNOME portals, real input
+and an external model provider still needs verification. Starting the app
+without arguments opens a GUI with simulated model and desktop backends.
 
-```bash
-flock /tmp/bloody-stoop-build.lock blood build bloody_stoop.main -o target/bloody-stoop
-```
+[Try the browser demo](https://kingpinisroot.github.io/bloody-stoop/) ·
+[Build the core](#quickstart) · [Test the desktop connection](#desktop-test-package) ·
+[Run the checks](#tests)
 
-<p align="center"><img src="assets/control-center.png" alt="The bloody-stoop control center: ready, listening, acting on a calculator task and locked by the kill switch" width="820"></p>
-<p align="center"><em>Stage 2 target: the GNOME Wayland control center, shown here in the browser demo.</em></p>
+<p align="center"><img src="assets/control-center.png" alt="The control center in the browser demo, from ready to locked by the kill switch" width="820"></p>
+<p align="center"><em>The browser demo uses scripted replies and simulated input.</em></p>
 
-> **Stage 1 complete.** Blood 0.0.26 (`#9278c48e`), Clang 21.1.8. One 987 KB native binary, `caps: [.Stdio]`, zero external dependencies. Today the host supplies screenshots, talks to the model and delivers input. Wayland, D-Bus, `libei`, AT-SPI and Piper come in Stage 2.
+## Which program do I run?
+
+| Program | Role |
+| --- | --- |
+| [`bloody-stoop`](src/) | Headless NDJSON core. Reads model output, plans steps, applies the Hard Guard and tracks progress. It cannot move your mouse or contact a provider. |
+| [`bloody-stoop-app`](packages/app/) | CLI, MCP server and voice sessions. Coordinates the [provider](packages/providers/), the core and the daemon. Keep the core executable beside the app. |
+| [`bloody-stoop-desktop`](packages/desktop/) | GNOME Wayland daemon. Handles portal sessions, PipeWire capture, EIS input, clipboard, approvals and the kill switch over a private Unix socket. |
+
+The workspace also includes the [control center](packages/gui/) and
+[voice tools](packages/voice/) for microphone capture, local or HTTP
+transcription and speech output. The core uses only Blood’s standard library
+with `caps: [.Stdio]`. The desktop stack also needs native libraries and C bindings.
 
 ## Quickstart
 
-You need Blood 0.0.26, Bash and `flock`. From the repository root, run the checks and build under one lock:
+Try the planner offline, without a desktop session or provider credentials.
+From the repository root, use Blood 0.0.26 (`#9278c48e`), Bash and `flock`.
+The workspace needs its local package cache. See the
+[build prerequisites](packaging/deb/README.md) for the full native stack.
 
 ```bash
-flock /tmp/bloody-stoop-build.lock bash -c '
-  blood load . &&
-  blood check &&
-  blood test --show-output &&
-  blood lint &&
-  mkdir -p target &&
+flock /tmp/bloody-stoop-build.lock bash -ec '
+  umask 022
+  blood load .
+  mkdir -p target
   blood build bloody_stoop.main -o target/bloody-stoop
+  chmod 0755 target/bloody-stoop
 '
 ```
 
@@ -59,61 +78,57 @@ printf '%s\n' \
 
 `ok` means the request succeeded. `blocked` tells you what the guard decided.
 
-<details>
-<summary><b>Compare with stoop: oracle replay, differential fuzzing and live smoke tests</b></summary>
+## Desktop test package
 
-The optional harness uses Node.js 24, `rustc` and a read-only checkout of stoop at `b74bb2e`. Check the absolute paths in [lib.mjs](harness/lib.mjs), [oracle_guard.rs](harness/oracle_guard.rs) and [smoke_live.mjs](harness/smoke_live.mjs) first. The runners overwrite their result files.
+The local **Ubuntu 26.04 amd64** package reports app version `0.1.0-blood`.
+It is specific to the development machine. Even CLI commands require the
+matching `/usr/local/lib/libwgpu_native.so`. The installer checks its hash
+once. The library remains user-writable outside the package, and its
+provenance and licensing records are incomplete. Use a trusted local
+account and run all three programs as that user, never as root.
 
-```bash
-flock /tmp/bloody-stoop-build.lock node harness/run_replay.mjs
-flock /tmp/bloody-stoop-build.lock node harness/fuzz.mjs --seqs 800000 --seed 20261230
+Read the [package guide](packaging/deb/README.md) for prerequisites,
+installation and removal. To rebuild locally, run `packaging/deb/build.sh`
+from the repository root. It takes the build lock, checks the extracted
+package and writes
+`target/bloody-stoop_0.1.0~blood+gate8b.20261231.1_amd64.deb`
+without installing it. No models, credentials or configuration are bundled.
+
+After installation, start the daemon manually in a GNOME Wayland terminal.
+
+```sh
+bloody-stoop-desktop daemon
 ```
 
-The live run uses stoop’s configured DeepSeek provider. It sends recorded screenshots to the provider, may incur charges and mocks every desktop action.
+In a second terminal in the same session, check the connection.
 
-```bash
-flock /tmp/bloody-stoop-build.lock node harness/smoke_live.mjs
+```sh
+bloody-stoop-app status --json
+bloody-stoop-app --help
 ```
 
-</details>
+Expect `idle` (exit 0) when ready for requests. `unavailable` (exit 1) means
+the app could not reach the daemon. Neither status nor `doctor` verifies
+portal access. Use the full `bloody-stoop-app` name even where help shortens
+it to `bloody-stoop`. Ctrl+C stops the foreground daemon.
 
-<details>
-<summary><b>Stage 2: put the desktop in the same native binary</b></summary>
+### Before a live task
 
-The plan is to use the GNOME Wayland portals over D-Bus: ScreenCast for pictures, RemoteDesktop with EIS and `libei` for input, and Clipboard for text — keeping AT-SPI off like stoop so desktop apps stay glitch-free. The control center, floating orb and Piper text-to-speech will share the binary with the core.
-
-</details>
-
-## What it does in numbers
-
-| Stage 1 | Result |
-| --- | --- |
-| Native binary | **987 KB** · `caps: [.Stdio]` |
-| Blood tests | **277/277** passed · **0** lint findings |
-| Replay against stoop | **823/823** cases · **0** looser |
-| Differential fuzzing | **800,000** sequences · **4,257,359** operations · **0** looser |
-| Live streaming | **25/25** runs · **920 ms** median time to first token · **93.6 %** prompt cache hit rate |
-
-See [Measured](#measured) for the conditions and breakdown.
-
-## Architecture
-
-```text
- Stage 1 host                    bloody-stoop · one native Blood binary
-                          +------------------------------------------------+
- model stream, shot IDs   | caps: [.Stdio]                                 |
- and execution results -->| stdin -> stdio -> unpacker -> planner <-> loop |
-                          |                                |               |
- plans, questions and  <--| stdout <- stdio       Algebraic Effects        |
- final answers            |                       HardGuard + AccessPolicy |
-                          +------------------------------------------------+
- Stage 2 target: GNOME Wayland via ScreenCast, RemoteDesktop/EIS and Clipboard
-```
-
-- [main](src/main.blood) wires up the effects. [stdio](src/stdio.blood) reads and writes [NDJSON v1](docs/STDIO_PROTOCOL.md). The [package manifest](package.blood) caps host I/O at stdio.
-- [unpacker](src/unpacker.blood) turns fragments of server-sent events (SSE) and `act` arguments into complete calls.
-- [planner](src/planner.blood) maps screenshot coordinates to screen pixels, tracks focus and held keys, and checks each step with the [Hard Guard](src/guard.blood).
-- [loop](src/loop.blood) prepares the next turn, reconciles streamed actions with the finished reply and checks [progress](src/reliability.blood) and [completion claims](src/claims.blood).
+- **Screen privacy.** A remote model may receive screenshots. Close sensitive
+  windows first. `--yes` can persist consent for that provider and canonical
+  host even if desktop startup later fails. Action approvals remain separate.
+- **Execution.** Jobs run synchronously. The host checks a complete batch
+  before dispatch. Background jobs (`wait:false`), timed waits and continuing
+  with held input are unsupported. Refusal or failure ends the batch.
+  `Unconfirmed` means input may already have occurred. Inspect the desktop
+  before repeating an action.
+- **Emergency stop.** Run `bloody-stoop-app kill` from another terminal.
+  Check for `killed`. A failed request leaves the state uncertain. Use
+  `bloody-stoop-app unlock` interactively to confirm the current lock.
+  A blocked provider call may still be in progress.
+- **Voice.** Microphone capture needs `pw-record` from `pipewire-bin`.
+  Check the transcription backend before recording. HTTP transcription
+  can send audio off the machine.
 
 ## NDJSON v1 stdio protocol
 
@@ -155,52 +170,63 @@ With no remembered focus and no lock, omitting `target` allows typing at the cur
 
 **Prompt injection and secrets.** The prompt treats instructions in screenshots, mail and files as untrusted content. A model can still be fooled. Keep credentials and payment details out of the conversation, let the user enter them directly and keep raw screenshots, typed text and protocol bodies out of logs.
 
-## Speed & loop reliability
+## How a task moves through the core
 
-- **Start before the reply ends.** A host can run a complete, checked action while the model is still writing the next one. The loop reconciles that prefix with the final reply so a click runs once. A broken stream disables early execution for the retry.
-- **Keep the prompt small.** The slim GNOME system prompt stays separate from the task. The first user turn quotes `previous` as context. The loop keeps the newest two screenshots by default (`max_pictures`, clamped to `1..=10`) and returns the IDs it pruned.
-- **Remember what matters.** The prompt asks for one short opening sentence as working memory on action turns. The final answer skips the “what I see” line so it fits a bubble and reads aloud quickly.
-- **Know when to stop.** [reliability.blood](src/reliability.blood) spots repeated actions, unchanged screens and cycles. It suggests another approach, then stops a stalled run. [claims.blood](src/claims.blood) checks what the model says it did. Its Unicode NFC and case-folding checks matched V8 in **3,656/3,656** cases.
-
-## Measured
-
-Stage 1 used stoop `b74bb2e` as the reference. “Looser” means Blood allowed something the reference would have questioned or refused, or asked where it would have refused. The [replay results](harness/replay_results.json) distinguish stricter decisions from identical ones.
-
-The [live smoke results](harness/smoke_results.json) cover DeepSeek streams with recorded screenshots and mock input. Times are per completed model reply, including the network. They don’t measure desktop latency.
-
-| Check | Stage 1 result |
-| --- | --- |
-| Native build | **987 KB**, `caps: [.Stdio]`, zero external dependencies |
-| Blood tests and lint | **277/277** passed, **0** lint findings |
-| Oracle replay | **823/823**: 813 identical, 10 stricter, **0 looser** |
-| Differential fuzzing, seed `20261230` | **800,000** sequences, 4,257,359 operations, **0 looser** |
-| Unicode claims vs V8 | **3,656/3,656** matched |
-| Hard Guard and mutation tests | **146/146** direct, **292/292** through the planner, **0** bypasses; **26/26** mutants caught |
-| Live streams | **25/25** passed, 48 completed replies, 4/4 abort recoveries, 0 protocol errors, 0 crashes |
-| Time to first token / total reply | First token: min 613 ms, **p50 920 ms**, p95 1,123 ms, max 1,196 ms. Total: p50 1,172 ms, p95 1,424 ms |
-| Prompt cache | **93.6 %** hit rate, 202,617 / 216,498 input tokens |
-| Independent read-only audits | **2/2** approved: code and security |
+1. The [unpacker](src/unpacker.blood) assembles streamed SSE and JSON fragments.
+   The [planner](src/planner.blood) maps screenshot coordinates to screen
+   pixels and checks each step with the [guard](src/guard.blood).
+2. The app requests any necessary approval before the first input and reports
+   the results in order. Streaming a reply does not trigger early input.
+3. The [loop](src/loop.blood) keeps two screenshots by default
+   (`max_pictures` ranges from 1 to 10). The opening sentence on action turns
+   serves as working memory. [Progress checks](src/reliability.blood) catch
+   repeated actions and stalled screens. [Claim checks](src/claims.blood)
+   look for premature reports of success.
 
 ## Tests
 
-Run from the root. The [Quickstart](#quickstart) runs the Blood checks in order and lists the optional harness prerequisites.
+With the native dependencies installed, build the core first using the
+[Quickstart](#quickstart). Provider tests require a current core with safe
+permissions. Run the following from the repository root.
 
-| Check | Command |
+```bash
+flock /tmp/bloody-stoop-build.lock bash -ec '
+  umask 022
+  blood check
+  blood build bloody_stoop_app.main -o target/bloody-stoop-app
+  blood build bloody_stoop_desktop.main -o target/bloody-stoop-desktop
+  blood test --show-output
+  blood lint
+  python3 packages/app/tests/host_socket.py -v
+'
+```
+
+### What has been verified
+
+| Scope | Recorded result and limits |
 | --- | --- |
-| Load | `flock /tmp/bloody-stoop-build.lock blood load .` |
-| Type and ownership checks | `flock /tmp/bloody-stoop-build.lock blood check` |
-| Unit and integration tests | `flock /tmp/bloody-stoop-build.lock blood test --show-output` |
-| Lint | `flock /tmp/bloody-stoop-build.lock blood lint` |
-| Native build | `mkdir -p target && flock /tmp/bloody-stoop-build.lock blood build bloody_stoop.main -o target/bloody-stoop` |
-| [Replay](harness/run_replay.mjs) | `flock /tmp/bloody-stoop-build.lock node harness/run_replay.mjs` |
-| [Fuzz](harness/fuzz.mjs) | `flock /tmp/bloody-stoop-build.lock node harness/fuzz.mjs --seqs 800000 --seed 20261230` |
-| [Live smoke](harness/smoke_live.mjs) | `flock /tmp/bloody-stoop-build.lock node harness/smoke_live.mjs` |
+| Workspace | A full run passed 744 tests and skipped 3 voice integrations. Lint exited successfully with advice. Later changes received targeted checks. |
+| Host | 17/17 [socket tests](packages/app/tests/host_socket.py) passed against a synthetic server. Separate isolated runs verified real app-to-daemon status and kill without a desktop session. |
+| Core vs [stoop](https://github.com/kingpinisroot/stoop) at `b74bb2e` | [823 replays](harness/replay_results.json) produced 813 identical and 10 stricter results. No looser decisions in 800,000 fuzz sequences across 4,257,359 operations. |
+| Earlier [DeepSeek streaming checks](harness/smoke_results.json) | 25/25 runs passed with recorded screenshots and mock input. These measured model replies through the core, leaving the live desktop path untested. |
 
-## Known limits
+<details>
+<summary><b>Repeat the optional core comparisons</b></summary>
 
-- Stage 1 has no desktop session, microphone, speech output or model connection. The browser demo simulates those parts.
-- The host supplies screen identities and step results. Stale IDs or incorrect confirmations can mislead the loop.
-- The optional harness assumes a specific checkout layout. Live timing and cache hits vary with the provider and workload.
+Use Node.js 24, `rustc` and a read-only stoop checkout at `b74bb2e`.
+Check local paths in [lib.mjs](harness/lib.mjs) and
+[oracle_guard.rs](harness/oracle_guard.rs) first. The runners overwrite
+their results.
+
+```bash
+flock /tmp/bloody-stoop-build.lock node harness/run_replay.mjs
+flock /tmp/bloody-stoop-build.lock node harness/fuzz.mjs --seqs 800000 --seed 20261230
+```
+
+The optional [live harness](harness/smoke_live.mjs) sends recorded screenshots
+to a configured provider and can incur charges.
+
+</details>
 
 ## Reference
 

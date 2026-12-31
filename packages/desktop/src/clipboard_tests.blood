@@ -55,19 +55,23 @@ test "clipboard_transfer_marks_mutter_copy_then_delivered" {
     let st = clipboard_state_new(true)
     st.offered_text = .Some([9u8, 9u8])
     // First transfer is Mutter's eager backup copy.
-    let first = clipboard_on_transfer(mut st, "text/plain", 1000u64)
+    let first = clipboard_transfer_payload(st,"text/plain")
     match first {
         .Some(b) => assert b.len() == 2u64,
         .None => assert false,
     }
+    clipboard_transfer_finished(mut st,true,true,1000)
     assert st.offer_mutter_copied
-    assert !st.non_copy_read_seen
+    assert !st.non_copy_read_seen && st.last_read_ms == 0
     // Second read is a real delivery.
-    let _ = clipboard_on_transfer(mut st, "TEXT", 1100u64)
+    assert clipboard_transfer_payload(st,"TEXT") is .Some(_)
+    clipboard_transfer_finished(mut st,false,true,1100)
     assert st.non_copy_read_seen
     assert st.last_read_ms == 1100u64
     // Non-text mime serves nothing while offering text.
-    assert (clipboard_on_transfer(mut st, "image/png", 1200u64)) is .None
+    assert clipboard_transfer_payload(st,"image/png") is .None
+    clipboard_transfer_finished(mut st,false,false,1200)
+    assert st.last_read_ms == 1100
 
     let outcome = clipboard_mark_paste_ended(mut st, 1300u64)
     assert outcome.delivered

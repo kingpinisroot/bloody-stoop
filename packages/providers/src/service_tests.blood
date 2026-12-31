@@ -45,6 +45,59 @@ test "adapter_maps_prepared_history_without_sending_image_ids" {
 }
 
 priv fn test_start(chat: Chat, task: str, home: str, full: bool) -> Run needs { std.sys.Process, std.sys.Fs, std.os.Libc } fails { ProviderError } {
+    let core_path = resolve_test_core_path("target/bloody-stoop")?
+    start_at(core_path,chat,task,home,full)?
+}
+
+pub fn test_start_at(core_path: str, chat: Chat, task: str, home: str, full: bool) -> Run needs { std.sys.Process, std.sys.Fs, std.os.Libc } fails { ProviderError } {
+    let resolved = resolve_test_core_path(core_path)?
+    start_at(resolved,chat,task,home,full)?
+}
+
+priv fn resolve_test_core_path(core_path: str) -> str needs { std.sys.Fs } fails { ProviderError } {
+    if core_path != "target/bloody-stoop" { return core_path.clone() }
     let cwd = std.sys.Fs.read_link("/proc/self/cwd") catch { _ => fail core_error() }
-    start_at("$cwd/target/bloody-stoop",chat,task,home,full)?
+    resolve_test_core_path_from(cwd,core_path)
+}
+
+priv fn resolve_test_core_path_from(cwd: str, core_path: str) -> str {
+    if core_path != "target/bloody-stoop" { return core_path.clone() }
+    if cwd.ends_with("/packages/app") {
+        let root = cwd[0..cwd.len()-13u64]
+        "$root/target/bloody-stoop"
+    } else {
+        "$cwd/target/bloody-stoop"
+    }
+}
+
+test "test_core_path_resolves_from_repo_root_and_app" {
+    assert resolve_test_core_path_from("/repo","target/bloody-stoop") == "/repo/target/bloody-stoop"
+    assert resolve_test_core_path_from("/repo/packages/app","target/bloody-stoop") == "/repo/target/bloody-stoop"
+}
+
+// Test-batch-only core-path adapter. This symbol is compiled only by
+// *_tests.blood batches and is absent from production provider builds.
+pub layer ModelBackend.LiveAt(core_path: str): ModelBackend needs { ModelProvider, std.sys.Process, std.sys.Fs, std.os.Libc } {
+    fn ready(chat: Chat) -> bool {
+        let .Ok(status) = try ModelProvider.describe(chat) else { return false }
+        status.consent_given && (status.provider == .Custom || status.key_set)
+    }
+    fn start_task(chat: Chat, task: str, home: str, full: bool) -> Run fails { ProviderError } {
+        ModelProvider.check(chat,false)?
+        test_start_at(core_path,chat,task,home,full)?
+    }
+    fn send_approval(chat: Chat, yes: bool) fails { ProviderError } {
+        if !yes { fail .ConsentRequired }
+        ModelProvider.check(chat,true)?
+    }
+    fn submit(mut run: Run, chat: Chat, turn: std.json.Value, move tools: Vec<std.json.Value>,
+        images: Map<str,str>, token: std.tasks.CancelToken) -> Outcome fails { ProviderError } {
+        let input = from_prepared(turn,move tools,images)?
+        ModelProvider.next(mut run,chat,input,token)?
+    }
+    fn cancel(token: std.tasks.CancelToken) { ModelProvider.cancel(token) }
+    fn kill(move run: Run, token: std.tasks.CancelToken) {
+        ModelProvider.cancel(token)
+        close(move run)
+    }
 }

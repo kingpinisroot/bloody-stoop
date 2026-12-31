@@ -6,8 +6,15 @@ namespace bloody_stoop_voice
 // --- Scripted voice test doubles ---
 
 priv layer ScriptVad: VadOracle {
-    fn probability(frame: [f32]) -> f32 {
-        if !frame.is_empty() && frame[0u64] >= 1.0 { 1.0 } else { 0.0 }
+    fn probability(frame: [f32], idx: u64) -> Result<VadJudgement, VadError> {
+        let p: f32 = if !frame.is_empty() && frame[0u64] >= 1.0 { 1.0 } else { 0.0 }
+        .Ok(VadJudgement { first_frame: idx.to_i64(), probs: [p] })
+    }
+    fn flush() -> Result<Option<VadJudgement>, VadError> {
+        .Ok(.None)
+    }
+    fn reset() -> Result<(), VadError> {
+        .Ok(())
     }
 }
 
@@ -251,8 +258,8 @@ test "piper_argv_and_player_argv" {
 
     // Verify sample rate reading from voice config JSON override (16000 vs default 22050)
     provide { std.sys.SystemFs } {
-        let dir = "/tmp/bloody-stoop-voice-rate-${std.perf.now_ns()}"
-        std.sys.Fs.make_dir_all(dir)?
+        // Secure private 0700 temp dir (unpredictable name); removed below.
+        let dir = std.test.TempDir.new_in("/tmp", "bst-voice-rate-")?.keep()
         let cfg16 = "$dir/v16.onnx.json"
         let cfg_empty = "$dir/empty.onnx.json"
         let b16 = std.bytes.Bytes.new()
@@ -313,8 +320,7 @@ priv layer FailingPiperRunner(fail_piper: bool, fail_first_player: bool, fail_al
 
 test "spd_say_fallback_chain" {
     provide { std.sys.SystemFs } {
-        let dir = "/tmp/bloody-stoop-speak-test-${std.perf.now_ns()}"
-        std.sys.Fs.make_dir_all(dir)?
+        let dir = std.test.TempDir.new_in("/tmp", "bst-speak-")?.keep()
         let bin = "$dir/piper"
         let onnx = "$dir/de_DE-kerstin-low.onnx"
         let json = "$dir/de_DE-kerstin-low.onnx.json"
@@ -419,8 +425,7 @@ test "piper_discovery_mouse_tool_rejected" {
 
     // Real probe test with temp executable scripts (valid piper vs mouse tool vs silent)
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
-        let dir = "/tmp/bloody-stoop-probe-${std.perf.now_ns()}"
-        std.sys.Fs.make_dir_all(dir)?
+        let dir = std.test.TempDir.new_in("/tmp", "bst-probe-")?.keep()
         let good = "$dir/good_piper"
         let mouse = "$dir/mouse_piper"
         let bad = "$dir/bad_piper"
@@ -516,7 +521,7 @@ priv layer StaticFetcher(status: u16, payload: Vec<u8>): ByteFetcher {
 
 test "symlink_readonly_refusal" {
     provide { std.sys.SystemFs, std.os.Libc } {
-        let root = "/tmp/bloody-stoop-symlink-test-${std.perf.now_ns()}"
+        let root = std.test.TempDir.new_in("/tmp", "bst-symlink-")?.keep()
         let models = "$root/models"
         std.sys.Fs.make_dir_all(models)?
 
@@ -622,7 +627,7 @@ test "symlink_readonly_refusal" {
 // =========================================================================
 test "atomic_download_publish" {
     provide { std.sys.SystemFs, std.os.Libc } {
-        let root = "/tmp/bloody-stoop-dl-test-${std.perf.now_ns()}"
+        let root = std.test.TempDir.new_in("/tmp", "bst-dl-")?.keep()
         let models = "$root/models"
         std.sys.Fs.make_dir_all(models)?
 
@@ -844,14 +849,16 @@ test "mic_argv_and_segmenter_and_local_stt_status" {
     }
     assert last_edge == .Some(.Noise)
 
-    // Local STT status reports Gate 8b honestly
+    // Local STT status (Gate 8b: engine exists, missing files stay honest)
     provide { std.sys.SystemFs, std.os.Libc } {
-        let missing_dir = "/tmp/bloody-stoop-empty-${std.perf.now_ns()}"
+        // Existing but empty private dir: every model reports not installed.
+        let missing_dir = std.test.TempDir.new_in("/tmp", "bst-empty-")?.keep()
         let statuses = inspect_all_local_models(missing_dir, false)
         assert statuses.len() == 4u64
         for i in 0u64..statuses.len() {
-            assert statuses[i].note.contains("Gate 8b")
+            assert statuses[i].note == "not installed"
         }
+        let _ = try std.sys.Fs.remove_tree(missing_dir)
     }
 }
 
@@ -861,8 +868,7 @@ test "mic_argv_and_segmenter_and_local_stt_status" {
 
 test "r1_f1a_piper_tts_in_path_is_probed_and_mouse_tool_rejected" {
     provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess } {
-        let dir = "/tmp/bloody-stoop-r1-f1a-${std.perf.now_ns()}"
-        std.sys.Fs.make_dir_all(dir)?
+        let dir = std.test.TempDir.new_in("/tmp", "bst-r1-f1a-")?.keep()
         let fake_piper_tts = "$dir/piper-tts"
         let b = std.bytes.Bytes.new()
         b.push_str("#!/usr/bin/env python3\nfrom gi.repository import Gtk\nprint('--model --config --output_raw')\n")
@@ -884,8 +890,7 @@ test "r1_f1a_piper_tts_in_path_is_probed_and_mouse_tool_rejected" {
 
 test "r1_f1b_unreadable_0111_binary_fails_closed" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
-        let dir = "/tmp/bloody-stoop-r1-f1b-${std.perf.now_ns()}"
-        std.sys.Fs.make_dir_all(dir)?
+        let dir = std.test.TempDir.new_in("/tmp", "bst-r1-f1b-")?.keep()
         let exec_only = "$dir/piper_exec_only"
         let b = std.bytes.Bytes.new()
         b.push_str("#!/usr/bin/env python3\nfrom gi.repository import Gtk\nprint('--model --config --output_raw')\n")
@@ -912,7 +917,7 @@ test "r1_f1b_unreadable_0111_binary_fails_closed" {
 
 test "r1_f2_existing_0755_dir_tightened_to_0700" {
     provide { std.sys.SystemFs, std.os.Libc } {
-        let root = "/tmp/bloody-stoop-r1-f2-${std.perf.now_ns()}"
+        let root = std.test.TempDir.new_in("/tmp", "bst-r1-f2-")?.keep()
         let dir = "$root/models"
         std.sys.Fs.make_dir_all(dir)?
         let pre_dfd = std.os.DirFd.open_dir_nofollow(dir)?
@@ -1021,8 +1026,7 @@ test "r1_f5_is_loopback_url_rejects_userinfo_and_backslash_tricks" {
 
 test "r2_piper_padded_past_4096_and_split_boundary_rejected" {
     provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.SystemProcess } {
-        let dir = "/tmp/bloody-stoop-r2-piper-${std.perf.now_ns()}"
-        std.sys.Fs.make_dir_all(dir)?
+        let dir = std.test.TempDir.new_in("/tmp", "bst-r2-piper-")?.keep()
         let marker = "$dir/ran.marker"
 
         // 1. Padded past 4096 bytes with 5000 'A' bytes before gi.repository
@@ -1127,4 +1131,1451 @@ test "r2_stt_errors_omit_untrusted_body_completely" {
         .Err(e) => assert e.message() == "Speech service: HTTP 429, rate limited",
         .Ok(_) => assert false,
     }
+}
+
+// --- Gate 8b: local transcribe-cpp CPU backend (Transcriber.Local / VadOracle.SileroLive) ---
+// Real-model tests resolve through the read-only stoop fallback on this
+// host and load models read-only. If no model resolves, the test asserts
+// the clean not-found error instead of silently passing inference.
+
+priv fn consume_stt_handles(move h: LocalSttHandles) {
+    let LocalSttHandles { model_h: _, session_h: _ } = move h
+}
+priv fn consume_vad_handles(move h: VadHandles) {
+    let VadHandles { model_h: _, vad_h: _ } = move h
+}
+
+priv fn synth_pcm_8b(n: u64, tone_from: u64, amp: f32) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for i in 0u64..n {
+        if i >= tone_from {
+            out.push(amp)
+        } else {
+            out.push(0.0f32)
+        }
+    }
+    out
+}
+
+test "local_validate_pcm_rejects_bad_audio" {
+    assert validate_pcm([]) == .Err(.EmptyAudio)
+    let with_nan: Vec<f32> = [0.0f32, std.f64.NAN.to_f32(), 0.1f32]
+    assert validate_pcm(with_nan.view_of()) == .Err(.NonFiniteAudio { index: 1u64 })
+    let with_inf: Vec<f32> = [0.0f32, 0.1f32, std.f64.INFINITY.to_f32()]
+    assert validate_pcm(with_inf.view_of()) == .Err(.NonFiniteAudio { index: 2u64 })
+    let silence: Vec<f32> = [0.0f32, 0.0f32, -0.0f32]
+    assert validate_pcm(silence.view_of()) == .Ok(3u64)
+}
+
+test "local_validate_path_status_and_clamp" {
+    assert !validate_model_path("")
+    assert !validate_model_path("   ")
+    assert validate_model_path("/some/dir/model.gguf")
+    assert error_for_status(NATIVE_STATUS_BUSY) == .Busy
+    assert error_for_status(NATIVE_STATUS_BAD_ARG) == .NativeFailed { status: NATIVE_STATUS_BAD_ARG }
+    assert error_for_status(3) == .NativeFailed { status: 3 }
+    assert error_for_status(1) == .NativeFailed { status: 1 }
+    assert clamp_probability(0.5f32) == 0.5f32
+    assert clamp_probability(-1.0f32) == 0.0f32
+    assert clamp_probability(2.0f32) == 1.0f32
+    assert clamp_probability(std.f64.NAN.to_f32()) == 0.0f32
+    assert clamp_probability(std.f64.INFINITY.to_f32()) == 0.0f32
+    assert language_code(.Auto) == 0
+    assert language_code(.De) == 1
+    assert language_code(.En) == 2
+    // Error messages are static text plus the numeric status only:
+    // no model path or audio content can leak through them.
+    let msg = LocalSttError.LoadFailed { status: 3 }.message()
+    assert msg == "local STT: model load failed (status 3)"
+    assert !msg.contains("/")
+    assert !msg.contains(".gguf")
+}
+
+test "local_open_missing_model_fails_clean" {
+    provide { TranscribeNative, std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc } {
+        match TranscribeNative.init_backends() {
+            0 => {},
+            _ => assert false,
+        }
+        assert native_transcribe_version() == .Ok("0.6.0")
+        // ABI self-check: known struct ids report sizes, unknown id is 0.
+        assert native_abi_struct_size(0) > 0u64
+        assert native_abi_struct_size(2) > 0u64
+        assert native_abi_struct_size(24) > 0u64
+        assert native_abi_struct_size(999) == 0u64
+        let outcome: u64 = match try {
+            let e = open_local_stt_pin("/nonexistent-dir-8b", "parakeet")?
+            LocalStt.close(move e)
+            0u64
+        } {
+            .Ok(_) => 0u64,
+            .Err(.NotInstalled) => 1u64
+            .Err(_) => 2u64,
+        }
+        assert outcome == 1u64
+        let outcome: u64 = match try {
+            let e = open_silero_vad_pin("/nonexistent-dir-8b", "vad")?
+            SileroVad.close(move e)
+            0u64
+        } {
+            .Ok(_) => 0u64,
+            .Err(.NotInstalled) => 1u64
+            .Err(_) => 2u64,
+        }
+        assert outcome == 1u64
+        let outcome: u64 = match try {
+            let e = open_local_stt_pin("", "parakeet")?
+            LocalStt.close(move e)
+            0u64
+        } {
+            .Ok(_) => 0u64,
+            .Err(.InvalidPath) => 1u64
+            .Err(_) => 2u64,
+        }
+        assert outcome == 1u64
+        let outcome: u64 = match try {
+            let e = open_local_stt_pin("   ", "parakeet")?
+            LocalStt.close(move e)
+            0u64
+        } {
+            .Ok(_) => 0u64,
+            .Err(.InvalidPath) => 1u64
+            .Err(_) => 2u64,
+        }
+        assert outcome == 1u64
+    }
+}
+
+test "local_closed_engine_errors_and_reentrancy_guard" {
+    provide { TranscribeNative } {
+        let pcm = synth_pcm_8b(512u64, 512u64, 0.0f32)
+        let stt = LocalStt.new_closed()
+        assert stt.is_closed()
+        match stt.transcribe(pcm.view_of(), .Auto) {
+            .Err(.Closed) => {},
+            _ => assert false,
+        }
+        // Consuming close: a second close of the same binding is a
+        // compile-time linear error, so double-free cannot be written.
+        LocalStt.close(move stt)
+        let vad = SileroVad.new_closed()
+        assert vad.is_closed()
+        match vad.probability_indexed(pcm.view_of(), 0u64) {
+            .Err(.Closed) => {},
+            _ => assert false,
+        }
+        match vad.reset() {
+            .Err(.Closed) => {},
+            _ => assert false,
+        }
+        SileroVad.close(move vad)
+        // Re-entrancy guard: a busy owner refuses nested compute in
+        // Blood, before any FFI call (fake handles never reach native).
+        let busy_stt = LocalStt { model_h: 111u64, session_h: 222u64, busy: true, closed: false }
+        match busy_stt.transcribe(pcm.view_of(), .Auto) {
+            .Err(.Busy) => {},
+            _ => assert false,
+        }
+        assert busy_stt.is_busy()
+        LocalStt.close(move busy_stt)
+        let busy_vad = SileroVad { model_h: 111u64, vad_h: 222u64, busy: true, closed: false }
+        match busy_vad.probability_indexed(pcm.view_of(), 0u64) {
+            .Err(.Busy) => {},
+            _ => assert false,
+        }
+        SileroVad.close(move busy_vad)
+        // Zero-handle layer views fail cleanly, never as fake inference:
+        let no_stt = LocalSttHandles { model_h: 0u64, session_h: 0u64 }
+        match transcribe_with_handles(no_stt, pcm.view_of(), .Auto) {
+            .Err(.Closed) => {},
+            _ => assert false,
+        }
+        let no_vad = VadHandles { model_h: 0u64, vad_h: 0u64 }
+        match silero_judgement_with_handles(no_vad, pcm.view_of()) {
+            .Err(.Closed) => {},
+            _ => assert false,
+        }
+        consume_stt_handles(move no_stt)
+        consume_vad_handles(move no_vad)
+    }
+}
+
+test "local_resolve_missing_pin_not_found" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc } {
+        let resolved = resolve_local_model_path("/definitely/missing-8b", "no-such-file-8b.gguf")
+        assert resolved is .None
+        provide { TranscribeNative } {
+            let outcome: u64 = match try {
+                let e = open_local_stt_pin("/definitely/missing-8b", "parakeet")?
+                LocalStt.close(move e)
+                0u64
+            } {
+                .Ok(_) => 0u64,
+                .Err(.NotInstalled) => 1u64
+                .Err(_) => 2u64,
+            }
+            assert outcome == 1u64
+            let outcome: u64 = match try {
+                let e = open_silero_vad_pin("/definitely/missing-8b", "vad")?
+                SileroVad.close(move e)
+                0u64
+            } {
+                .Ok(_) => 0u64,
+                .Err(.NotInstalled) => 1u64
+                .Err(_) => 2u64,
+            }
+            assert outcome == 1u64
+        }
+    }
+}
+
+test "local_layers_zero_handles_fail_visibly" {
+    // Always-on: zero-handle layers fail honestly and visibly.
+    // Transcriber fails with TranscribeError; VadOracle returns
+    // VadError.Failed - NEVER a silent energy substitute.
+    provide { TranscribeNative } {
+        let zero_stt = LocalSttHandles { model_h: 0u64, session_h: 0u64 }
+        let zero_vad = VadHandles { model_h: 0u64, vad_h: 0u64 }
+        provide { Transcriber.Local(zero_stt), VadOracle.SileroLive(zero_vad) } {
+            assert Transcriber.glance_ms() == 120u64
+            let frame = synth_pcm_8b(512u64, 0u64, 0.05f32)
+            let code: u64 = match VadOracle.probability(frame.view_of(), 0u64) {
+                .Err(.Failed { .. }) => 1u64,
+                _ => 0u64,
+            }
+            assert code == 1u64
+            match try Transcriber.transcribe(frame.view_of(), .Auto) {
+                .Err(TranscribeError { message }) => {
+                    assert !message.is_empty()
+                    assert !message.contains("/")
+                },
+                .Ok(_) => assert false,
+            }
+        }
+        consume_stt_handles(move zero_stt)
+        consume_vad_handles(move zero_vad)
+    }
+}
+
+test "local_engine_vad_failure_is_counted" {
+    // A broken probability source must surface in the engine counter,
+    // not as silent speech or silence.
+    let zero_vad = VadHandles { model_h: 0u64, vad_h: 0u64 }
+    provide { TranscribeNative } {
+        let script: Vec<str> = ["hello"]
+        provide { ScriptTranscriber(script), VadOracle.SileroLive(zero_vad) } {
+            let e = VoiceEngine.new(.No, .Auto, true)
+            let audio = synth_pcm_8b(512u64 * 10u64, 0u64, 0.05f32)
+            e.push_audio(audio.view_of())
+            assert e.vad_failures() > 0u64
+        }
+        consume_vad_handles(move zero_vad)
+    }
+}
+
+test "local_stale_handles_fail_clean_gc" {
+    // Generation-tagged registry ids: bogus/stale handles are clean
+    // errors, never native crashes. No model needed.
+    provide { TranscribeNative } {
+        let bogus_stt = LocalSttHandles { model_h: 999001u64, session_h: 999002u64 }
+        let pcm = synth_pcm_8b(512u64, 0u64, 0.05f32)
+        let code1: u64 = match transcribe_with_handles(bogus_stt, pcm.view_of(), .Auto) {
+            .Err(.NativeFailed { status: NATIVE_STATUS_BAD_ARG }) => 1u64,
+            _ => 0u64,
+        }
+        assert code1 == 1u64
+        let bogus_vad = VadHandles { model_h: 999001u64, vad_h: 999003u64 }
+        let code2: u64 = match silero_judgement_with_handles(bogus_vad, pcm.view_of()) {
+            .Err(.NativeFailed { status: NATIVE_STATUS_BAD_ARG }) => 1u64,
+            _ => 0u64,
+        }
+        assert code2 == 1u64
+        consume_stt_handles(move bogus_stt)
+        consume_vad_handles(move bogus_vad)
+    }
+}
+
+test "local_readiness_probe_truthful_gc" {
+    provide { TranscribeNative } {
+        assert local_engine_ready()
+        assert local_engine_status_text() == "local engine ready (transcribe-cpp 0.6.0, CPU)"
+        assert native_abi_struct_size(-1) == 0u64
+        assert native_abi_struct_size(34) == 0u64
+    }
+}
+
+// --- Explicit integration tests (Gate 8b fix-loop #7) ---
+// Real-model runs are OPT-IN ONLY: BLOODY_STOOP_TEST_INTEGRATION=1 plus
+// BLOODY_STOOP_TEST_MODELS_DIR=<explicit dir>. With the gate off the
+// test SKIPS via std.test.skip (counted skipped, never passed); with
+// the gate on but no usable dir/model it FAILS. No disabled branch can
+// produce a green count. A
+// verified Parakeet open hashes 740 MB twice (original + private copy)
+// and copies it, so run these singly with an extended harness timeout
+// (e.g. --timeout='bloody_stoop_voice.integration_parakeet_verified_transcribe=180')
+// on loaded machines; the default 30 s case limit can time out.
+
+priv fn integration_is_on() -> bool needs { std.sys.Env } {
+    match try std.sys.Env.var_strict("BLOODY_STOOP_TEST_INTEGRATION") {
+        .Ok(.Some(v)) => v == "1",
+        _ => false,
+    }
+}
+
+priv fn integration_models_dir() -> Option<str> needs { std.sys.Env } {
+    match try std.sys.Env.var_strict("BLOODY_STOOP_TEST_MODELS_DIR") {
+        .Ok(.Some(v)) => {
+            if v.is_empty() {
+                .None
+            } else {
+                validate_abs_path(v)
+            }
+        },
+        _ => .None,
+    }
+}
+
+test "integration_parakeet_verified_transcribe" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc } {
+        if !integration_is_on() {
+            std.test.skip("integration disabled: set BLOODY_STOOP_TEST_INTEGRATION=1 and BLOODY_STOOP_TEST_MODELS_DIR=<explicit models dir>")
+        }
+        let dir = match integration_models_dir() {
+            .Some(d) => move d,
+            .None => {
+                assert false
+                ""
+            },
+        }
+                                provide { TranscribeNative } {
+                let engine = try { open_local_stt_pin(dir.clone(), "parakeet") ? } catch {
+                    _ => {
+                        dbg("gate8b integration: verified open failed")
+                        assert false
+                        LocalStt.new_closed()
+                    },
+                }
+                assert !engine.is_closed()
+                let pcm = synth_pcm_8b(32000u64, 16000u64, 0.1f32)
+                match engine.transcribe(pcm.view_of(), .Auto) {
+                    .Ok(txt) => dbg("gate8b integration: parakeet ok text_len=${txt.len()}"),
+                    .Err(_) => assert false,
+                }
+                assert !engine.is_busy()
+                match engine.transcribe([], .Auto) {
+                    .Err(.EmptyAudio) => {},
+                    _ => assert false,
+                }
+                LocalStt.close(move engine)
+            }
+
+    }
+}
+
+test "integration_silero_verified_and_wrong_role" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc } {
+        if !integration_is_on() {
+            std.test.skip("integration disabled: set BLOODY_STOOP_TEST_INTEGRATION=1 and BLOODY_STOOP_TEST_MODELS_DIR=<explicit models dir>")
+        }
+        let dir = match integration_models_dir() {
+            .Some(d) => move d,
+            .None => {
+                assert false
+                ""
+            },
+        }
+                                provide { TranscribeNative } {
+                let vad = try { open_silero_vad_pin(dir.clone(), "vad") ? } catch {
+                    _ => {
+                        dbg("gate8b integration: silero open failed")
+                        assert false
+                        SileroVad.new_closed()
+                    },
+                }
+                let frame = synth_pcm_8b(512u64, 0u64, 0.05f32)
+                let expected: u64 = 0u64
+                for feed_idx in 0u64..10u64 {
+                    match vad.probability_indexed(frame.view_of(), feed_idx) {
+                        .Ok(j) => {
+                            assert j.first_frame == expected.to_i64()
+                            assert !j.probs.is_empty()
+                            for pr in j.probs {
+                                assert pr >= 0.0f32 && pr <= 1.0f32
+                            }
+                            expected += j.probs.len()
+                            assert expected <= feed_idx + 1u64
+                        },
+                        .Err(.NoProbabilityYet) => {},
+                        .Err(_) => assert false,
+                    }
+                }
+                assert expected >= 1u64
+                match vad.flush() {
+                    .Ok(.Some(j)) => {
+                        assert j.first_frame == expected.to_i64()
+                        for pr in j.probs {
+                            assert pr >= 0.0f32 && pr <= 1.0f32
+                        }
+                        expected += j.probs.len()
+                    },
+                    .Ok(.None) => {},
+                    .Err(_) => assert false,
+                }
+                assert expected == 10u64
+                dbg("gate8b integration: silero judged frames=$expected")
+                // A successful flush starts a new stream at frame zero.
+                match vad.probability_indexed(frame.view_of(), 0u64) {
+                    .Ok(j) => assert j.first_frame == 0i64,
+                    .Err(.NoProbabilityYet) => {},
+                    .Err(_) => assert false,
+                }
+                assert vad.reset() == .Ok(())
+                // Advance the underlying stream while leaving the owner's
+                // index at zero. Its next feed consumes PCM before detecting
+                // the returned batch gap and must stop until reset.
+                let handles = vad.handles()
+                for _i in 0u64..10u64 {
+                    match silero_judgement_with_handles(handles, frame.view_of()) {
+                        .Ok(_) => {},
+                        .Err(.NoProbabilityYet) => {},
+                        .Err(_) => assert false,
+                    }
+                }
+                consume_vad_handles(move handles)
+                match vad.probability_indexed(frame.view_of(), 0u64) {
+                    .Err(.NativeFailed { status }) => assert status == NATIVE_STATUS_PROTOCOL,
+                    _ => assert false,
+                }
+                match vad.probability_indexed(frame.view_of(), 0u64) {
+                    .Err(err) => assert err.message() == "local STT: VAD reset required",
+                    .Ok(_) => assert false,
+                }
+                assert vad.reset() == .Ok(())
+                match vad.probability_indexed(frame.view_of(), 0u64) {
+                    .Ok(j) => assert j.first_frame == 0i64,
+                    .Err(.NoProbabilityYet) => {},
+                    .Err(_) => assert false,
+                }
+                SileroVad.close(move vad)
+                // Wrong role is refused by the compiled catalog
+                // BEFORE any load (loader counter unchanged) -
+                // stronger than the old session-init role error.
+                let loads_before_role = native_load_count()
+                let wrong_role: u64 = match try {
+                    let e = open_local_stt_pin(dir.clone(), "vad")?
+                    LocalStt.close(move e)
+                    0u64
+                } {
+                    .Ok(_) => 0u64,
+                    .Err(.WrongRole) => 1u64
+                    .Err(_) => 0u64,
+                }
+                assert wrong_role == 1u64
+                assert native_load_count() == loads_before_role
+            }
+
+    }
+}
+
+test "integration_layers_drive_voice_engine" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.os.Libc } {
+        if !integration_is_on() {
+            std.test.skip("integration disabled: set BLOODY_STOOP_TEST_INTEGRATION=1 and BLOODY_STOOP_TEST_MODELS_DIR=<explicit models dir>")
+        }
+        let dir = match integration_models_dir() {
+            .Some(d) => move d,
+            .None => {
+                assert false
+                ""
+            },
+        }
+                                provide { TranscribeNative } {
+                let stt = try { open_local_stt_pin(dir.clone(), "parakeet") ? } catch {
+                    _ => {
+                        assert false
+                        LocalStt.new_closed()
+                    },
+                }
+                let vad = try { open_silero_vad_pin(dir.clone(), "vad") ? } catch {
+                    _ => {
+                        assert false
+                        SileroVad.new_closed()
+                    },
+                }
+                let stt_h = stt.handles()
+                let vad_h = vad.handles()
+                provide { Transcriber.Local(stt_h), VadOracle.SileroLive(vad_h) } {
+                    assert Transcriber.glance_ms() == STT_GLANCE_LOCAL_MS
+                    let e = VoiceEngine.new(.No, .Auto, true)
+                    let audio = synth_pcm_8b(512u64 * 40u64, 512u64 * 5u64, 0.05f32)
+                    e.push_audio(audio.view_of())
+                    e.flush_audio()
+                    assert !e.vad_broken()
+                    assert e.vad_lag_frames() == 0u64
+                    e.glance()
+                    let _evs = e.take_events()
+                    match try Transcriber.transcribe(audio.view_of(), .Auto) {
+                        .Ok(_) => dbg("gate8b integration: engine layers real run ok"),
+                        .Err(_) => assert false,
+                    }
+                }
+                consume_stt_handles(move stt_h)
+                consume_vad_handles(move vad_h)
+                SileroVad.close(move vad)
+                LocalStt.close(move stt)
+            }
+
+    }
+}
+
+// --- Gate 8b Fix-Loop (Mistral) red tests: added BEFORE the fixes above ---
+// They must fail against the pre-fix code and pass after it.
+
+// Exclusive creation (O_CREAT|O_EXCL, mode 0600): a pre-planted
+// symlink or file at the temp path is refused, never followed or
+// truncated. The fd stays open for the writes and is closed after.
+priv fn write_zeros_file_8b(path: str, total: u64) -> bool needs { std.sys.Fs } {
+    let f = match try std.sys.Fs.open_mode_os(
+        std.path.OsPath.from_str(path.clone()), .ReadWriteCreateNew, 384u32
+    ) {
+        .Ok(f) => f,
+        .Err(_) => return false,
+    }
+    let chunk: Vec<u8> = []
+    for _i in 0u64..65536u64 {
+        chunk.push(0u8)
+    }
+    let left = total
+    let offset: u64 = 0u64
+    while left > 0u64 {
+        let n = if left > 65536u64 { 65536u64 } else { left }
+        match try std.sys.Fs.write_at(f, offset, chunk.view_of()[0..n]) {
+            .Ok(_) => {
+                offset += n
+                left -= n
+            },
+            .Err(_) => {
+                std.sys.Fs.close_quiet(move f)
+                return false
+            },
+        }
+    }
+    std.sys.Fs.close_quiet(move f)
+    true
+}
+
+test "fix8b_open_pin_rejects_unverified_model_gc" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc } {
+        let dir = std.test.TempDir.new_in("/tmp", "bst-8b-unverified-")?.keep()
+        let pin = vad_model_pin()
+        let path = "$dir/${pin.file}"
+        // Right size, wrong hash (all zeros): must be rejected by the
+        // verified-loading gate BEFORE any native load is attempted.
+        // Pre-fix behaviour: native GGUF rejection (status 4).
+        assert write_zeros_file_8b(path.clone(), pin.bytes)
+        provide { TranscribeNative } {
+            let loads_before = native_load_count()
+            let outcome: u64 = match try {
+                let v = open_silero_vad_pin(dir.clone(), "vad")?
+                SileroVad.close(move v)
+                0u64
+            } {
+                .Ok(_) => 0u64,
+                .Err(.VadLoadFailed { status: 4 }) => 2u64
+                .Err(.HashMismatch) => 1u64
+                .Err(_) => 2u64,
+            }
+            assert outcome == 1u64
+            assert native_load_count() == loads_before
+        }
+        // Wrong size (same catalog file, truncated): gated before load.
+        // The exclusive temp writer refuses to overwrite, so the
+        // first zeros file is removed before recreating it smaller.
+        let _ = try std.sys.Fs.remove_tree(path.clone())
+        assert write_zeros_file_8b(path.clone(), 1024u64)
+        provide { TranscribeNative } {
+            let loads_before2 = native_load_count()
+            let outcome: u64 = match try {
+                let v = open_silero_vad_pin(dir.clone(), "vad")?
+                SileroVad.close(move v)
+                0u64
+            } {
+                .Ok(_) => 0u64,
+                .Err(.VadLoadFailed { status: 4 }) => 2u64
+                .Err(.SizeMismatch) => 1u64
+                .Err(_) => 2u64,
+            }
+            assert outcome == 1u64
+            assert native_load_count() == loads_before2
+        }
+        let _ = try std.sys.Fs.remove_tree(dir)
+    }
+}
+
+test "fix8b_inspect_note_does_not_claim_engine_gc" {
+    provide { std.sys.SystemFs, std.os.Libc } {
+        let dir = std.test.TempDir.new_in("/tmp", "bst-8b-note-")?.keep()
+        let pin = vad_model_pin()
+        let path = "$dir/${pin.file}"
+        assert write_zeros_file_8b(path.clone(), pin.bytes)
+        let st = inspect_local_model(dir.clone(), pin.clone(), false)
+        // Presence/size alone must never claim the native engine works.
+        assert st.note == "present"
+        let _ = try std.sys.Fs.remove_tree(dir)
+    }
+}
+
+test "fix8b_vad_frame_size_enforced_gc" {
+    provide { TranscribeNative } {
+        let vad = SileroVad.new_closed()
+        let short = synth_pcm_8b(256u64, 0u64, 0.05f32)
+        let code1: u64 = match vad.probability_indexed(short.view_of(), 0u64) {
+            .Err(.WrongFrameSize { len: 256u64 }) => 1u64,
+            _ => 0u64,
+        }
+        assert code1 == 1u64
+        let long_frame = synth_pcm_8b(1024u64, 0u64, 0.05f32)
+        let code2: u64 = match vad.probability_indexed(long_frame.view_of(), 0u64) {
+            .Err(.WrongFrameSize { len: 1024u64 }) => 1u64,
+            _ => 0u64,
+        }
+        assert code2 == 1u64
+        SileroVad.close(move vad)
+    }
+}
+
+test "fix8b_silero_live_error_visible_gc" {
+    provide { TranscribeNative } {
+        let zero_vad = VadHandles { model_h: 0u64, vad_h: 0u64 }
+        provide { VadOracle.SileroLive(zero_vad) } {
+            let frame = synth_pcm_8b(512u64, 0u64, 0.05f32)
+            let code: u64 = match VadOracle.probability(frame.view_of(), 0u64) {
+                .Err(.Failed { .. }) => 1u64,
+                _ => 0u64,
+            }
+            assert code == 1u64
+        }
+        consume_vad_handles(move zero_vad)
+    }
+}
+
+test "fix8b_invalid_threads_rejected_gc" {
+    provide { TranscribeNative, std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc } {
+        let outcome: u64 = match try {
+            let e = open_local_stt_pin("/nonexistent-dir-8b", "parakeet", -1)?
+            LocalStt.close(move e)
+            0u64
+        } {
+            .Ok(_) => 0u64,
+            .Err(.InvalidThreads) => 1u64
+            .Err(_) => 2u64,
+        }
+        assert outcome == 1u64
+    }
+}
+
+// --- Gate 8b fix-loop round 2 red tests (added before fixes) ---
+
+priv layer FailingVad8b: VadOracle {
+    fn probability(_frame: [f32], _idx: u64) -> Result<VadJudgement, VadError> {
+        .Err(.Failed { detail: "synthetic vad failure" })
+    }
+    fn flush() -> Result<Option<VadJudgement>, VadError> {
+        .Ok(.None)
+    }
+    fn reset() -> Result<(), VadError> {
+        .Ok(())
+    }
+}
+
+priv layer NanVad8b: VadOracle {
+    fn probability(_frame: [f32], idx: u64) -> Result<VadJudgement, VadError> {
+        .Ok(VadJudgement { first_frame: idx.to_i64(), probs: [std.f64.NAN.to_f32()] })
+    }
+    fn flush() -> Result<Option<VadJudgement>, VadError> {
+        .Ok(.None)
+    }
+    fn reset() -> Result<(), VadError> {
+        .Ok(())
+    }
+}
+
+test "fix2_engine_vad_failure_event_and_stop" {
+    let script: Vec<str> = ["hello"]
+    provide { ScriptTranscriber(script), FailingVad8b } {
+        let e = VoiceEngine.new(.Agent, .Auto, true)
+        let audio = synth_pcm_8b(512u64 * 10u64, 0u64, 0.05f32)
+        e.push_audio(audio.view_of())
+        let evs = e.take_events()
+        let saw_failed: u64 = 0u64
+        for ev in evs {
+            match ev {
+                .Failed(_) => saw_failed += 1u64,
+                _ => {},
+            }
+        }
+        assert saw_failed == 1u64
+        assert e.vad_failures() >= 1u64
+        let fails_before = e.vad_failures()
+        e.push_audio(audio.view_of())
+        let _evs2 = e.take_events()
+        assert e.vad_failures() == fails_before
+        assert e.vad_broken()
+        let rc_ok = e.reset_vad()
+        let rc_code: u64 = match rc_ok {
+            .Ok(()) => 1u64,
+            .Err(_) => 0u64,
+        }
+        assert rc_code == 1u64
+        assert !e.vad_broken()
+        assert e.vad_failures() == 0u64
+        e.push_audio(audio.view_of())
+        let evs3 = e.take_events()
+        let saw_failed2: u64 = 0u64
+        for ev in evs3 {
+            match ev {
+                .Failed(_) => saw_failed2 += 1u64,
+                _ => {},
+            }
+        }
+        assert saw_failed2 == 1u64
+    }
+}
+
+test "fix2_engine_nan_prob_is_failure" {
+    let script: Vec<str> = ["hello"]
+    provide { ScriptTranscriber(script), NanVad8b } {
+        let e = VoiceEngine.new(.Agent, .Auto, true)
+        let audio = synth_pcm_8b(512u64 * 10u64, 0u64, 0.05f32)
+        e.push_audio(audio.view_of())
+        let evs = e.take_events()
+        let saw_failed: u64 = 0u64
+        for ev in evs {
+            match ev {
+                .Failed(_) => saw_failed += 1u64,
+                _ => {},
+            }
+        }
+        assert saw_failed == 1u64
+        assert e.vad_failures() >= 1u64
+    }
+}
+
+test "fix2_pin_openers_use_catalog_ids_gc" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, TranscribeNative } {
+        let outcome: u64 = match try {
+            let v = open_silero_vad_pin("/definitely/missing-8b", "vad")?
+            SileroVad.close(move v)
+            0u64
+        } {
+            .Ok(_) => 0u64,
+            .Err(.NotInstalled) => 1u64
+            .Err(_) => 2u64,
+        }
+        assert outcome == 1u64
+        let outcome2: u64 = match try {
+            let e = open_local_stt_pin("/definitely/missing-8b", "no-such-model")?
+            LocalStt.close(move e)
+            0u64
+        } {
+            .Ok(_) => 0u64,
+            .Err(.UnknownModelId) => 1u64
+            .Err(_) => 2u64,
+        }
+        assert outcome2 == 1u64
+        let outcome3: u64 = match try {
+            let e = open_local_stt_pin("/definitely/missing-8b", "vad")?
+            LocalStt.close(move e)
+            0u64
+        } {
+            .Ok(_) => 0u64,
+            .Err(.WrongRole) => 1u64
+            .Err(_) => 2u64,
+        }
+        assert outcome3 == 1u64
+    }
+}
+
+test "fix2_loader_counter_gc" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, TranscribeNative } {
+        let before = native_load_count()
+        let outcome: u64 = match try {
+            let v = open_silero_vad_pin("/definitely/missing-8b", "vad")?
+            SileroVad.close(move v)
+            0u64
+        } {
+            .Ok(_) => 0u64,
+            .Err(.NotInstalled) => 1u64
+            .Err(_) => 2u64,
+        }
+        assert outcome == 1u64
+        assert native_load_count() == before
+    }
+}
+
+test "fix2_configured_silero_open_gc" {
+    provide { TranscribeNative, std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc } {
+        let cfg = SileroVadConfig { models_dir: "/definitely/missing-8b", model_id: "vad" }
+        let outcome: u64 = match try {
+            let v = open_silero_vad_configured(cfg)?
+            SileroVad.close(move v)
+            0u64
+        } {
+            .Ok(_) => 0u64,
+            .Err(.NotInstalled) => 1u64
+            .Err(_) => 2u64,
+        }
+        assert outcome == 1u64
+    }
+}
+
+// --- Gate 8b fix-loop round 3 red tests (added before fixes) ---
+
+priv layer FlakyVad8b: VadOracle {
+    fn probability(frame: [f32], idx: u64) -> Result<VadJudgement, VadError> {
+        if !frame.is_empty() && frame[0u64] >= 1.0 {
+            .Ok(VadJudgement { first_frame: idx.to_i64(), probs: [1.0] })
+        } else {
+            .Err(.Failed { detail: "synthetic mid-stream vad failure" })
+        }
+    }
+    fn flush() -> Result<Option<VadJudgement>, VadError> {
+        .Ok(.None)
+    }
+    fn reset() -> Result<(), VadError> {
+        .Ok(())
+    }
+}
+
+priv layer ResetFailVad8b: VadOracle {
+    fn probability(_frame: [f32], _idx: u64) -> Result<VadJudgement, VadError> {
+        .Err(.Failed { detail: "synthetic vad failure" })
+    }
+    fn flush() -> Result<Option<VadJudgement>, VadError> {
+        .Ok(.None)
+    }
+    fn reset() -> Result<(), VadError> {
+        .Err(.Failed { detail: "synthetic vad reset failure" })
+    }
+}
+
+test "fix3_engine_failure_stops_buffer_gc" {
+    let script: Vec<str> = ["hello"]
+    provide { ScriptTranscriber(script), FlakyVad8b } {
+        let e = VoiceEngine.new(.Agent, .Auto, true)
+        // 5 loud frames (speech starts), then 40 failing frames: the
+        // failure must STOP the batch - no silence frames may reach
+        // the segmenter (they would fabricate an Ended).
+        let audio = synth_pcm_8b(512u64 * 45u64, 512u64 * 40u64, 1.0f32)
+        let loud_then_quiet: Vec<f32> = []
+        for i in 0u64..audio.len() {
+            if i < 512u64 * 5u64 {
+                loud_then_quiet.push(1.0f32)
+            } else {
+                loud_then_quiet.push(0.05f32)
+            }
+        }
+        e.push_audio(loud_then_quiet.view_of())
+        let evs = e.take_events()
+        let failed: u64 = 0u64
+        let heard: u64 = 0u64
+        for ev in evs {
+            match ev {
+                .Failed(_) => failed += 1u64,
+                .Heard(_) => heard += 1u64,
+                _ => {},
+            }
+        }
+        assert failed == 1u64
+        assert heard == 0u64
+        assert e.vad_broken()
+    }
+}
+
+test "fix3_reset_vad_failure_keeps_broken_gc" {
+    let script: Vec<str> = ["hello"]
+    provide { ScriptTranscriber(script), ResetFailVad8b } {
+        let e = VoiceEngine.new(.Agent, .Auto, true)
+        let audio = synth_pcm_8b(512u64 * 5u64, 0u64, 0.05f32)
+        e.push_audio(audio.view_of())
+        let _evs = e.take_events()
+        assert e.vad_broken()
+        let rc = e.reset_vad()
+        let code: u64 = match rc {
+            .Err(.Failed { .. }) => 1u64,
+            _ => 0u64,
+        }
+        assert code == 1u64
+        assert e.vad_broken()
+        assert e.vad_failures() >= 1u64
+    }
+}
+
+test "fix3_readiness_exact_abi_gc" {
+    provide { TranscribeNative } {
+        assert native_abi_struct_size(0) == 32u64
+        assert native_abi_struct_size(1) == 24u64
+        assert native_abi_struct_size(2) == 112u64
+        assert native_abi_struct_size(24) == 16u64
+        assert native_abi_struct_size(25) == 16u64
+        assert native_abi_struct_size(27) == 32u64
+        assert native_abi_struct_alignment(0) == 8u64
+        assert native_abi_struct_alignment(1) == 8u64
+        assert native_abi_struct_alignment(2) == 8u64
+        assert native_abi_struct_alignment(24) == 8u64
+        assert native_abi_struct_alignment(25) == 8u64
+        assert native_abi_struct_alignment(27) == 8u64
+        assert native_abi_struct_alignment(-1) == 0u64
+        assert native_abi_struct_alignment(34) == 0u64
+        assert local_engine_ready()
+    }
+}
+
+// --- Gate 8b fix-loop round 4 red tests (added before fixes) ---
+
+priv layer LagVad8b: VadOracle {
+    fn probability(_frame: [f32], _idx: u64) -> Result<VadJudgement, VadError> {
+        .Err(.NotJudgedYet)
+    }
+    fn flush() -> Result<Option<VadJudgement>, VadError> {
+        .Ok(.None)
+    }
+    fn reset() -> Result<(), VadError> {
+        .Ok(())
+    }
+}
+
+test "fix4_lag_frames_not_silence_gc" {
+    let script: Vec<str> = ["hello"]
+    provide { ScriptTranscriber(script), LagVad8b } {
+        let e = VoiceEngine.new(.Agent, .Auto, true)
+        let audio = synth_pcm_8b(512u64 * 10u64, 0u64, 0.05f32)
+        e.push_audio(audio.view_of())
+        assert e.vad_lag_frames() == 10u64
+        assert e.vad_failures() == 0u64
+        assert !e.vad_broken()
+    }
+}
+
+test "fix4_auto_reset_failure_visible_gc" {
+    let script: Vec<str> = ["hello"]
+    provide { ScriptTranscriber(script), ResetFailVad8b } {
+        let e = VoiceEngine.new(.Agent, .Auto, true)
+        let audio = synth_pcm_8b(512u64 * 5u64, 0u64, 0.05f32)
+        e.push_audio(audio.view_of())
+        let evs = e.take_events()
+        let failed: u64 = 0u64
+        for ev in evs {
+            match ev {
+                .Failed(_) => failed += 1u64,
+                _ => {},
+            }
+        }
+        assert failed == 2u64
+        assert e.vad_broken()
+    }
+}
+
+// --- Gate 8b fix-loop round 5 red tests (added before fixes) ---
+
+// Lag-by-2 source: judgement for frame i-2 arrives at feed i.
+// For the five-frame EOF fixture, flush judges frames 3 and 4.
+priv layer LagBatchVad8b: VadOracle {
+    fn probability(_frame: [f32], index: u64) -> Result<VadJudgement, VadError> {
+        let idx = index.to_i64()
+        if idx < 2i64 {
+            return .Err(.NotJudgedYet)
+        }
+        let target = idx - 2i64
+        let p: f32 = if target < 3i64 { 1.0 } else { 0.0 }
+        .Ok(VadJudgement { first_frame: target, probs: [p] })
+    }
+    fn flush() -> Result<Option<VadJudgement>, VadError> {
+        .Ok(.Some(VadJudgement { first_frame: 3i64, probs: [1.0f32, 1.0f32] }))
+    }
+    fn reset() -> Result<(), VadError> {
+        .Ok(())
+    }
+}
+
+test "fix5_lag_frames_resequenced_gc" {
+    let script: Vec<str> = ["hello"]
+    provide { ScriptTranscriber(script), LagBatchVad8b } {
+        let e = VoiceEngine.new(.Agent, .Auto, true)
+        let audio: Vec<f32> = []
+        for i in 0u64..10u64 {
+            audio.push(i.to_f32())
+            for _k in 1u64..512u64 {
+                audio.push(0.0f32)
+            }
+        }
+        e.push_audio(audio.view_of())
+        let evs = e.take_events()
+        let heard: u64 = 0u64
+        let failed: u64 = 0u64
+        for ev in evs {
+            match ev {
+                .Heard(_) => heard += 1u64,
+                .Failed(_) => failed += 1u64,
+                _ => {},
+            }
+        }
+        assert failed == 0u64
+        assert heard == 0u64
+        // Frames 8 and 9 are still awaiting judgement (lag 2).
+        assert e.vad_lag_frames() == 2u64
+    }
+}
+
+test "fix5_reset_clears_utterance_gc" {
+    let script: Vec<str> = ["hello"]
+    provide { ScriptTranscriber(script), FlakyVad8b } {
+        let e = VoiceEngine.new(.Agent, .Auto, true)
+        let loud = synth_pcm_8b(512u64 * 10u64, 0u64, 1.0f32)
+        e.push_audio(loud.view_of())
+        let _ev1 = e.take_events()
+        assert e.segmenter.active
+        let quiet = synth_pcm_8b(512u64 * 40u64, 0u64, 0.05f32)
+        e.push_audio(quiet.view_of())
+        let _ev2 = e.take_events()
+        assert e.vad_broken()
+        let rc = e.reset_vad()
+        let code: u64 = match rc {
+            .Ok(()) => 1u64,
+            .Err(_) => 0u64,
+        }
+        assert code == 1u64
+        assert e.sentence == .Unknown
+        assert !e.sure
+        assert !e.obeyed
+        assert e.attentive == 0u64
+        e.push_audio(quiet.view_of())
+        let evs = e.take_events()
+        let heard: u64 = 0u64
+        for ev in evs {
+            match ev {
+                .Heard(_) => heard += 1u64,
+                _ => {},
+            }
+        }
+        assert heard == 0u64
+    }
+}
+
+// ===========================================================================
+// Gate 8b fix-loop round 6 red tests (state/edge-case correctness)
+// ===========================================================================
+
+// Duplicate/overlapping judgement source: frames 0 and 1 are judged once
+// immediately; on frame 2 the source RE-SENDS a batch covering the already
+// consumed frames 0 and 1. The engine must reject this fail-closed instead
+// of silently skipping the overlap.
+priv layer DuplicateVad6: VadOracle {
+    fn probability(_frame: [f32], idx: u64) -> Result<VadJudgement, VadError> {
+        if idx <= 1u64 {
+            .Ok(VadJudgement { first_frame: idx.to_i64(), probs: [1.0f32] })
+        } else {
+            .Ok(VadJudgement { first_frame: 0i64, probs: [1.0f32, 1.0f32] })
+        }
+    }
+    fn flush() -> Result<Option<VadJudgement>, VadError> {
+        .Ok(.None)
+    }
+    fn reset() -> Result<(), VadError> {
+        .Ok(())
+    }
+}
+
+test "fix6_duplicate_judgement_is_rejected_gc" {
+    let script: Vec<str> = ["hello"]
+    provide { ScriptTranscriber(script), DuplicateVad6 } {
+        let e = VoiceEngine.new(.No, .Auto, true)
+        let audio = synth_pcm_8b(512u64 * 3u64, 0u64, 0.05f32)
+        e.push_audio(audio.view_of())
+        let evs = e.take_events()
+        let failed: u64 = 0u64
+        for ev in evs {
+            match ev {
+                .Failed(_) => failed += 1u64,
+                _ => {},
+            }
+        }
+        assert failed == 1u64
+        assert e.vad_broken()
+        // The error reset drops every buffered/unjudged frame.
+        assert e.vad_lag_frames() == 0u64
+    }
+}
+
+test "fix6_forget_clears_pending_and_restarts_index_gc" {
+    let script: Vec<str> = ["hello"]
+    provide { ScriptTranscriber(script), LagVad8b } {
+        let e = VoiceEngine.new(.No, .Auto, true)
+        let ten = synth_pcm_8b(512u64 * 10u64, 0u64, 0.05f32)
+        e.push_audio(ten.view_of())
+        assert e.vad_lag_frames() == 10u64
+        // Hands-free off runs forget_sentence: the lookahead queue and its
+        // frame indexing must be cleared, not carried into the next session.
+        e.set_hands_free(false)
+        assert e.vad_lag_frames() == 0u64
+        // Re-enable (another forget) and feed 3 more lagging frames: the
+        // count must be 3, never 10+3 from the stale queue.
+        e.set_hands_free(true)
+        let three = synth_pcm_8b(512u64 * 3u64, 0u64, 0.05f32)
+        e.push_audio(three.view_of())
+        assert e.vad_lag_frames() == 3u64
+        assert !e.vad_broken()
+    }
+}
+
+test "fix6_forget_resets_vad_source_and_reports_failure_gc" {
+    let script: Vec<str> = ["hello"]
+    provide { ScriptTranscriber(script), ResetFailVad8b } {
+        let e = VoiceEngine.new(.No, .Auto, true)
+        // No audio: the reset call itself is the behavior under test.
+        e.set_hands_free(false)
+        let evs = e.take_events()
+        let failed: u64 = 0u64
+        for ev in evs {
+            match ev {
+                .Failed(_) => failed += 1u64,
+                _ => {},
+            }
+        }
+        // Pre-fix forget_sentence never touched the VAD source: 0 events.
+        assert failed == 1u64
+    }
+}
+
+test "fix6_error_reset_discards_stale_events_gc" {
+    let script: Vec<str> = ["hello"]
+    provide { ScriptTranscriber(script), FailingVad8b } {
+        let e = VoiceEngine.new(.Agent, .Auto, true)
+        e.events.push(.Live)
+        e.events.push(.Hearing(true))
+        let audio = synth_pcm_8b(512u64 * 5u64, 0u64, 0.05f32)
+        e.push_audio(audio.view_of())
+        assert e.take_events() == [.Hearing(false), .Failed("synthetic vad failure")]
+    }
+}
+
+test "fix6_pending_backlog_is_bounded_gc" {
+    let script: Vec<str> = ["hello"]
+    provide { ScriptTranscriber(script), LagVad8b } {
+        let e = VoiceEngine.new(.No, .Auto, true)
+        // 257 frames with a source that never judges: pre-fix the pending
+        // queue grows without bound and the engine never stops. The cap is
+        // VAD_MAX_PENDING_FRAMES (256); one frame past it fails closed.
+        let audio = synth_pcm_8b(512u64 * 257u64, 0u64, 0.05f32)
+        e.push_audio(audio.view_of())
+        assert e.vad_broken()
+        assert e.vad_failures() >= 1u64
+        assert e.vad_lag_frames() == 0u64
+        let evs = e.take_events()
+        let failed: u64 = 0u64
+        for ev in evs {
+            match ev {
+                .Failed(_) => failed += 1u64,
+                _ => {},
+            }
+        }
+        assert failed >= 1u64
+        // After the stop, further audio is dropped (no growth, no new fail).
+        let fails_before = e.vad_failures()
+        e.push_audio(audio.view_of())
+        assert e.vad_failures() == fails_before
+    }
+}
+
+test "fix6_vad_frame_finiteness_prechecked_gc" {
+    provide { TranscribeNative } {
+        // Open-looking owner with a bogus handle: validation must happen in
+        // Blood before the FFI call, returning the typed NonFiniteAudio
+        // error rather than a native status.
+        let vad = SileroVad { model_h: 111u64, vad_h: 222u64, busy: false, closed: false }
+        let nan_frame: Vec<f32> = []
+        for i in 0u64..SILERO_FRAME_SAMPLES {
+            if i == 5u64 {
+                nan_frame.push(std.f64.NAN.to_f32())
+            } else {
+                nan_frame.push(0.0f32)
+            }
+        }
+        let code: u64 = match vad.probability_indexed(nan_frame.view_of(), 0u64) {
+            .Err(.NonFiniteAudio { .. }) => 1u64,
+            _ => 0u64,
+        }
+        assert code == 1u64
+        // A finite wrong-size frame still reports the size error first.
+        let short = synth_pcm_8b(256u64, 0u64, 0.05f32)
+        let size_code: u64 = match vad.probability_indexed(short.view_of(), 0u64) {
+            .Err(.WrongFrameSize { .. }) => 1u64,
+            _ => 0u64,
+        }
+        assert size_code == 1u64
+        SileroVad.close(move vad)
+    }
+}
+
+test "fix6_batch_classifier_pins_contract_gc" {
+    // The pending backlog cap is pinned: it must stay far above the native
+    // batch cap (16) and normal lookahead depth.
+    assert VAD_MAX_PENDING_FRAMES == 256u64
+    // Pure catch-up validation: a multi-frame catch-up batch is accepted
+    // whole (no frame lost), while duplicate/gap/non-finite/empty/overrun
+    // batches are classified distinctly.
+    let three: Vec<f32> = [0.9f32, 0.8f32, 0.7f32]
+    assert classify_vad_batch(2i64, three.view_of(), 2u64, 5u64) == .Valid
+    assert classify_vad_batch(1i64, three.view_of(), 2u64, 5u64) == .Duplicate
+    assert classify_vad_batch(3i64, three.view_of(), 2u64, 5u64) == .Gap
+    assert classify_vad_batch(-1i64, three.view_of(), 2u64, 5u64) == .NegativeFirst
+    let empty: Vec<f32> = []
+    assert classify_vad_batch(2i64, empty.view_of(), 2u64, 5u64) == .Empty
+    assert classify_vad_batch(2i64, three.view_of(), 2u64, 2u64) == .TooMany
+    let bad: Vec<f32> = [0.5f32, std.f64.INFINITY.to_f32()]
+    assert classify_vad_batch(2i64, bad.view_of(), 2u64, 5u64) == .NonFinite
+    let nan_bad: Vec<f32> = [std.f64.NAN.to_f32()]
+    assert classify_vad_batch(2i64, nan_bad.view_of(), 2u64, 5u64) == .NonFinite
+}
+
+test "gate8b_reset_retires_hearing" {
+    let script: Vec<str> = []
+    provide { ScriptTranscriber(script), FailingVad8b } {
+        for drained in [false, true] {
+            let e = VoiceEngine.new()
+            e.hearing = true
+            e.events.push(.Hearing(true))
+            if drained {
+                assert e.take_events() == [.Hearing(true)]
+            }
+            assert e.reset_vad() == .Ok(())
+            assert e.take_events() == [.Hearing(false)]
+        }
+    }
+}
+
+test "gate8b_failure_retires_hearing" {
+    let script: Vec<str> = []
+    provide { ScriptTranscriber(script), FailingVad8b } {
+        for drained in [false, true] {
+            let e = VoiceEngine.new()
+            e.hearing = true
+            e.events.push(.Hearing(true))
+            if drained {
+                assert e.take_events() == [.Hearing(true)]
+                // A queued off event also has to survive the failure.
+                e.hearing = false
+                e.events.push(.Hearing(false))
+            }
+            let audio = synth_pcm_8b(SEG_FRAME, 0u64, 0.05f32)
+            e.push_audio(audio.view_of())
+            assert e.take_events() == [.Hearing(false), .Failed("synthetic vad failure")]
+        }
+    }
+}
+
+test "gate8b_forget_failure_requires_explicit_recovery" {
+    let script: Vec<str> = []
+    provide { ScriptTranscriber(script) } {
+        let e = VoiceEngine.new()
+        let audio = synth_pcm_8b(SEG_FRAME, 0u64, 0.05f32)
+        provide { ResetFailVad8b } {
+            e.forget_sentence()
+            assert e.take_events() == [.Failed("vad reset failed")]
+            assert e.vad_broken()
+            assert e.reset_vad() != .Ok(())
+        }
+        provide { LagVad8b } {
+            e.forget_sentence()
+            e.push_audio(audio.view_of())
+            assert e.vad_lag_frames() == 0u64
+            assert e.reset_vad() == .Ok(())
+            e.push_audio(audio.view_of())
+            assert e.vad_lag_frames() == 1u64
+        }
+    }
+}
+
+test "gate8b_engine_rejects_nonfinite_before_vad" {
+    let script: Vec<str> = []
+    provide { ScriptTranscriber(script) } {
+        for sample in [std.f64.NAN.to_f32(), std.f64.INFINITY.to_f32(), -std.f64.INFINITY.to_f32()] {
+            let audio = synth_pcm_8b(SEG_FRAME * 3u64, 0u64, 1.0f32)
+            audio.push(sample)
+            let e = VoiceEngine.new()
+            provide { VadOracle.Energy } {
+                e.push_audio(audio.view_of())
+                assert e.vad_broken()
+                assert !e.segmenter.active
+                assert e.rest.is_empty()
+                assert e.take_events() == [.Failed("vad input is not finite")]
+            }
+            let e = VoiceEngine.new()
+            provide { FailingVad8b } {
+                e.push_audio(audio.view_of())
+                assert e.take_events() == [.Failed("vad input is not finite")]
+            }
+        }
+    }
+}
+
+test "gate8b_owner_native_error_blocks_same_index" {
+    provide { TranscribeNative } {
+        let vad = SileroVad { vad_h: 222u64, closed: false }
+        let audio = synth_pcm_8b(SEG_FRAME, 0u64, 0.05f32)
+        assert vad.probability_indexed(audio.view_of(), 0u64).is_err()
+        // A failed native reset must leave the owner blocked.
+        assert vad.reset().is_err()
+        match vad.probability_indexed(audio.view_of(), 0u64) {
+            .Err(err) => assert err.message() == "local STT: VAD reset required",
+            .Ok(_) => assert false,
+        }
+        SileroVad.close(move vad)
+    }
+}
+
+priv layer CatchUpVad8b: VadOracle {
+    fn probability(_frame: [f32], idx: u64) -> Result<VadJudgement, VadError> {
+        if idx < 3u64 {
+            return .Err(.NotJudgedYet)
+        }
+        .Ok(VadJudgement { first_frame: 0i64, probs: [0.0f32, 0.8f32, 0.9f32, 1.0f32] })
+    }
+    fn flush() -> Result<Option<VadJudgement>, VadError> {
+        .Ok(.None)
+    }
+    fn reset() -> Result<(), VadError> {
+        .Ok(())
+    }
+}
+
+priv fn marked_frames_8b(count: u64) -> Vec<f32> {
+    let pcm: Vec<f32> = []
+    for i in 0u64..count {
+        pcm.push((i + 1u64).to_f32() / 16.0f32)
+        for _j in 1u64..SEG_FRAME {
+            pcm.push(0.0f32)
+        }
+    }
+    pcm
+}
+
+test "gate8b_catch_up_batch_preserves_pcm_and_probability_order" {
+    let script: Vec<str> = []
+    provide { ScriptTranscriber(script), CatchUpVad8b } {
+        let e = VoiceEngine.new()
+        let pcm = marked_frames_8b(4u64)
+        e.push_audio(pcm.view_of())
+        assert !e.vad_broken()
+        assert e.vad_lag_frames() == 0u64
+        assert e.segmenter.active
+        assert e.segmenter.lead == 1u64
+        assert e.segmenter.voiced == 3u64
+        assert e.segmenter.speech == pcm
+    }
+}
+
+test "gate8b_flush_delivers_last_two_frames_in_order" {
+    let script: Vec<str> = []
+    provide { ScriptTranscriber(script), LagBatchVad8b } {
+        let e = VoiceEngine.new()
+        // The last frame has only its marker. EOF should pad its suffix.
+        let pcm = marked_frames_8b(5u64)
+        e.push_audio(pcm.view_of()[0u64..4u64 * SEG_FRAME + 1u64])
+        assert e.vad_lag_frames() == 2u64
+        e.flush_audio()
+        assert !e.vad_broken()
+        assert e.vad_lag_frames() == 0u64
+        assert e.segmenter.voiced == 5u64
+        assert e.segmenter.speech == pcm
+        assert e.rest.is_empty()
+        assert e.next_index == 0u64
+        assert e.pending_base == 0u64
+    }
+}
+
+test "gate8b_flush_with_missing_judgements_fails_closed" {
+    let script: Vec<str> = []
+    provide { ScriptTranscriber(script), LagVad8b } {
+        let e = VoiceEngine.new()
+        let pcm = marked_frames_8b(2u64)
+        e.push_audio(pcm.view_of())
+        e.flush_audio()
+        assert e.vad_broken()
+        assert e.vad_lag_frames() == 0u64
+        assert e.take_events() == [.Failed("vad flush left frames unjudged")]
+    }
+}
+
+// --- Gate 8b fix round 3: mic slice classification (DeepSeek finding 1) ---
+// read_stdout_within timeouts are RETRYABLE gaps (the 3s deaf deadline
+// governs), never instant failures; only real I/O errors fail the read.
+
+test "mic_slice_timeout_retries_until_deaf_gc" {
+    assert classify_mic_slice(.TimedOut) == .Retry
+    assert classify_mic_slice(.WouldBlock) == .Retry
+    assert classify_mic_slice(.BrokenPipe) == .Failed
+    assert classify_mic_slice(.Other { code: 5 }) == .Failed
+    assert classify_mic_slice(.Invalid) == .Failed
+}
+
+test "mic_stream_exited_child_is_eof_not_failed_gc" {
+    provide { std.sys.SystemProcess } {
+        // /bin/true ignores the pw-record argv and exits immediately:
+        // the read must report Eof, never Failed.
+        let mic_res = try MicStream.open("/bin/true")
+        let .Ok(mic) = move mic_res else { assert false }
+        let read = mic.read_frame(500_000_000u64)
+        assert read is .Eof
+        MicStream.stop(move mic)
+    }
+}
+
+// --- Gate 8b fix round 4: micraf/deadline semantics (DeepSeek 3,4) ---
+
+test "mic_deadline_is_since_last_byte_gc" {
+    // Total elapsed 5s but last byte 1s ago: NOT deaf (partial frame
+    // progress resets the clock). This is the old total-frame bug.
+    assert !mic_deadline_exceeded(4_000_000_000u64, 5_000_000_000u64, 3_000_000_000u64)
+    assert mic_deadline_exceeded(1_000_000_000u64, 5_000_000_000u64, 3_000_000_000u64)
+    assert mic_deadline_exceeded(0u64, 3_000_000_000u64, 3_000_000_000u64)
+    assert !mic_deadline_exceeded(0u64, 2_999_999_999u64, 3_000_000_000u64)
+    assert !mic_deadline_exceeded(5_000_000_000u64, 4_000_000_000u64, 3_000_000_000u64)
+}
+
+test "mic_stream_nonzero_exit_is_failed_gc" {
+    provide { std.sys.SystemProcess } {
+        // /bin/false exits 1: a nonzero child exit is Failed, never Eof.
+        let mic_res = try MicStream.open("/bin/false")
+        let .Ok(mic) = move mic_res else { assert false }
+        let read = mic.read_frame(500_000_000u64)
+        assert read is .Failed { .. }
+        MicStream.stop(move mic)
+    }
+}
+
+test "mic_stream_partial_bytes_then_eof_gc" {
+    provide { std.sys.SystemProcess } {
+        // printf emits 11 partial bytes ("--container") then exits 0:
+        // partial progress, then clean Eof (frame never completes).
+        let mic_res = try MicStream.open("/usr/bin/printf")
+        let .Ok(mic) = move mic_res else { assert false }
+        let read = mic.read_frame(1_000_000_000u64)
+        assert read is .Eof
+        MicStream.stop(move mic)
+    }
+}
+
+test "silero_live_index_validated_gc" {
+    // Zero/closed handles: every index fails identically (the layer
+    // validates the index range before touching native code; frame
+    // sequentiality itself is enforced by owner/engine accounting).
+    let zero_vad = VadHandles { model_h: 0u64, vad_h: 0u64 }
+    provide { TranscribeNative, VadOracle.SileroLive(zero_vad) } {
+        let frame = make_frame(0.0f32)
+        assert VadOracle.probability(frame.view_of(), 0u64) is .Err(.Failed { detail: "silero vad failed" })
+        assert VadOracle.probability(frame.view_of(), 999u64) is .Err(.Failed { detail: "silero vad failed" })
+        assert VadOracle.probability(frame.view_of(), 9_223_372_036_854_775_808u64) is .Err(.Failed { detail: "silero vad failed" })
+    }
+    let VadHandles { model_h: _, vad_h: _ } = move zero_vad
 }

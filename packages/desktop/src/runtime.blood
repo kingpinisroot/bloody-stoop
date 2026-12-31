@@ -1,0 +1,450 @@
+namespace bloody_stoop_desktop
+
+priv fn clock_ms() -> u64 needs { DesktopShim } {
+    DesktopShim.clock_monotonic_us() / 1000u64
+}
+
+priv fn rpc_error(code: i64, message: str) -> RpcError {
+    RpcError { code: code, message: message.clone() }
+}
+
+priv fn flush_input(mut s: ActiveSession) -> bool needs { DesktopShim } {
+    if s.eis_fd < 0 { return true }
+    if (try ei_socket_flush(mut s.ei, s.eis_fd)) is .Err(_) {
+        s.broken = true
+        return false
+    }
+    true
+}
+
+priv fn close_resources(mut s: ActiveSession) -> u64 needs { DesktopShim, DesktopIO } {
+    let rel = holding_close_and_drain(mut s.holding)
+    let failures = ei_release_entries(mut s.ei, rel.view_of(), DesktopShim.clock_monotonic_us())
+    if !flush_input(mut s) { failures += 1 }
+    if s.clipboard.watch != 0 {
+        restore_live(mut s.clipboard, s.path.view_of(), true)
+        DesktopIO.clip_watch_close(s.clipboard.watch)
+    }
+    for handle in s.pw { DesktopIO.pw_disconnect(handle) }
+    ei_client_close_fds(mut s.ei)
+    if s.eis_fd >= 0 { let _ = DesktopShim.fd_close(s.eis_fd) }
+    if s.closed_watch != 0 { DesktopIO.portal_session_closed_close(s.closed_watch) }
+    if !s.path.is_empty() { let _ = DesktopIO.portal_close_session(s.path.view_of()) }
+    match move s.orb {
+        .Some(proc) => stop_orb_host(mut proc),
+        .None => {},
+    }
+    s.orb = .None
+    failures
+}
+
+priv fn stop_session(mut d: DaemonState) -> u64 needs { DesktopShim, DesktopIO } {
+    d.kill.set_closing(true)
+    let failures = match move d.session {
+        .Some(s) => close_resources(mut s),
+        .None => 0u64,
+    }
+    d.session = .None
+    d.kill.set_closing(false)
+    failures
+}
+
+priv fn cancel_session(mut d: DaemonState) -> u64 needs { DesktopShim, DesktopIO } {
+    d.kill.cancel_before(d.next_client_id)
+    stop_session(mut d)
+}
+
+priv fn read_devices(mut s: ActiveSession) -> bool needs { DesktopShim } {
+    if s.eis_fd < 0 { return true }
+    let changed = false
+    for _ in 0u64..32u64 {
+        let .Ok(n) = try ei_socket_recv_once(mut s.ei, s.eis_fd, 0) else { return false }
+        if s.ei.disconnected || !flush_input(mut s) { return false }
+        if n == 0 { break }
+        changed = true
+    }
+    if !changed { return true }
+    let kb = s.ei.active_keyboard_dev
+    let ptr = s.ei.active_pointer_dev
+    if kb != 0 && kb != s.mapped_keyboard { s.keymap = .None }
+    if ptr != s.mapped_pointer { s.regions = [] }
+    for i in 0u64..s.ei.devices.len() {
+        let dev = s.ei.devices[i].clone()
+        if dev.retired || !dev.resumed { continue }
+        if dev.id == kb && dev.keymap_fd >= 0 {
+            let fd = dev.keymap_fd
+            s.ei.devices[i].keymap_fd = -1
+            let size = dev.keymap_size.to_u64()
+            let text = alloc_zero_vec(size)
+            let rc = DesktopShim.read_keymap(fd, mut text.slice_mut(0, size))
+            let _ = DesktopShim.fd_close(fd)
+            if rc != 0 { return false }
+            let map = keymap_from_text(text.view_of()) catch { KeyError.BadKey(_) => return false }
+            s.keymap = .Some(move map)
+            s.mapped_keyboard = kb
+            s.keymap_generation += 1
+        }
+        if dev.id == ptr && s.regions.is_empty() && !dev.regions.is_empty() {
+            let specs: Vec<EiStreamSpec> = []
+            for stream in s.streams {
+                specs.push(EiStreamSpec { node: stream.node, mapping_id: stream.mapping_id.clone() })
+            }
+            if specs.is_empty() {
+                if dev.regions.len() != 1 { return false }
+                specs.push(EiStreamSpec { node: 0, mapping_id: .None })
+            }
+            let .Ok(bound) = try ei_bind_regions(specs.view_of(), dev.regions.view_of(), s.strict) else { return false }
+            s.regions = move bound
+            for area in s.regions {
+                if area.width == 0 || area.height == 0 { return false }
+            }
+            s.mapped_pointer = ptr
+            if !s.has_capture {
+                s.width = s.regions[0].width
+                s.height = s.regions[0].height
+            }
+        }
+    }
+    let kept: Vec<HeldEntry> = []
+    for entry in move std.mem.take(mut s.holding.entries) {
+        if ei_device_is_retired(s.ei, entry.dev_id) { continue }
+        if ei_find_device_idx(s.ei,entry.dev_id) is .Some(i) && !s.ei.devices[i].lost_grips {
+            kept.push(move entry)
+        }
+    }
+    for i in 0u64..s.ei.devices.len() {
+        if s.ei.devices[i].lost_grips {
+            if s.ei.devices[i].id == s.mapped_keyboard { s.keymap_generation += 1 }
+            if s.ei.devices[i].id == s.mapped_pointer {
+                s.pointer_generation += 1
+                s.pointer_pos = .None
+            }
+            s.ei.devices[i].lost_grips = false
+        }
+    }
+    s.holding.entries = move kept
+    true
+}
+
+priv fn interrupted() -> Option<RpcError> needs { DesktopShim } {
+    let code = DesktopShim.turn_interrupted()
+    if code == 1 { return .Some(rpc_error(RPC_ERR_KILLED, "Kill switch active")) }
+    if code == 3 { return .Some(rpc_error(RPC_ERR_CANCELLED, "Client disconnected")) }
+    if code == 4 { return .Some(input_error("Held input released after a session user disconnected")) }
+    if code != 0 { return .Some(rpc_error(RPC_ERR_CANCELLED, "This run was cancelled")) }
+    .None
+}
+
+priv fn expire_holds(mut s: ActiveSession, now: u64) needs { DesktopShim } {
+    let gen = s.holding.generation
+    let rel = holding_check_failsafe(mut s.holding, now, gen)
+    if rel.is_empty() { return }
+    if ei_release_entries(mut s.ei, rel.view_of(), ms_to_us(now)) > 0 || !flush_input(mut s) {
+        s.broken = true
+    }
+}
+
+priv const GNOME_ENDED: str = "GNOME ended the screen share"
+priv const STREAM_BROKE: str = "the video stream or the input connection broke, or the shared window was closed"
+
+priv fn unexpected_end_reason(s: ActiveSession) -> str needs { DesktopIO } {
+    if portal_ended(s) { GNOME_ENDED } else { STREAM_BROKE }
+}
+
+priv fn portal_ended(s: ActiveSession) -> bool needs { DesktopIO } {
+    s.closed_watch != 0 && DesktopIO.portal_session_closed_poll(s.closed_watch) != 0
+}
+
+priv fn session_health(mut s: ActiveSession) -> bool needs { DesktopShim, DesktopIO } {
+    if s.eis_fd >= 0 { expire_holds(mut s, clock_ms()) }
+    if portal_ended(s) {
+        s.broken = true
+    }
+    if !s.broken && !read_devices(mut s) {
+        // A failed keymap or region binding makes this EI connection unusable
+        // even when the underlying Unix socket has not reached EOF.
+        s.ei.disconnected = true
+        s.broken = true
+    }
+    if !s.broken && !refresh_frames(mut s) { s.broken = true }
+    !s.broken
+}
+
+priv fn supervisor_work(mut d: DaemonState, now: u64) needs { DesktopShim, DesktopIO } {
+    match move d.session {
+        .None => d.session = .None,
+        .Some(s) => {
+            if session_health(mut s) && !d.kill.is_killed() {
+                expire_holds(mut s, now)
+                if s.clipboard.enabled && s.clipboard.watch != 0 {
+                    restore_live(mut s.clipboard, s.path.view_of(), false)
+                }
+            }
+            d.session = .Some(move s)
+        },
+    }
+}
+
+priv fn supervisor_expire(mut d: DaemonState, now: u64) needs { DesktopShim, DesktopIO } {
+    if d.session is .Some(s) && s.broken {
+        let _ = d.kill.on_unexpected_session_end(unexpected_end_reason(s), now)
+    }
+    if d.session is .Some(s) && (d.kill.is_killed() || session_is_idle_expired(s,now)) {
+        let _ = stop_session(mut d)
+    }
+}
+
+priv fn supervisor_tick(mut d: DaemonState, users: u64, now: u64) needs { DesktopShim, DesktopIO } {
+    match move d.session {
+        .None => d.session = .None,
+        .Some(s) => {
+            s.session_clients = users
+            d.session = .Some(move s)
+        },
+    }
+    supervisor_work(mut d,now)
+    supervisor_expire(mut d,now)
+}
+
+// One dispatcher owns each input turn. Postconditions cover parsing errors too.
+pub fn daemon_dispatch(mut d: DaemonState, client_id: u64, method: str, params_json: str, now_ms: u64)
+    -> RpcReply needs { DesktopShim, DesktopIO, bloody_stoop.HardGuard } {
+    if method != "daemon.wait" && method != "desktop.notify" {
+        match move d.session {
+            .None => d.session = .None,
+            .Some(s) => {
+                s.last_request_ms = now_ms
+                d.session = .Some(move s)
+            },
+        }
+    }
+    let guarded = method.starts_with("input.") || method == "safety.confirm" || method == "capture.screenshot"
+    if guarded && check_allowed_for_session(d, client_id) is .None {
+        match move d.session {
+            .None => d.session = .None,
+            .Some(s) => {
+                if !session_health(mut s) {
+                    let _ = d.kill.on_unexpected_session_end(unexpected_end_reason(s),now_ms)
+                    let _ = close_resources(mut s)
+                    d.session = .None
+                } else {
+                    if method.starts_with("input.") {
+                        send_orb_look(s, "acting", true, "")
+                    } else if method == "safety.confirm" {
+                        send_orb_look(s, "asking", false, "")
+                    }
+                    d.session = .Some(move s)
+                }
+            },
+        }
+    }
+    let reply = if guarded {
+        match interrupted() {
+            .Some(err) => .Err(err),
+            .None => dispatch_method(mut d,client_id,method,params_json,now_ms),
+        }
+    } else { dispatch_method(mut d,client_id,method,params_json,now_ms) }
+    if !guarded || check_allowed_for_session(d, client_id) is .Some(_) { return reply }
+    match move d.session {
+        .None => d.session = .None,
+        .Some(s) => {
+            if interrupted() is .Some(err) { reply = .Err(err) }
+            if method.starts_with("input.") || method == "safety.confirm" {
+                if reply is .Err(err) && !holding_is_empty(s.holding) &&
+                    (method != "input.release" || DesktopShim.turn_interrupted() != 0) {
+                    let msg = release_on_input_error(mut s, DesktopShim.clock_monotonic_us(), err.message)
+                    reply = .Err(rpc_error(err.code, msg))
+                }
+                let _ = flush_input(mut s)
+                if method == "input.pointer" {
+                    finish_marker(mut s)
+                    if interrupted() is .Some(err) {
+                        let msg = release_on_input_error(mut s,DesktopShim.clock_monotonic_us(),err.message)
+                        let _ = flush_input(mut s)
+                        reply = .Err(rpc_error(err.code,msg))
+                    }
+                }
+            }
+            if s.broken || (s.closed_watch != 0 && DesktopIO.portal_session_closed_poll(s.closed_watch) != 0) {
+                let reason = unexpected_end_reason(s)
+                let _ = d.kill.on_unexpected_session_end(reason,clock_ms())
+                let _ = close_resources(mut s)
+                d.session = .None
+                return .Err(rpc_error(RPC_ERR_KILLED, reason))
+            }
+            if (method.starts_with("input.") || method == "safety.confirm") && interrupted() is .None {
+                send_orb_look(s, "idle", false, "")
+            }
+            d.session = .Some(move s)
+        },
+    }
+    reply
+}
+
+priv fn desktop_rect(stream: SharedStream) -> str {
+    if stream.has_position && stream.has_size && stream.source_type != .Some(SOURCE_WINDOW) {
+        return "{\"x\":${stream.pos_x},\"y\":${stream.pos_y},\"width\":${stream.size_w},\"height\":${stream.size_h}}"
+    }
+    "null"
+}
+
+priv fn start_info(s: ActiveSession, token_used: bool, portal_ms: u64, start_ms: u64) -> str {
+    let monitors = "["
+    let left: u32 = 0
+    for i in 0u64..s.streams.len() {
+        let (w,h) = frame_visible_size(s.view.frames[i])
+        if i != 0 { monitors.push(",") }
+        monitors.push("{\"x\":$left,\"width\":$w,\"height\":$h,\"desktop\":${desktop_rect(s.streams[i])}}")
+        left += w
+    }
+    monitors.push("]")
+    "{\"width\":${s.width},\"height\":${s.height},\"monitors\":$monitors,\"token_used\":$token_used,\"clipboard\":${s.clipboard.enabled},\"portal_ms\":$portal_ms,\"start_ms\":$start_ms}"
+}
+
+priv fn start_devices(mut s: ActiveSession) needs { DesktopShim, DesktopIO } fails { RpcError } {
+    let eis: u64 = 0
+    let remotes: Vec<(u64, i32)> = []
+    defer close_startup_requests(eis,remotes)
+    if s.has_input {
+        eis = DesktopIO.portal_fd_begin(s.path.view_of(),true)
+        if eis == 0 { fail rpc_error(RPC_ERR_INPUT, "Cannot connect to EIS") }
+    }
+    for _ in s.streams {
+        let handle = DesktopIO.portal_fd_begin(s.path.view_of(),false)
+        if handle == 0 { fail rpc_error(RPC_ERR_PORTAL, "Cannot open PipeWire remote") }
+        remotes.push((handle,-1))
+    }
+    let eis_deadline: u64 = 0
+    let pw_deadline: u64 = 0
+    let input_ready = !s.has_input
+    let capture_ready = !s.has_capture
+    while true {
+        if interrupted() is .Some(err) { fail err }
+        if portal_ended(s) { fail rpc_error(RPC_ERR_KILLED, GNOME_ENDED) }
+        if eis != 0 && s.eis_fd < 0 {
+            let fd: i32 = -1
+            let result = DesktopIO.portal_fd_poll(eis,mut fd)
+            if result < 0 { fail rpc_error(RPC_ERR_INPUT, "Cannot connect to EIS") }
+            if result == 1 {
+                s.eis_fd = fd
+                eis_deadline = clock_ms() + 3000
+                if DesktopShim.fd_set_nonblocking(s.eis_fd,1) != 0 {
+                    fail rpc_error(RPC_ERR_INPUT, "Cannot connect to EIS")
+                }
+            }
+        }
+        if s.eis_fd >= 0 {
+            if !read_devices(mut s) { fail rpc_error(RPC_ERR_INPUT, "EIS devices failed to start") }
+            let ready = s.ei.handshake_done && s.ei.active_keyboard_dev != 0 &&
+                s.ei.active_pointer_dev != 0 && s.keymap is .Some(_) && !s.regions.is_empty()
+            if (!input_ready || !ready) && clock_ms() >= eis_deadline {
+                fail rpc_error(RPC_ERR_INPUT, "EIS devices timed out")
+            }
+            input_ready = ready
+        }
+        if s.has_capture && pw_deadline == 0 {
+            let all_open = true
+            for i in 0u64..remotes.len() {
+                if remotes[i].1 >= 0 { continue }
+                let fd: i32 = -1
+                let result = DesktopIO.portal_fd_poll(remotes[i].0,mut fd)
+                if result < 0 { fail rpc_error(RPC_ERR_PORTAL, "Cannot open PipeWire remote") }
+                if result == 0 { all_open = false }
+                else { remotes[i].1 = fd }
+            }
+            if all_open {
+                pw_deadline = clock_ms() + 5000
+                for i in 0u64..remotes.len() {
+                    let fd = remotes[i].1
+                    remotes[i].1 = -1 // pw_connect consumes the FD even on failure.
+                    let handle = DesktopIO.pw_connect(fd,s.streams[i].node,if s.window { 1 } else { 0 })
+                    if handle == 0 { fail rpc_error(RPC_ERR_CAPTURE, "Cannot start PipeWire stream") }
+                    s.pw.push(handle)
+                    s.view.frames.push(StreamFrame { width: 0, height: 0, pixels: [], crop: .None, seq: 0, calm_since_ms: 0 })
+                }
+            }
+        }
+        if pw_deadline != 0 {
+            if !refresh_frames(mut s) { fail rpc_error(RPC_ERR_CAPTURE, "PipeWire stream failed to start") }
+            if !capture_ready && clock_ms() >= pw_deadline {
+                fail rpc_error(RPC_ERR_CAPTURE, "First frame timed out")
+            }
+            capture_ready = s.view.frames.all { frame => frame.seq != 0 }
+        }
+        if input_ready && capture_ready { return }
+        DesktopShim.sleep_ms(3)
+    }
+}
+
+priv fn close_startup_requests(eis: u64, remotes: [(u64,i32)]) needs { DesktopIO, DesktopShim } {
+    if eis != 0 { DesktopIO.portal_fd_close(eis) }
+    for remote in remotes {
+        DesktopIO.portal_fd_close(remote.0)
+        if remote.1 >= 0 { let _ = DesktopShim.fd_close(remote.1) }
+    }
+}
+
+priv fn start_session(mut d: DaemonState, capture: bool, input: bool, choice: SourceChoice)
+    -> RpcReply needs { DesktopShim, DesktopIO } {
+    let start = clock_ms()
+    d.busy = true
+    defer d.busy = false
+    if !d.registered {
+        d.registered = true
+        let err = alloc_zero_vec(256)
+        if DesktopIO.portal_register_app(str_bytes(DAEMON_APP_ID).view_of(), mut err.slice_mut(0,256)) != 0 {
+            if interrupted() is .Some(reason) {
+                d.registered = false
+                return .Err(reason)
+            }
+            let _ = write_all_fd(2, str_bytes("Desktop app registration failed. GNOME may ask again.\n").view_of())
+        }
+    }
+    let s = ActiveSession {
+        session_id: d.next_session_id, guard_generation: 0, has_capture: capture, has_input: input,
+        strict: choice != .Any, window: choice is .Window, width: 0, height: 0,
+        streams: [], regions: [], ei: ei_client_new("bloody-stoopd"), keymap: .None,
+        holding: holding_new(), clipboard: clipboard_state_new(false),
+        guard: bloody_stoop.Guard { home: d.home.clone(), folder: d.home.clone() },
+        last_acted: .None, view: CaptureView { frames: [] }, early_encode: early_cache_new(),
+        last_request_ms: start, session_clients: 1, last_notify_id: 0,
+    }
+    d.next_session_id += 1
+    let used = portal_open_live(mut s,d.state_dir,choice,mut d.restore_tokens_disabled) catch {
+        e => {
+            let err = match e {
+                .BadChoice(msg) => rpc_error(RPC_ERR_INVALID_PARAMS, msg),
+                .Mismatch(msg) => rpc_error(RPC_ERR_PORTAL, msg),
+                _ => rpc_error(RPC_ERR_PORTAL, "GNOME permission denied or unavailable"),
+            }
+            return reject_startup(mut d,mut s,err)
+        },
+    }
+    let portal_ms = clock_ms() - start
+    start_devices(mut s) catch {
+        e => return reject_startup(mut d,mut s,e),
+    }
+    if capture && input && !s.window {
+        s.orb = spawn_orb_host("/proc/self/exe")
+        send_orb_look(s, "idle", false, "")
+    }
+    if portal_ended(s) {
+        return reject_startup(mut d,mut s,rpc_error(RPC_ERR_KILLED,GNOME_ENDED))
+    }
+    if interrupted() is .Some(err) { return reject_startup(mut d,mut s,err) }
+    s.last_request_ms = clock_ms()
+    let result = start_info(s, used, portal_ms, s.last_request_ms - start)
+    d.session = .Some(move s)
+    .Ok(result)
+}
+
+priv fn reject_startup(mut d: DaemonState, mut s: ActiveSession, error: RpcError) -> RpcReply
+    needs { DesktopShim, DesktopIO } {
+    let revoked = portal_ended(s)
+    let _ = close_resources(mut s)
+    if revoked {
+        let _ = d.kill.on_unexpected_session_end(GNOME_ENDED, clock_ms())
+        return .Err(rpc_error(RPC_ERR_KILLED,GNOME_ENDED))
+    }
+    .Err(interrupted() ?? error)
+}

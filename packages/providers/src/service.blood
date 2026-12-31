@@ -44,6 +44,10 @@ pub fn prepare(mut run: Run, shot: std.json.Value, results: Vec<std.json.Value>)
     move turn
 }
 
+pub fn pending_is_null(mut run: Run) -> bool {
+    run.pending is .Null
+}
+
 pub struct Execution {
     pub result: str,
     pub held: Vec<str> = [],

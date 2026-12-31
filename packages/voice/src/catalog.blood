@@ -203,3 +203,19 @@ pub fn vad_model_pin() -> ModelPin {
         is_vad: true,
     }
 }
+
+// The compiled catalog is the ONLY trust anchor for model pins:
+// callers name a model by id, never supply their own pin values.
+pub fn catalog_pin(id: str) -> Option<ModelPin> {
+    let pins = stt_model_pins()
+    for i in 0u64..pins.len() {
+        if pins[i].id == id {
+            return .Some(pins[i].clone())
+        }
+    }
+    let vad = vad_model_pin()
+    if vad.id == id {
+        return .Some(move vad)
+    }
+    .None
+}

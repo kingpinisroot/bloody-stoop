@@ -28,11 +28,18 @@ pub fn format_hard_guard_block(why: str) -> str {
     "Blocked by the hard guard: $why. The guard cannot be turned off."
 }
 
+// Bytes.push_u64 writes decimal digits. Terminate each field so adjacent
+// evdev codes and lengths cannot be confused with one another or with text.
+priv fn push_field(mut out: std.bytes.Bytes, value: u64) {
+    out.push_u64(value)
+    out.push_byte(0u8)
+}
+
 priv fn push_stroke_fingerprint(mut out: std.bytes.Bytes, stroke: bloody_stoop.Stroke) {
     match stroke {
         .Char(text) => {
             out.push_byte(1u8)
-            out.push_u64(text.len())
+            push_field(mut out, text.len())
             out.push_str(text)
         },
         .Enter => out.push_byte(2u8),
@@ -47,11 +54,11 @@ priv fn push_stroke_fingerprint(mut out: std.bytes.Bytes, stroke: bloody_stoop.S
 }
 
 priv fn push_action_fingerprint(mut out: std.bytes.Bytes, codes: [u32], strokes: [bloody_stoop.Stroke]) {
-    out.push_u64(codes.len())
+    push_field(mut out, codes.len())
     for i in 0u64..codes.len() {
-        out.push_u64(codes[i].to_u64())
+        push_field(mut out, codes[i].to_u64())
     }
-    out.push_u64(strokes.len())
+    push_field(mut out, strokes.len())
     for i in 0u64..strokes.len() {
         push_stroke_fingerprint(mut out, strokes[i])
     }
@@ -67,7 +74,7 @@ pub fn key_proof_fingerprint(codes: [u32], strokes: [bloody_stoop.Stroke]) -> Ve
 pub fn paste_proof_fingerprint(text: str, codes: [u32], strokes: [bloody_stoop.Stroke]) -> Vec<u8> {
     let out = std.bytes.Bytes.new()
     out.push_byte(0x50u8)
-    out.push_u64(text.len())
+    push_field(mut out, text.len())
     out.push_str(text)
     push_action_fingerprint(mut out, codes, strokes)
     std.bytes.Bytes.into_vec(move out)
@@ -116,7 +123,7 @@ pub fn paste_proof_allows(
     fingerprint_equal(fingerprint.view_of(), expected_fingerprint)
 }
 
-// Explicit consumption for an offline-disabled path or a test that does not emit.
+// Explicit consumption for a turn that ends before emission.
 pub fn discard_key_proof(move proof: KeyEmitProof) {
     let KeyEmitProof { sealed, .. } = move proof
     let _ = sealed
@@ -202,5 +209,20 @@ pub fn guard_check_text_paste(
         client_id: client_id,
         guard_generation: guard_generation,
         fingerprint: paste_proof_fingerprint(text, paste_codes, paste_strokes),
+    }
+}
+
+// The checked offer can authorize only the exact chord that accompanied it.
+// Converting the token consumes it and does not apply the strokes a second time.
+priv fn paste_chord_proof(move proof: PasteEmitProof, text: str, codes: [u32],
+    strokes: [bloody_stoop.Stroke], sid: u64, client: u64, gen: u64)
+    -> KeyEmitProof fails { ClipboardError } {
+    let fp = paste_proof_fingerprint(text,codes,strokes)
+    if !paste_proof_allows(move proof,sid,client,gen,fp.view_of()) {
+        fail .OfferFailed("Invalid offer proof")
+    }
+    KeyEmitProof {
+        sealed: 1, session_id: sid, client_id: client, guard_generation: gen,
+        fingerprint: key_proof_fingerprint(codes,strokes),
     }
 }

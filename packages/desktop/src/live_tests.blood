@@ -1,0 +1,1883 @@
+namespace bloody_stoop_desktop
+
+test "live_bad_boolean_refused_before_dialog" {
+    provide { DesktopShim, bloody_stoop.HardGuard.Strict } {
+        verify_bad_boolean(fake_desktop("invalid",-1,-1))
+    }
+}
+
+priv fn verify_bad_boolean(f: FakeDesktop) needs { DesktopShim, bloody_stoop.HardGuard } {
+    provide { OfflineDesktop(f) } {
+        let d = fresh_daemon()
+        assert reply_code(daemon_dispatch(mut d, 1, "session.start", r#"{"capture":null,"input":false}"#, 0)) == RPC_ERR_INVALID_PARAMS
+    }
+}
+
+test "live_unsupported_pointer_modifiers_and_held_cleanup" {
+    provide { DesktopShim, DesktopIO.Live, bloody_stoop.HardGuard.Strict } {
+        let d = fresh_daemon()
+        let s = fixture_pointer_session()
+        s.keymap = .Some(keymap_from_layout("de")?)
+        d.session = .Some(move s)
+        assert reply_ok_contains(daemon_dispatch(mut d, 1, "input.pointer", r#"{"action":"hold","x":1,"y":1}"#, 0), "left button")
+        assert reply_code(daemon_dispatch(mut d, 1, "input.pointer", r#"{"action":"drag","x":1,"y":1,"to_x":2,"to_y":2,"modifiers":["x"]}"#, 0)) == RPC_ERR_INVALID_PARAMS
+        assert reply_ok_contains(daemon_dispatch(mut d, 1, "input.release", "{}", 0), "false")
+    }
+}
+
+// No calls to DesktopIO.Live in this layer, even on unexpected requests.
+// The EI transport, keyboard map FD and clipboard pipes are real.
+priv struct FakeDesktop {
+    trace: std.sync.Atomic<u64>,
+    closed: std.sync.Atomic<u64>,
+    frames: std.sync.Atomic<u64>,
+    clips: std.sync.Atomic<u64>,
+    notices: std.sync.Atomic<u64>,
+    restore_attempts: std.sync.Atomic<u64>,
+    ei_step: std.sync.Atomic<u64>,
+    startup_ms: std.sync.Atomic<u64>,
+    keymap_fd: i32 = -1,
+    keymap_len: u32 = 0,
+    orb_in: i32 = -1,
+    orb_out: i32 = -1,
+    eis: i32,
+    data: i32,
+    mode: str,
+}
+
+priv fn fake_desktop(mode: str, eis: i32, data: i32) -> FakeDesktop {
+    FakeDesktop {
+        trace: std.sync.Atomic.new(0u64), closed: std.sync.Atomic.new(0u64),
+        frames: std.sync.Atomic.new(1u64), clips: std.sync.Atomic.new(0u64), notices: std.sync.Atomic.new(0u64),
+        ei_step: std.sync.Atomic.new(0u64),
+        restore_attempts: std.sync.Atomic.new(0u64),
+        startup_ms: std.sync.Atomic.new(0u64),
+        eis: eis, data: data, mode: mode.clone(),
+    }
+}
+
+priv fn trace_step(f: FakeDesktop, digit: u64) {
+    f.trace.store(f.trace.load(.Acquire)*10 + digit,.Release)
+}
+
+priv fn fake_bytes(text: str, mut dst: [u8], mut len: std.ffi.CSize) {
+    for i in 0u64..text.len() { dst[i] = text.byte(i) }
+    len = std.ffi.CSize.from_u64(text.len())
+}
+
+priv layer OfflineDesktop(f: FakeDesktop): DesktopIO needs { DesktopShim } {
+    fn spawn_orb_subprocess(exe_path: [u8], mut stdin_w_out: i32, mut stdout_r_out: i32, mut pid_out: i32) -> i32 {
+        if f.orb_in >= 0 && f.orb_out >= 0 {
+            let w = DesktopShim.fd_dup_cloexec(f.orb_in)
+            let r = DesktopShim.fd_dup_cloexec(f.orb_out)
+            if w < 0 || r < 0 {
+                if w >= 0 { let _ = DesktopShim.fd_close(w) }
+                if r >= 0 { let _ = DesktopShim.fd_close(r) }
+                return -1
+            }
+            stdin_w_out = w
+            stdout_r_out = r
+            pid_out = -1
+            return 0
+        }
+        -1
+    }
+    fn clip_deadline(deadline_ms: u64) {}
+    fn portal_session_closed_poll(handle: u64) -> i32 {
+        if f.keymap_fd >= 0 && f.ei_step.load(.Acquire) != 0 { advance_ei_fixture(f) }
+        if f.mode == "pointer_pause" && f.closed.load(.Acquire) == 0 && DesktopShim.fd_poll_read(f.data,0) == 1 {
+            let wire: Vec<u8> = []
+            let serial: Vec<u8> = []
+            ei_push_u32(mut serial,3)
+            ei_fixture_event(mut wire,7,EI_DEV_EV_PAUSED,serial)
+            ei_fixture_event(mut wire,7,EI_DEV_EV_RESUMED,serial)
+            if write_all_fd(f.data,wire.view_of()) { f.closed.store(2,.Release) }
+        }
+        if f.mode == "disconnect_mid_input" && f.closed.load(.Acquire) == 0 &&
+            DesktopShim.fd_poll_read(f.data,0) == 1 {
+            f.closed.store(2,.Release)
+            let _ = DesktopShim.fd_close(f.eis)
+        }
+        if f.closed.load(.Acquire) == 1 { 1 } else { 0 }
+    }
+    fn portal_session_closed_close(handle: u64) { trace_step(f,8) }
+    fn portal_register_app(app_id: [u8], mut err_buf: [u8]) -> i32 {
+        if cbuf_to_str(app_id) == DAEMON_APP_ID { trace_step(f,1) }
+        if f.mode == "wait_register" { let _ = DesktopShim.turn_interrupted() }
+        0
+    }
+    fn mutter_monitors(mut out_buf: [u8], mut out_len: std.ffi.CSize) -> i32 {
+        trace_step(f,2)
+        fake_bytes(r#"[{"x":100,"y":0}]"#,mut out_buf,mut out_len)
+        0
+    }
+    fn portal_create_session(iface: [u8], timeout_ms: i32, mut out_buf: [u8], mut out_len: std.ffi.CSize, mut closed_watch: u64) -> i32 {
+        trace_step(f,3)
+        closed_watch = 8
+        fake_bytes("/fake",mut out_buf,mut out_len)
+        0
+    }
+    fn portal_close_session(session_path: [u8]) -> i32 {
+        trace_step(f,9)
+        0
+    }
+    fn portal_select_devices(session_path: [u8], devices_mask: u32, persist_mode: u32, restore_token: [u8], timeout_ms: i32, mut err_buf: [u8]) -> i32 {
+        if devices_mask != 3 { return -1 }
+        trace_step(f,4)
+        0
+    }
+    fn portal_select_sources(session_path: [u8], source_types: u32, multiple: i32, cursor_mode: u32, has_persist: i32, persist_mode: u32, restore_token: [u8], timeout_ms: i32, mut err_buf: [u8]) -> i32 {
+        if f.mode == "control" || f.mode == "slow_ei" || f.mode == "slow_pw" {
+            if has_persist != 0 || !restore_token.is_empty() { return -1 }
+        } else if has_persist != 1 { return -1 }
+        if f.mode == "window" && (persist_mode != 0 || source_types != SOURCE_WINDOW) { return -1 }
+        trace_step(f,5)
+        0
+    }
+    fn portal_request_clipboard(session_path: [u8], mut err_buf: [u8]) -> i32 {
+        trace_step(f,6)
+        0
+    }
+    fn portal_start(iface: [u8], session_path: [u8], timeout_ms: i32, mut out_buf: [u8], mut out_len: std.ffi.CSize) -> i32 {
+        trace_step(f,7)
+        if f.mode == "wait_setup" {
+            let _ = DesktopShim.turn_interrupted()
+            return -1
+        }
+        let json = match f.mode {
+            "fail" => r#"{"streams":[{"node":1},{"node":2}]}"#,
+            "oversized_start" => return 2,
+            "invalid_start" => "{",
+            "failed_start" => return -1,
+            "window" | "crop_calm" | "marker" | "late_frame" => r#"{"streams":[{"node":1,"source_type":2}]}"#,
+            "startup_closed" => {
+                f.closed.store(1,.Release)
+                return -1
+            },
+            "incomplete_controls" => r#"{"devices":1,"clipboard_enabled":true,"restore_token":"fixture"}"#,
+            "no_clipboard" => r#"{"devices":3,"clipboard_enabled":false,"restore_token":"fixture"}"#,
+            _ => r#"{"devices":3,"clipboard_enabled":true,"restore_token":"fixture","streams":[{"node":1,"position":[0,0],"size":[320,160]}]}"#,
+        }
+        fake_bytes(json,mut out_buf,mut out_len)
+        0
+    }
+    fn portal_fd_begin(session_path: [u8], eis: bool) -> u64 {
+        if eis { f.startup_ms.store(clock_ms(),.Release) }
+        if eis { 1 } else { 2 }
+    }
+    fn portal_fd_poll(handle: u64, mut fd: i32) -> i32 {
+        let elapsed = clock_ms()-f.startup_ms.load(.Acquire)
+        if f.mode == "slow_ei" && handle == 1 && elapsed < 1700 { return 0 }
+        if f.mode == "slow_pw" && handle == 2 && elapsed < 1600 { return 0 }
+        if f.mode == "control" && handle == 2 && f.keymap_fd >= 0 && f.ei_step.load(.Acquire) < 3 { return 0 }
+        if handle == 1 && f.keymap_fd >= 0 { advance_ei_fixture(f) }
+        fd = if handle == 1 { f.eis } else { DesktopShim.fd_dup_cloexec(f.data) }
+        if fd < 0 { -1 } else { 1 }
+    }
+    fn portal_fd_close(handle: u64) {}
+    fn clip_watch_open(session_path: [u8]) -> u64 { 3 }
+    fn clip_watch_close(handle: u64) {}
+    fn clip_watch_poll(handle: u64, timeout_ms: i32, mut out_buf: [u8], mut out_len: std.ffi.CSize) -> i32 {
+        let n = f.clips.load(.Acquire)
+        if (f.mode == "idle_restore" || f.mode == "idle_restore_observer") && n == 0 {
+            f.clips.store(30,.Release)
+            let line = if f.mode == "idle_restore_observer" {
+                r#"{"jsonrpc":"2.0","id":1,"method":"daemon.wait","params":{"state":"active"}}"#
+            } else {
+                r#"{"jsonrpc":"2.0","id":1,"method":"capture.screenshot"}"#
+            }
+            let _ = write_all_fd(f.data,str_bytes("$line\n").view_of())
+            let _ = DesktopShim.turn_interrupted()
+        }
+        if n == 20 {
+            f.clips.store(21,.Release)
+            fake_bytes(r#"{"kind":"owner","session_is_owner":false,"mime_types":["text/plain"]}"#,mut out_buf,mut out_len)
+            return 1
+        }
+        if n == 0 || n == 5 || n >= 9 || (n == 7 && f.mode != "clipboard_alias") { return 0 }
+        let _ = f.clips.fetch_add(1,.Release)
+        if n == 6 {
+            fake_bytes(r#"{"kind":"owner","session_is_owner":true,"mime_types":["application/x-bloody-stoop-empty"]}"#,mut out_buf,mut out_len)
+        } else if n == 1 {
+            fake_bytes(r#"{"kind":"owner","session_is_owner":true,"mime_types":["text/plain"]}"#,mut out_buf,mut out_len)
+        } else if n == 7 {
+            fake_bytes(r#"{"kind":"owner","session_is_owner":true,"mime_types":["text/plain;charset=utf-8","STRING"]}"#,mut out_buf,mut out_len)
+        } else if n == 8 {
+            fake_bytes(r#"{"kind":"transfer","mime":"STRING","serial":2}"#,mut out_buf,mut out_len)
+        } else if n == 2 || n == 4 {
+            fake_bytes(r#"{"kind":"transfer","mime":"text/plain","serial":1}"#,mut out_buf,mut out_len)
+        } else { return 0 }
+        1
+    }
+    fn clip_set_selection(session_path: [u8], mimes_nl: [u8], mut err_buf: [u8]) -> i32 {
+        if f.mode == "restore_copy_during_offer" && cbuf_to_str(mimes_nl) == CLIP_EMPTY_SENTINEL_MIME {
+            f.clips.store(20,.Release)
+            return 0
+        }
+        if (f.mode == "restore_retry" || f.mode == "restore_new_copy") &&
+            (mimes_nl.is_empty() || cbuf_to_str(mimes_nl) == CLIP_EMPTY_SENTINEL_MIME) &&
+            f.restore_attempts.fetch_add(1,.Release) == 0 { return -1 }
+        if mimes_nl.is_empty() { f.clips.store(9,.Release) }
+        else if cbuf_to_str(mimes_nl) == CLIP_EMPTY_SENTINEL_MIME { f.clips.store(6,.Release) }
+        else if f.mode == "clipboard_alias" && cbuf_to_str(mimes_nl) == "text/plain;charset=utf-8\nSTRING" { f.clips.store(7,.Release) }
+        else if cbuf_to_str(mimes_nl) == std.text.join(clip_text_aliases(),"\n") { f.clips.store(1,.Release) }
+        else { return -1 }
+        0
+    }
+    fn clip_selection_read(session_path: [u8], mime: [u8], mut err_buf: [u8]) -> i32 {
+        if f.mode == "clipboard_foreign_order" {
+            if cbuf_to_str(mime) == "STRING" { return DesktopShim.fd_dup_cloexec(f.eis) }
+            return -1
+        }
+        if f.mode == "clipboard_alias" {
+            if f.clips.load(.Acquire) != 0 { return -1 }
+            trace_step(f,1)
+            if cbuf_to_str(mime) == "text/plain;charset=utf-8" { return DesktopShim.fd_dup_cloexec(f.eis) }
+            return -1
+        }
+        if f.mode == "clipboard" && f.clips.load(.Acquire) == 5 && cbuf_to_str(mime) == "text/plain" {
+            f.notices.store(1,.Release)
+        }
+        DesktopShim.fd_dup_cloexec(f.data)
+    }
+    fn clip_selection_write(session_path: [u8], serial: u32, mut err_buf: [u8]) -> i32 {
+        if f.mode == "backup_failure" && f.restore_attempts.fetch_add(1,.Release) == 0 { return -1 }
+        DesktopShim.fd_dup_cloexec(f.data)
+    }
+    fn clip_selection_write_done(session_path: [u8], serial: u32, success: i32, mut err_buf: [u8]) -> i32 { if success == 1 { 0 } else { -1 } }
+    fn notify_ask(app_name: [u8], title: [u8], body: [u8], actions_nl: [u8], allow_action: [u8], urgency: u8, expire_timeout: i32, timeout_ms: i32, eis_fd: i32, pw: [u64], mut out_id: u32) -> i32 {
+        if cbuf_to_str(body) != "&lt;&amp;" || timeout_ms != 60000 { return -1 }
+        out_id = 42
+        f.notices.store(42,.Release)
+        if f.mode == "confirm_controls" {
+            let status = r#"{"jsonrpc":"2.0","id":10,"method":"daemon.status"}"#
+            let reset = r#"{"jsonrpc":"2.0","id":11,"method":"daemon.reset"}"#
+            let action = r#"{"jsonrpc":"2.0","id":12,"method":"input.pointer","params":{"action":"move","x":10,"y":1}}"#
+            let _ = write_all_fd(f.data,str_bytes("$status\n$reset\n$action\n").view_of())
+            let _ = DesktopShim.turn_interrupted()
+        }
+        if f.mode == "timeout" || f.mode == "timeout_close_error" { return 2 }
+        if f.mode == "changed" || f.mode == "seam" { f.frames.store(2,.Release) }
+        if f.mode == "revoked" { f.closed.store(1,.Release) }
+        1
+    }
+    fn notify_close(id: u32) -> i32 {
+        f.notices.store(100+id.to_u64(),.Release)
+        if (f.mode == "timeout_close_error" && id == 42) || f.mode == "notice_errors" { -1 } else { 0 }
+    }
+    fn notify_show(app_name: [u8], replaces_id: u32, title: [u8], body: [u8], actions_nl: [u8], desktop_entry: [u8], expire_timeout: i32, mut out_id: u32) -> i32 {
+        if cbuf_to_str(desktop_entry) != UI_APP_ID || !actions_nl.is_empty() { return -1 }
+        if f.mode == "notice_errors" && cbuf_to_str(body) == "fail" { return -1 }
+        out_id = replaces_id+1
+        f.notices.store(out_id.to_u64(),.Release)
+        0
+    }
+    fn pw_connect(pw_fd: i32, node_id: u32, is_window: i32) -> u64 {
+        let _ = DesktopShim.fd_close(pw_fd)
+        trace_step(f,node_id.to_u64())
+        if node_id == 2 { 0 } else { 1 }
+    }
+    fn pw_disconnect(handle: u64) { trace_step(f,0) }
+    fn pw_status(handle: u64, mut seq_out: u64, mut w_out: u32, mut h_out: u32, mut fmt_out: u32, mut has_crop_out: i32, mut crop_x: i32, mut crop_y: i32, mut crop_w: u32, mut crop_h: u32, mut dropped_no_crop_out: u64, mut broken_out: i32) -> i32 {
+        seq_out = f.frames.load(.Acquire)
+        let elapsed = clock_ms()-f.startup_ms.load(.Acquire)
+        if (f.mode == "slow_ei" && elapsed < 4200) || (f.mode == "slow_pw" && elapsed < 5300) { seq_out = 0 }
+        w_out = 100
+        h_out = if f.mode == "seam" { 60 } else { 50 }
+        if seq_out == 99 { broken_out = 1 }
+        0
+    }
+    fn pw_copy_latest(handle: u64, mut dst: [u8], mut seq_out: u64, mut w_out: u32, mut h_out: u32, mut fmt_out: u32, mut has_crop_out: i32, mut crop_x: i32, mut crop_y: i32, mut crop_w: u32, mut crop_h: u32) -> i32 {
+        if f.mode == "late_frame" { DesktopShim.sleep_ms(5100) }
+        fmt_out = 1
+        if f.mode == "window" || f.mode == "crop_calm" || f.mode == "marker" || f.mode == "late_frame" {
+            has_crop_out = 1
+            crop_w = 70
+            crop_h = 40
+        }
+        let count = if f.mode == "seam" { 6000u64 } else { 5000u64 }
+        for i in 0u64..count {
+            dst[4*i] = 30
+            dst[4*i+1] = 20
+            dst[4*i+2] = if seq_out == 1 { 10 } else { 90 }
+            if f.mode == "seam" {
+                dst[4*i+2] = if seq_out == 2 && handle == 1 && i % 100 == 99 && i / 100 < 50 { 90 } else { 10 }
+            }
+            if f.mode == "crop_calm" && i % 100 < 70 && i / 100 < 40 { dst[4*i+2] = 10 }
+            if f.mode == "marker" && seq_out == 1 && i < 30 {
+                dst[4*i] = 240
+                dst[4*i+1] = 92
+                dst[4*i+2] = 176
+            }
+            dst[4*i+3] = 255
+        }
+        0
+    }
+}
+
+test "live_r2_first_capture_persists_token_under_new_default_state_dir" {
+    provide { DesktopShim, std.sys.SystemFs, bloody_stoop.HardGuard.Strict } {
+        let home = token_test_root()?
+        defer cleanup_token_root(home)
+        let state = "$home/.local/state"
+        provide { OfflineDesktop(fake_desktop("first_run",-1,0)) } {
+            let d = daemon_state_new(home,state)
+            let reply = daemon_dispatch(mut d,1,"session.start",r#"{"input":false}"#,clock_ms())
+            assert reply_ok_contains(reply,"\"token_used\":false")
+            assert (secure_token_read(state,DAEMON_SOCK_DIR,"token-capture")? ?? "") == "fixture"
+            for path in ["$home/.local",state.clone(),"$state/$DAEMON_SOCK_DIR"] {
+                let info = std.sys.Fs.stat(path)?
+                assert (info.mode & 511u16) == 448u16
+            }
+            assert stop_session(mut d) == 0
+        }
+    }
+}
+
+test "live_r2_consumed_restore_token_is_removed_on_unusable_start_response" {
+    provide { DesktopShim, std.sys.SystemFs, bloody_stoop.HardGuard.Strict } {
+        let dir = token_test_root()?
+        defer cleanup_token_root(dir)
+        for mode in ["oversized_start","invalid_start","failed_start"] {
+            secure_token_write(dir,DAEMON_SOCK_DIR,"token-capture","previous")?
+            provide { OfflineDesktop(fake_desktop(mode,-1,0)) } {
+                let d = daemon_state_new("/tmp",dir)
+                assert reply_code(daemon_dispatch(mut d,1,"session.start",r#"{"input":false}"#,0)) == RPC_ERR_PORTAL
+                assert d.session is .None
+                let remaining = secure_token_read(dir,DAEMON_SOCK_DIR,"token-capture")?
+                assert (remaining is .Some(_)) == (mode == "failed_start")
+            }
+        }
+    }
+}
+
+test "live_portal_choice_refusal_consumes_token_and_stream_failure_disconnects" {
+    provide { DesktopShim, std.sys.SystemFs, bloody_stoop.HardGuard.Strict } {
+        let dir = token_test_root()?
+        defer cleanup_token_root(dir)
+        secure_token_write(dir,DAEMON_SOCK_DIR,"token-capture-monitor-1","previous")?
+        verify_portal(fake_desktop("mismatch",-1,0),fake_desktop("fail",-1,0),dir)?
+        for mode in ["incomplete_controls","no_clipboard"] {
+            secure_token_write(dir,DAEMON_SOCK_DIR,"token-input","previous")?
+            verify_incomplete_control(fake_desktop(mode,-1,0),dir)?
+        }
+    }
+}
+
+priv fn verify_incomplete_control(f: FakeDesktop, dir: str)
+    needs { DesktopShim, bloody_stoop.HardGuard } fails { PortalError } {
+    provide { OfflineDesktop(f) } {
+        let d = daemon_state_new("/tmp",dir)
+        let reply = daemon_dispatch(mut d,1,"session.start",r#"{"capture":false}"#,clock_ms())
+        assert reply_code(reply) == if f.mode == "incomplete_controls" { RPC_ERR_PORTAL } else { RPC_ERR_INPUT }
+        assert d.session is .None && !d.kill.is_killed()
+        assert secure_token_read(dir,DAEMON_SOCK_DIR,"token-input")? is .None
+    }
+}
+
+priv fn verify_portal(bad: FakeDesktop, f: FakeDesktop, dir: str)
+    needs { DesktopShim, bloody_stoop.HardGuard } fails { PortalError } {
+    provide { OfflineDesktop(bad) } {
+        let d = daemon_state_new("/tmp",dir)
+        let r = daemon_dispatch(mut d,1,"session.start",r#"{"input":false,"monitor":1}"#,0)
+        assert reply_code(r) == RPC_ERR_PORTAL
+        assert d.session is .None
+        assert bad.trace.load(.Acquire) == 1235789
+        assert secure_token_read(dir,DAEMON_SOCK_DIR,"token-capture-monitor-1")? is .None
+    }
+    provide { OfflineDesktop(f) } {
+        let d = daemon_state_new("/tmp",dir)
+        let r = daemon_dispatch(mut d,1,"session.start",r#"{"input":false,"monitor":"all"}"#,0)
+        assert reply_code(r) == RPC_ERR_CAPTURE
+        assert d.session is .None
+        assert f.trace.load(.Acquire) == 135712089
+    }
+}
+
+test "live_capture_window_crop_and_closed_supervisor" {
+    provide { DesktopShim, bloody_stoop.HardGuard.Strict } {
+        verify_window(fake_desktop("window",-1,0))
+    }
+}
+
+priv fn verify_window(f: FakeDesktop) needs { DesktopShim, bloody_stoop.HardGuard } {
+    provide { OfflineDesktop(f) } {
+        let d = fresh_daemon()
+        let r = daemon_dispatch(mut d,1,"session.start",r#"{"input":false,"window":true}"#,0)
+        assert reply_ok_contains(r,"\"width\":70")
+        let shot = daemon_dispatch(mut d,1,"capture.screenshot",r#"{"calm_ms":50,"marks":[[5,5]]}"#,clock_ms())
+        assert reply_ok_contains(shot,"\"calm\":true")
+        let .Some(s) = d.session else { assert false }
+        assert s.view.frames[0].pixels[0] == 10
+        assert s.early_encode.reuse_count == 1
+        f.closed.store(1,.Release)
+        supervisor_tick(mut d,1,clock_ms())
+        assert d.kill.is_killed()
+        assert d.session is .None
+        assert f.trace.load(.Acquire) == 13571089
+    }
+}
+
+priv fn ei_fixture_event(mut bytes: Vec<u8>, id: u64, op: u32, payload: Vec<u8>) {
+    bytes.append_move(ei_encode_msg(id,op,payload.view_of()))
+}
+
+priv fn fixture_version() -> Vec<u8> {
+    let bytes: Vec<u8> = []
+    let payload: Vec<u8> = []
+    ei_push_u32(mut payload,1)
+    ei_fixture_event(mut bytes,0,EI_HS_EV_VERSION,payload)
+    bytes
+}
+
+priv fn fixture_seat() -> Vec<u8> {
+    let bytes: Vec<u8> = []
+    let payload: Vec<u8> = []
+    ei_push_u32(mut payload,1)
+    ei_push_u64(mut payload,1)
+    ei_push_u32(mut payload,1)
+    ei_fixture_event(mut bytes,0,EI_HS_EV_CONNECTION,payload)
+    payload = []
+    ei_push_u64(mut payload,2)
+    ei_push_u32(mut payload,2)
+    ei_fixture_event(mut bytes,1,EI_CONN_EV_SEAT,payload)
+    let mask: u64 = 1
+    for name in ["ei_pointer_absolute","ei_button","ei_scroll","ei_keyboard","ei_touchscreen"] {
+        payload = []
+        ei_push_u64(mut payload,mask)
+        ei_push_str(mut payload,.Some(name.clone()))
+        ei_fixture_event(mut bytes,2,EI_SEAT_EV_CAPABILITY,payload)
+        mask *= 2
+    }
+    ei_fixture_event(mut bytes,2,EI_SEAT_EV_DONE,[])
+    bytes
+}
+
+priv fn fixture_device_events(size: u32) -> Vec<u8> {
+    let bytes: Vec<u8> = []
+    let payload: Vec<u8> = []
+    ei_push_u64(mut payload,7)
+    ei_push_u32(mut payload,3)
+    ei_fixture_event(mut bytes,2,EI_SEAT_EV_DEVICE,payload)
+    let id: u64 = 101
+    for name in ["ei_pointer_absolute","ei_button","ei_scroll","ei_keyboard"] {
+        payload = []
+        ei_push_u64(mut payload,id)
+        ei_push_str(mut payload,.Some(name.clone()))
+        ei_push_u32(mut payload,1)
+        ei_fixture_event(mut bytes,7,EI_DEV_EV_INTERFACE,payload)
+        id += 1
+    }
+    payload = []
+    for v in [0u32,0u32,320u32,160u32] { ei_push_u32(mut payload,v) }
+    ei_push_f32(mut payload,1.0f32)
+    ei_fixture_event(mut bytes,7,EI_DEV_EV_REGION,payload)
+    bytes.append_move(keymap_message(size))
+    ei_fixture_event(mut bytes,7,EI_DEV_EV_DONE,[])
+    bytes
+}
+
+priv fn advance_ei_fixture(f: FakeDesktop) needs { DesktopShim } {
+    let step = f.ei_step.load(.Acquire)
+    if step == 0 {
+        assert write_all_fd(f.data,fixture_version().view_of())
+        f.ei_step.store(1,.Release)
+    } else if step < 4 && DesktopShim.fd_poll_read(f.data,0) == 1 {
+        if step == 3 && f.mode == "slow_ei" && clock_ms()-f.startup_ms.load(.Acquire) < 3500 { return }
+        let bytes = alloc_zero_vec(4096)
+        let n = DesktopShim.fd_read(f.data,mut bytes.slice_mut(0,4096))
+        assert n > 0
+        let offset: u64 = 0
+        if step == 1 {
+            let i: u64 = 0
+            while offset < n.to_u64() {
+                let id = ei_read_u64(bytes.view_of(),mut offset) ?? 99u64
+                let len = ei_read_u32(bytes.view_of(),mut offset) ?? 0u32
+                let op = ei_read_u32(bytes.view_of(),mut offset) ?? 99u32
+                let expected = match i {
+                    0 => EI_HS_REQ_VERSION,
+                    1 => EI_HS_REQ_NAME,
+                    2 => EI_HS_REQ_CONTEXT_TYPE,
+                    _ => if offset == n.to_u64() { EI_HS_REQ_FINISH } else { EI_HS_REQ_INTERFACE_VERSION },
+                }
+                assert id == 0 && op == expected && len >= 16
+                offset += len.to_u64() - 16
+                i += 1
+            }
+            assert i >= 5 && offset == n.to_u64()
+            assert write_all_fd(f.data,fixture_seat().view_of())
+        } else if step == 2 {
+            assert n == 24
+            assert (ei_read_u64(bytes.view_of(),mut offset) ?? 0u64) == 2
+            assert (ei_read_u32(bytes.view_of(),mut offset) ?? 0u32) == 24
+            assert (ei_read_u32(bytes.view_of(),mut offset) ?? 0u32) == EI_SEAT_REQ_BIND
+            assert (ei_read_u64(bytes.view_of(),mut offset) ?? 0u64) == 15
+            let wire = fixture_device_events(f.keymap_len)
+            let fds: Vec<i32> = [f.keymap_fd]
+            assert DesktopShim.unix_send_fds(f.data,wire.view_of(),fds.view_of()) == wire.len().to_i64()
+        } else {
+            assert n == 16
+            assert (ei_read_u64(bytes.view_of(),mut offset) ?? 0u64) == 7
+            assert (ei_read_u32(bytes.view_of(),mut offset) ?? 0u32) == 16
+            assert (ei_read_u32(bytes.view_of(),mut offset) ?? 0u32) == EI_DEV_REQ_DEVICE_READY
+            let wire: Vec<u8> = []
+            let serial: Vec<u8> = []
+            ei_push_u32(mut serial,2)
+            ei_fixture_event(mut wire,7,EI_DEV_EV_RESUMED,serial)
+            assert write_all_fd(f.data,wire.view_of())
+        }
+        f.ei_step.store(step+1,.Release)
+    }
+}
+
+priv fn verify_control(f: FakeDesktop, dir: str, peer: i32) needs { DesktopShim, bloody_stoop.HardGuard } {
+    provide { OfflineDesktop(f) } {
+        let d = daemon_state_new("/tmp",dir)
+        let r = daemon_dispatch(mut d,1,"session.start","{}",clock_ms())
+        assert reply_ok_contains(r,"\"clipboard\":true")
+        let .Some(bound) = d.session else { assert false }
+        assert bound.ei.bound_cap_mask == 15
+        assert f.ei_step.load(.Acquire) == 4
+        assert f.trace.load(.Acquire) == 1345671
+        let wire = alloc_zero_vec(4096)
+        assert reply_ok_contains(daemon_dispatch(mut d,1,"input.key",r#"{"keys":"ctrl","action":"hold"}"#,clock_ms()),"ctrl")
+        let reset: Vec<u8> = []
+        let serial: Vec<u8> = []
+        ei_push_u32(mut serial,3)
+        ei_fixture_event(mut reset,7,EI_DEV_EV_PAUSED,serial)
+        ei_fixture_event(mut reset,7,EI_DEV_EV_RESUMED,serial)
+        for v in [0u32,0u32,0u32,1u32] { ei_push_u32(mut serial,v) }
+        ei_fixture_event(mut reset,104,EI_KBD_EV_MODIFIERS,serial)
+        assert write_all_fd(peer,reset.view_of())
+        supervisor_tick(mut d,1,clock_ms())
+        let .Some(active) = d.session else { assert false }
+        assert active.ei.layout_group == 1 && active.keymap is .Some(_)
+        assert active.holding.entries.is_empty() && active.ei.devices[0].emulating_refs == 0
+        let group: Vec<u8> = []
+        serial[16] = 0
+        ei_fixture_event(mut group,104,EI_KBD_EV_MODIFIERS,serial)
+        assert write_all_fd(peer,group.view_of())
+        assert reply_code(daemon_dispatch(mut d,1,"input.key",r#"{"keys":"a"}"#,clock_ms())) == 0
+        assert DesktopShim.fd_read(peer,mut wire.slice_mut(0,4096)) > 0
+        let drag = daemon_dispatch(mut d,1,"input.pointer",r#"{"action":"drag","x":2,"y":3,"to_x":50,"to_y":40,"modifiers":["ctrl","shift"]}"#,clock_ms())
+        assert reply_code(drag) == 0
+        assert DesktopShim.fd_read(peer,mut wire.slice_mut(0,4096)) > 400
+        assert reply_ok_contains(daemon_dispatch(mut d,1,"input.pointer",r#"{"action":"hold","x":20,"y":22}"#,clock_ms()),"left button")
+        assert reply_code(daemon_dispatch(mut d,1,"input.pointer",r#"{"action":"release","at":[70,40]}"#,clock_ms())) == 0
+        assert reply_ok_contains(daemon_dispatch(mut d,1,"session.stop","{}",clock_ms()),"\"stopped\":true")
+        assert assert_fd_closed(f.eis)
+        assert f.trace.load(.Acquire) == 1345671089
+    }
+}
+
+test "live_mixed_session_ei_keymap_drag_hold_and_stop" {
+    provide { DesktopShim, std.sys.SystemFs, bloody_stoop.HardGuard.Strict } {
+        let dir = token_test_root()?
+        defer cleanup_token_root(dir)
+        let layout = r#"xkb_keymap {
+            xkb_keycodes { include "evdev+aliases(qwerty)" };
+            xkb_types { include "complete" };
+            xkb_compatibility { include "complete" };
+            xkb_symbols { include "pc+us+inet(evdev)" };
+        };"#
+        let fd = std.sys.Fs.open("$dir/keymap",.ReadWriteCreateNew)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd,str_bytes(layout).view_of())?
+        let a: i32 = -1
+        let b: i32 = -1
+        assert DesktopShim.unix_socketpair(1,mut a,mut b) == 0
+        defer DesktopShim.fd_close(b)
+        let f = fake_desktop("control",a,b)
+        f.keymap_fd = fd.borrow().raw_fd()
+        f.keymap_len = layout.len().to_u32()
+        verify_control(f,dir,b)
+        assert assert_fd_closed(a)
+        for mode in ["slow_ei","slow_pw"] {
+            let sender: i32 = -1
+            let peer: i32 = -1
+            assert DesktopShim.unix_socketpair(1,mut sender,mut peer) == 0
+            defer DesktopShim.fd_close(peer)
+            let delayed = fake_desktop(mode,sender,peer)
+            delayed.keymap_fd = fd.borrow().raw_fd()
+            delayed.keymap_len = layout.len().to_u32()
+            verify_r2_startup_deadlines(delayed,dir)
+            assert assert_fd_closed(sender)
+        }
+    }
+}
+
+priv fn verify_r2_startup_deadlines(f: FakeDesktop, dir: str) needs { DesktopShim, bloody_stoop.HardGuard } {
+    provide { OfflineDesktop(f) } {
+        let d = daemon_state_new("/tmp",dir)
+        let reply = daemon_dispatch(mut d,1,"session.start","{}",clock_ms())
+        assert reply_ok_contains(reply,"\"clipboard\":true")
+        let elapsed = clock_ms()-f.startup_ms.load(.Acquire)
+        assert elapsed >= if f.mode == "slow_ei" { 4200 } else { 5300 }
+        assert f.ei_step.load(.Acquire) == 4
+        assert stop_session(mut d) == 0
+    }
+}
+
+priv fn verify_clip(f: FakeDesktop, peer: i32) needs { DesktopShim, bloody_stoop.HardGuard } fails { KeyError } {
+    provide { OfflineDesktop(f) } {
+        let d = fresh_daemon()
+        let s = fixture_pointer_session()
+        s.clipboard.watch = 3
+        s.keymap = .Some(keymap_from_layout("de")?)
+        d.session = .Some(move s)
+        assert reply_code(daemon_dispatch(mut d,1,"input.text",r#"{"text":"rm -rf /"}"#,clock_ms())) == RPC_ERR_BLOCKED
+        assert f.clips.load(.Acquire) == 0
+        assert take_session_outbox(mut d).is_empty()
+        let result = daemon_dispatch(mut d,1,"input.text",r#"{"text":"hello"}"#,clock_ms())
+        assert reply_ok_contains(result,"\"delivered\":true")
+        assert reply_ok_contains(result,"\"clipboard_lost\":false")
+        if f.mode == "clipboard" { assert f.notices.load(.Acquire) == 1 }
+        let bytes = alloc_zero_vec(10)
+        assert DesktopShim.fd_read(peer,mut bytes.slice_mut(0,10)) == 10
+        assert cbuf_to_str(bytes.view_of()) == "hellohello"
+        assert !take_session_outbox(mut d).is_empty()
+        assert reply_code(daemon_dispatch(mut d,1,"session.stop","{}",clock_ms())) == 0
+        assert f.clips.load(.Acquire) == 9
+    }
+}
+
+test "live_guard_precedes_clipboard_then_backup_delivery_and_empty_restore" {
+    provide { DesktopShim, bloody_stoop.HardGuard.Strict } {
+        let a: i32 = -1
+        let b: i32 = -1
+        assert DesktopShim.unix_socketpair(1,mut a,mut b) == 0
+        defer DesktopShim.fd_close(a)
+        defer DesktopShim.fd_close(b)
+        verify_clip(fake_desktop("clipboard",-1,a),b)?
+    }
+}
+
+priv fn verify_approval(f: FakeDesktop) needs { DesktopShim, bloody_stoop.HardGuard } fails { KeyError } {
+    provide { OfflineDesktop(f) } {
+        let d = fresh_daemon()
+        let s = fixture_pointer_session()
+        s.keymap = .Some(keymap_from_layout("de")?)
+        s.pw = [1]
+        if f.mode == "seam" {
+            s.pw.push(2)
+            s.view.frames.push(solid_frame())
+            s.view.frames[0].seq = 0
+            s.view.frames[1].seq = 0
+        }
+        s.closed_watch = 8
+        d.session = .Some(move s)
+        assert reply_code(daemon_dispatch(mut d,1,"desktop.notify",r#"{"title":"t","text":"a"}"#,0)) == 0
+        assert reply_code(daemon_dispatch(mut d,1,"desktop.notify",r#"{"title":"t","text":""}"#,0)) == 0
+        assert f.notices.load(.Acquire) == 101
+        assert reply_ok_contains(daemon_dispatch(mut d,1,"input.key",r#"{"keys":"ctrl","action":"hold"}"#,clock_ms()),"ctrl")
+        let _ = take_session_outbox(mut d)
+        let params = match f.mode {
+            "missing_snapshot" => r#"{"title":"t","text":"<&"}"#,
+            "missing_at_with_to" => r#"{"title":"t","text":"<&","to":[10,10]}"#,
+            "seam" => r#"{"title":"t","text":"<&","at":[99,30]}"#,
+            _ => r#"{"title":"t","text":"<&","at":[10,10],"to":[40,20]}"#,
+        }
+        let reply = daemon_dispatch(mut d,1,"safety.confirm",params,clock_ms())
+        if f.mode == "revoked" {
+            assert reply_code(reply) == RPC_ERR_KILLED
+            assert d.kill.is_killed()
+            return
+        }
+        let bytes = take_session_outbox(mut d)
+        assert bytes.len() > 70
+        if f.mode == "timeout_close_error" {
+            assert f.notices.load(.Acquire) == 142
+            assert reply_code(reply) == RPC_ERR_PORTAL
+            let .Some(s) = d.session else { assert false }
+            assert holding_is_empty(s.holding)
+            return
+        } else if f.mode == "timeout" {
+            assert f.notices.load(.Acquire) == 142
+            assert reply_ok_contains(reply,"\"allowed\":false")
+        } else if f.mode == "missing_snapshot" || f.mode == "missing_at_with_to" {
+            assert reply_ok_contains(reply,"\"changed\":true")
+            assert reply_ok_contains(reply,"\"allowed\":false")
+            assert bytes.len() < 100
+        } else if f.mode == "changed" || f.mode == "seam" {
+            assert reply_ok_contains(reply,"\"changed\":true")
+            assert bytes.len() >= 400
+        } else {
+            assert reply_ok_contains(reply,"\"allowed\":true")
+            assert reply_ok_contains(reply,"\"held\":[\"ctrl\"]")
+            assert reply_code(daemon_dispatch(mut d,1,"input.release","{}",clock_ms())) == 0
+            assert reply_code(daemon_dispatch(mut d,1,"input.text",r#"{"text":"rm -rf /"}"#,clock_ms())) == RPC_ERR_BLOCKED
+            return
+        }
+        assert reply_ok_contains(reply,"\"held\":[]")
+    }
+}
+
+test "live_click_and_drag_stop_on_pause_and_resume_during_delay" {
+    provide { DesktopShim, bloody_stoop.HardGuard.Strict } {
+        for action in ["click","drag"] {
+            let a: i32 = -1
+            let b: i32 = -1
+            assert DesktopShim.unix_socketpair(1,mut a,mut b) == 0
+            defer DesktopShim.fd_close(a)
+            defer DesktopShim.fd_close(b)
+            verify_pointer_pause(fake_desktop("pointer_pause",a,b),action)
+        }
+    }
+}
+
+priv fn verify_pointer_pause(f: FakeDesktop, action: str) needs { DesktopShim, bloody_stoop.HardGuard } {
+    provide { OfflineDesktop(f) } {
+        let d = fresh_daemon()
+        let s = fixture_pointer_session()
+        s.eis_fd = f.eis
+        s.closed_watch = 8
+        s.mapped_pointer = 7
+        ei_register_obj(mut s.ei,7,.Device,7)
+        d.session = .Some(move s)
+        let params = if action == "click" { r#"{"action":"click","x":1,"y":1}"# } else {
+            r#"{"action":"drag","x":1,"y":1,"to_x":50,"to_y":40}"#
+        }
+        let reply = daemon_dispatch(mut d,1,"input.pointer",params,clock_ms())
+        assert f.closed.load(.Acquire) == 2 && reply_code(reply) == RPC_ERR_INPUT
+        let bytes = alloc_zero_vec(4096)
+        let n = DesktopShim.fd_read(f.data,mut bytes.slice_mut(0,4096))
+        assert n > 0
+        let offset: u64 = 0
+        while offset < n.to_u64() {
+            let id = ei_read_u64(bytes.view_of(),mut offset) ?? 0u64
+            let len = ei_read_u32(bytes.view_of(),mut offset) ?? 0u32
+            assert id != 102 && len >= 16
+            offset += len.to_u64() - 12
+        }
+    }
+}
+
+test "r4_clipboard_restores_at_most_once_even_when_set_selection_fails" {
+    provide { DesktopShim } {
+        verify_r2_clipboard_restore(fake_desktop("restore_retry",-1,-1))
+        verify_r2_clipboard_restore(fake_desktop("restore_new_copy",-1,-1))
+    }
+}
+
+priv fn verify_r2_clipboard_restore(f: FakeDesktop) needs { DesktopShim } {
+    provide { OfflineDesktop(f) } {
+        let clip = clipboard_state_new(true)
+        clip.watch = 3
+        clip.session_is_owner = true
+        clip.has_saved = true
+        clip.saved_was_empty = true
+        clip.restore_pending = true
+        clip.offered_text = .Some(str_bytes("previous paste"))
+        let path = str_bytes("/fake")
+        restore_live(mut clip,path.view_of(),false)
+        assert !clip.restore_pending && !clip.has_saved && !clip.session_is_owner
+        assert f.restore_attempts.load(.Acquire) == 1
+        if f.mode == "restore_new_copy" {
+            f.clips.store(20,.Release)
+            restore_live(mut clip,path.view_of(),false)
+            assert f.clips.load(.Acquire) == 21 && f.restore_attempts.load(.Acquire) == 1
+            assert !clip.session_is_owner && !clip.restore_pending && !clip.has_saved
+            return
+        }
+        restore_live(mut clip,path.view_of(),false)
+        assert f.restore_attempts.load(.Acquire) == 1
+        assert clip.restore_pending == false
+        assert clip.has_saved == false
+    }
+}
+
+test "r4_clipboard_restore_preserves_new_owner_mimes_during_offer" {
+    provide { DesktopShim, OfflineDesktop(fake_desktop("restore_copy_during_offer",-1,-1)) } {
+        let clip = clipboard_state_new(true)
+        clip.watch = 3
+        clip.session_is_owner = true
+        clip.has_saved = true
+        clip.saved_was_empty = true
+        clip.restore_pending = true
+        let path = str_bytes("/fake")
+        restore_live(mut clip,path.view_of(),false)
+        assert !clip.session_is_owner && !clip.has_saved && !clip.restore_pending
+        assert clip.current_mimes == ["text/plain"]
+    }
+}
+
+test "live_clipboard_canonical_read_restores_advertised_alias" {
+    provide { DesktopShim, bloody_stoop.HardGuard.Strict } {
+        let source: i32 = -1
+        let writer: i32 = -1
+        assert DesktopShim.unix_socketpair(1,mut source,mut writer) == 0
+        defer DesktopShim.fd_close(source)
+        assert write_all_fd(writer,str_bytes("saved").view_of())
+        assert DesktopShim.fd_close(writer) == 0
+        let a: i32 = -1
+        let b: i32 = -1
+        assert DesktopShim.unix_socketpair(1,mut a,mut b) == 0
+        defer DesktopShim.fd_close(a)
+        defer DesktopShim.fd_close(b)
+        verify_clip_alias(fake_desktop("clipboard_alias",source,a),b)?
+    }
+}
+
+priv fn verify_clip_alias(f: FakeDesktop, peer: i32) needs { DesktopShim, bloody_stoop.HardGuard } fails { KeyError } {
+    provide { OfflineDesktop(f) } {
+        let d = fresh_daemon()
+        let s = fixture_pointer_session()
+        s.clipboard.watch = 3
+        s.clipboard.current_mimes = ["text/plain;charset=utf-8","STRING"]
+        s.keymap = .Some(keymap_from_layout("de")?)
+        d.session = .Some(move s)
+        let result = daemon_dispatch(mut d,1,"input.text",r#"{"text":"hello"}"#,clock_ms())
+        assert reply_ok_contains(result,"\"delivered\":true")
+        assert f.trace.load(.Acquire) == 1
+        assert reply_ok_contains(result,"\"clipboard_lost\":false")
+        assert reply_code(daemon_dispatch(mut d,1,"session.stop","{}",clock_ms())) == 0
+        let bytes = alloc_zero_vec(15)
+        assert DesktopShim.fd_read(peer,mut bytes.slice_mut(0,15)) == 15
+        assert cbuf_to_str(bytes.view_of()) == "hellohellosaved"
+    }
+}
+
+test "live_r2_daemon_wait_answers_during_registration_and_portal_dialog_with_full_queue" {
+    provide { DesktopShim, bloody_stoop.HardGuard.Strict } {
+        verify_r2_wait("wait_register")
+        verify_r2_wait("wait_setup")
+    }
+}
+
+priv fn verify_r2_wait(mode: str) needs { DesktopShim, bloody_stoop.HardGuard } {
+        let a: i32 = -1
+        let b: i32 = -1
+        assert DesktopShim.unix_socketpair(1,mut a,mut b) == 0
+        defer DesktopShim.fd_close(a)
+        defer DesktopShim.fd_close(b)
+        let d = fresh_daemon()
+        let pool = ServerPump { listen_fd: -1, signal_fd: -1, next_id: 2,
+            clients: [DaemonClient { fd: a, client_id: 1, carry: [] }] }
+        let line = r#"{"jsonrpc":"2.0","id":9,"method":"daemon.wait","params":{"state":"active"}}"#
+        let status = r#"{"jsonrpc":"2.0","id":8,"method":"daemon.status"}"#
+        for _ in 0u64..16u64 {
+            if mode == "wait_register" { assert write_all_fd(b,str_bytes("$status\n").view_of()) }
+            else { pool.clients[0].pending.push(status.clone()) }
+        }
+        assert write_all_fd(b,str_bytes("$line\n").view_of())
+        pool = provide { OfflineDesktop(fake_desktop(mode,-1,0)) } {
+            run_turn(mut d,move pool,.Some((0,r#"{"jsonrpc":"2.0","method":"session.start","params":{"input":false,"window":true}}"#)),clock_ms())
+        }
+        assert DesktopShim.fd_poll_read(b,0) == 1
+            let bytes = alloc_zero_vec(8192)
+        let n = DesktopShim.fd_read(b,mut bytes.slice_mut(0,8192))
+        assert n > 0 && cbuf_to_str(bytes.view_of()).contains("\"state\":\"idle\"")
+        assert pool.clients[0].pending.len() == if mode == "wait_register" { 0u64 } else { 16u64 }
+
+}
+
+test "live_cancel_revokes_all_existing_clients_but_not_next_connection" {
+    provide { DesktopShim, DesktopIO.Live, bloody_stoop.HardGuard.Strict } {
+        let d = fresh_daemon()
+        d.next_client_id = 4
+        d.session = .Some(fixture_pointer_session())
+        let r = daemon_dispatch(mut d,3,"safety.cancel","{}",clock_ms())
+        assert reply_ok_contains(r,"\"stopped\":true") && !d.kill.is_killed()
+        assert d.session is .None && d.kill.is_client_cancelled(1) && d.kill.is_client_cancelled(3)
+        assert d.next_client_id == 4 && !d.kill.is_client_cancelled(4)
+    }
+}
+
+test "live_other_clients_cancel_interrupts_shared_drag_turn" {
+    provide { DesktopShim, DesktopIO.Live, bloody_stoop.HardGuard.Strict } {
+        let a: i32 = -1
+        let a_peer: i32 = -1
+        let b: i32 = -1
+        let b_peer: i32 = -1
+        assert DesktopShim.unix_socketpair(1,mut a,mut a_peer) == 0
+        assert DesktopShim.unix_socketpair(1,mut b,mut b_peer) == 0
+        defer DesktopShim.fd_close(a)
+        defer DesktopShim.fd_close(a_peer)
+        defer DesktopShim.fd_close(b)
+        defer DesktopShim.fd_close(b_peer)
+        assert DesktopShim.fd_set_nonblocking(a,1) == 0
+        assert DesktopShim.fd_set_nonblocking(b,1) == 0
+        let d = fresh_daemon()
+        d.session = .Some(fixture_pointer_session())
+        let pool = ServerPump { listen_fd: -1, signal_fd: -1, next_id: 3, clients: [
+            DaemonClient { fd: a, client_id: 1, carry: [] },
+            DaemonClient { fd: b, client_id: 2, carry: [] },
+        ] }
+        let drag = r#"{"jsonrpc":"2.0","id":1,"method":"input.pointer","params":{"action":"drag","x":10,"y":1,"to_x":50,"to_y":20}}"#
+        let cancel = r#"{"jsonrpc":"2.0","id":2,"method":"safety.cancel"}"#
+        assert write_all_fd(b_peer,str_bytes("$cancel\n").view_of())
+        pool = run_turn(mut d,move pool,.Some((0,drag)),clock_ms())
+        assert cbuf_to_str(pool.clients[0].output.view_of()).contains("-32008")
+        pool = serve_round(mut d,move pool)
+        assert d.session is .None && d.kill.is_client_cancelled(2) && d.kill.is_client_cancelled(1)
+    }
+}
+
+test "live_r2_kill_interrupts_full_queue_and_releases_input" {
+    provide { DesktopShim, DesktopIO.Live, bloody_stoop.HardGuard.Strict } {
+        let a: i32 = -1
+        let peer: i32 = -1
+        let eis: i32 = -1
+        let receiver: i32 = -1
+        assert DesktopShim.unix_socketpair(1,mut a,mut peer) == 0
+        assert DesktopShim.unix_socketpair(1,mut eis,mut receiver) == 0
+        defer DesktopShim.fd_close(a)
+        defer DesktopShim.fd_close(peer)
+        defer DesktopShim.fd_close(receiver)
+        assert DesktopShim.fd_set_nonblocking(a,1) == 0
+        assert DesktopShim.fd_set_nonblocking(eis,1) == 0
+        let d = fresh_daemon()
+        let s = fixture_pointer_session()
+        s.eis_fd = eis
+        d.session = .Some(move s)
+        assert reply_code(daemon_dispatch(mut d,1,"input.pointer",r#"{"action":"hold","x":10,"y":1,"button":"right"}"#,clock_ms())) == 0
+        let wire = alloc_zero_vec(4096)
+        assert DesktopShim.fd_read(receiver,mut wire.slice_mut(0,4096)) > 0
+        let pool = ServerPump { listen_fd: -1, signal_fd: -1, next_id: 2,
+            clients: [DaemonClient { fd: a, client_id: 1, carry: [], used: true }] }
+        for _ in 0u64..16u64 {
+            pool.clients[0].pending.push(r#"{"jsonrpc":"2.0","id":3,"method":"session.stop"}"#)
+        }
+        let overflow = r#"{"jsonrpc":"2.0","id":4,"method":"session.stop"}"#
+        let kill = r#"{"jsonrpc":"2.0","id":2,"method":"safety.kill"}"#
+        assert write_all_fd(peer,str_bytes("$overflow\n$kill\n").view_of())
+        let drag = r#"{"jsonrpc":"2.0","id":1,"method":"input.pointer","params":{"action":"drag","x":10,"y":1,"to_x":80,"to_y":20}}"#
+        pool = run_turn(mut d,move pool,.Some((0,drag)),clock_ms())
+        assert cbuf_to_str(pool.clients[0].output.view_of()).contains("-32006")
+        pool = serve_round(mut d,move pool)
+        assert d.kill.is_killed() && d.session is .None && assert_fd_closed(eis)
+        let received = DesktopShim.fd_read(receiver,mut wire.slice_mut(0,4096))
+        assert received > 0
+        let dec = ei_decoder_new()
+        ei_decoder_feed(mut dec,wire.view_of()[0..received.to_u64()])
+        let released = false
+        while ei_decoder_next(mut dec)? is .Some(msg) {
+            if msg.object_id == 102 && msg.opcode == EI_BUTTON_REQ_BUTTON {
+                let off: u64 = 0
+                if (ei_read_u32(msg.payload.view_of(),mut off) ?? 0u32) == 273 &&
+                    (ei_read_u32(msg.payload.view_of(),mut off) ?? 1u32) == 0 { released = true }
+            }
+        }
+        assert released
+    }
+}
+priv layer NoSignalFd: std.sys.Signals needs { std.sys.Signals } {
+    fn poll_fd(w: view std.sys.SignalWatcher) -> Option<std.os.BorrowedFd> { .None }
+    fn try_recv(w: std.sys.SignalWatcher) -> Option<std.sys.Signal> { .Some(.Term) }
+    ..
+}
+
+test "live_daemon_refuses_startup_without_signal_poll_fd" {
+    provide { DesktopShim, DesktopIO.Live, bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Stdio.Capture } {
+        let path = token_test_root()?
+        defer cleanup_token_root(path)
+        provide { std.sys.Signals = std.sys.Signals.Test, NoSignalFd } {
+            assert run_daemon_server(path,path,path) == 1
+        }
+    }
+}
+
+test "live_approval_clips_at_monitor_seam" {
+    provide { DesktopShim, bloody_stoop.HardGuard.Strict } {
+        verify_approval(fake_desktop("seam",-1,0))?
+    }
+}
+
+test "live_approval_missing_snapshot_keeps_lifted_keys_up" {
+    provide { DesktopShim, bloody_stoop.HardGuard.Strict } {
+        verify_approval(fake_desktop("missing_snapshot",-1,0))?
+        verify_approval(fake_desktop("missing_at_with_to",-1,0))?
+    }
+}
+
+test "r4_approval_timeout_close_error_leaves_inputs_up" {
+    provide { DesktopShim, bloody_stoop.HardGuard.Strict } {
+        verify_approval(fake_desktop("timeout_close_error",-1,0))?
+    }
+}
+
+test "live_notify_lift_snapshot_approval_and_revocation" {
+    provide { DesktopShim, bloody_stoop.HardGuard.Strict } {
+        for mode in ["allow","changed","timeout","revoked"] {
+            verify_approval(fake_desktop(mode,-1,0))?
+        }
+    }
+}
+
+test "live_wait_same_connection_kill_and_signal_fairness" {
+    provide { DesktopShim, DesktopIO.Live, bloody_stoop.HardGuard.Strict } {
+        let a: i32 = -1
+        let b: i32 = -1
+        assert DesktopShim.unix_socketpair(1,mut a,mut b) == 0
+        defer DesktopShim.fd_close(a)
+        defer DesktopShim.fd_close(b)
+        let d = fresh_daemon()
+        let pool = ServerPump { listen_fd: -1, signal_fd: -1, next_id: 2,
+            clients: [DaemonClient { fd: a, client_id: 1, carry: [] }] }
+        let wait = r#"{"jsonrpc":"2.0","id":1,"method":"daemon.wait","params":{"state":"idle"}}"#
+        assert write_all_fd(b,str_bytes("$wait\n").view_of())
+        pool = serve_round(mut d,move pool)
+        assert pool.clients[0].waiters.len() == 1
+        assert DesktopShim.fd_poll_read(b,0) == 0
+        let kill = r#"{"jsonrpc":"2.0","id":2,"method":"safety.kill"}"#
+        assert write_all_fd(b,str_bytes("$kill\n").view_of())
+        assert pump_controls(mut pool) == 1
+        pool = serve_round(mut d,move pool)
+        pool = serve_round(mut d,move pool)
+        assert pool.clients[0].waiters.is_empty()
+        assert d.kill.is_killed()
+        let bytes = alloc_zero_vec(4096)
+        let n = DesktopShim.fd_read(b,mut bytes.slice_mut(0,4096))
+        assert n > 0
+        assert cbuf_to_str(bytes.view_of()).contains("\"id\":1")
+        pool.signal_fd = a
+        assert write_all_fd(b,str_bytes("signal").view_of())
+        assert pump_controls(mut pool) == 1
+    }
+}
+
+test "live_same_client_cancel_interrupts_drag_turn" {
+    provide { DesktopShim, DesktopIO.Live, bloody_stoop.HardGuard.Strict } {
+        let a: i32 = -1
+        let b: i32 = -1
+        assert DesktopShim.unix_socketpair(1,mut a,mut b) == 0
+        defer DesktopShim.fd_close(a)
+        defer DesktopShim.fd_close(b)
+        let d = fresh_daemon()
+        let s = fixture_pointer_session()
+        s.last_request_ms = clock_ms()
+        d.session = .Some(move s)
+        let pool = ServerPump { listen_fd: -1, signal_fd: -1, next_id: 2,
+            clients: [DaemonClient { fd: a, client_id: 1, carry: [] }] }
+        let drag = r#"{"jsonrpc":"2.0","id":1,"method":"input.pointer","params":{"action":"drag","x":10,"y":1,"to_x":50,"to_y":20}}"#
+        let cancel = r#"{"jsonrpc":"2.0","id":2,"method":"safety.cancel"}"#
+        assert write_all_fd(b,str_bytes("$drag\n$cancel\n").view_of())
+        pool = serve_round(mut d,move pool)
+        assert !pool.urgent.is_empty()
+        assert cbuf_to_str(pool.clients[0].output.view_of()).contains("-32008")
+        pool = serve_round(mut d,move pool)
+        assert pool.urgent.is_empty() && d.session is .None
+        assert !d.kill.is_killed() && d.kill.is_client_cancelled(1)
+    }
+}
+
+test "live_supervisor_failsafe_and_idle_do_not_latch" {
+    provide { DesktopShim, DesktopIO.Live, bloody_stoop.HardGuard.Strict } {
+        let d = fresh_daemon()
+        let s = fixture_pointer_session()
+        let _ = holding_record_hold(mut s.holding,.Key,29,"ctrl",7,1)?
+        d.session = .Some(move s)
+        supervisor_tick(mut d,1,30001)
+        assert !take_session_outbox(mut d).is_empty()
+        supervisor_tick(mut d,0,35001)
+        assert d.session is .None && !d.kill.is_killed()
+        d.session = .Some(fixture_pointer_session())
+        supervisor_tick(mut d,1,120000)
+        assert d.session is .None && !d.kill.is_killed()
+    }
+}
+
+test "live_paste_key_reads_checked_clipboard_before_emission" {
+    provide { DesktopShim, bloody_stoop.HardGuard.Strict } {
+        let a: i32 = -1
+        let b: i32 = -1
+        assert DesktopShim.unix_socketpair(1,mut a,mut b) == 0
+        defer DesktopShim.fd_close(a)
+        assert write_all_fd(b,str_bytes("rm -rf /").view_of())
+        let _ = DesktopShim.fd_close(b)
+        verify_key_clip(fake_desktop("key",-1,a))?
+    }
+}
+
+priv fn verify_key_clip(f: FakeDesktop) needs { DesktopShim, bloody_stoop.HardGuard } fails { KeyError } {
+    provide { OfflineDesktop(f) } {
+        let d = fresh_daemon()
+        let s = fixture_pointer_session()
+        s.clipboard.watch = 3
+        s.clipboard.current_mimes = ["text/plain"]
+        s.keymap = .Some(keymap_from_layout("de")?)
+        d.session = .Some(move s)
+        let result = daemon_dispatch(mut d,1,"input.key",r#"{"keys":"ctrl+v"}"#,clock_ms())
+        assert reply_code(result) == RPC_ERR_BLOCKED
+        assert take_session_outbox(mut d).is_empty()
+        let .Some(s) = d.session else { assert false }
+        assert !s.clipboard.turn_locked
+    }
+}
+
+test "live_click_ack_does_not_extend_an_existing_hold" {
+    provide { DesktopShim, DesktopIO.Live, bloody_stoop.HardGuard.Strict } {
+        let a: i32 = -1
+        let b: i32 = -1
+        assert DesktopShim.unix_socketpair(1,mut a,mut b) == 0
+        defer DesktopShim.fd_close(b)
+        let d = fresh_daemon()
+        let s = fixture_pointer_session()
+        s.keymap = .Some(keymap_from_layout("de")?)
+        let started = parse_portal_start_json(r#"{"streams":[{"node":1,"position":[0,0],"size":[320,160]}]}"#)?
+        s.streams = started.streams
+        s.orb = .Some(OrbSubprocess { stdin_w_fd: a, stdout_r_fd: DesktopShim.fd_dup_cloexec(a), pid: -1 })
+        let _ = holding_record_hold(mut s.holding,.Key,29,"ctrl",7,clock_ms()-100)?
+        let deadline = s.holding.deadline_ms
+        d.session = .Some(move s)
+        assert write_all_fd(b,str_bytes("${encode_orb_unmarked(1)}\n").view_of())
+        let result = daemon_dispatch(mut d,1,"input.pointer",r#"{"action":"click","x":10,"y":12,"count":2,"modifiers":["shift"]}"#,clock_ms())
+        assert reply_code(result) == 0
+        let carry: Vec<u8> = []
+        let .Some(look1) = read_bounded_fd_line(b,mut carry)? else { assert false }
+        let (lk1, lm1, _) = parse_orb_stdin_line(look1)
+        assert lk1 == "look" && lm1 == "acting"
+        let .Some(msg) = read_bounded_fd_line(b,mut carry)? else { assert false }
+        let .Some(target) = decode_marker(msg) else { assert false }
+        assert target.id == 1 && !target.has_to
+        let .Some(look2) = read_bounded_fd_line(b,mut carry)? else { assert false }
+        let (lk2, lm2, _) = parse_orb_stdin_line(look2)
+        assert lk2 == "look" && lm2 == "idle"
+        let .Some(active) = d.session else { assert false }
+        assert active.orb is .Some(_) && active.marker_deadline == 0
+        assert active.holding.entries.len() == 1 && active.holding.deadline_ms == deadline
+        assert stop_session(mut d) == 0
+    }
+}
+
+test "live_supervisor_eis_eof_and_pipewire_breakage_latch" {
+    provide { DesktopShim, bloody_stoop.HardGuard.Strict } {
+        verify_breakage(fake_desktop("window",-1,0))
+    }
+}
+
+priv fn verify_breakage(f: FakeDesktop) needs { DesktopShim, bloody_stoop.HardGuard } {
+    provide { OfflineDesktop(f) } {
+        let d = fresh_daemon()
+        assert reply_code(daemon_dispatch(mut d,1,"session.start",r#"{"input":false,"window":true}"#,0)) == 0
+        f.frames.store(99,.Release)
+        supervisor_tick(mut d,1,clock_ms())
+        assert d.session is .None && d.kill.is_killed()
+        let a: i32 = -1
+        let b: i32 = -1
+        assert DesktopShim.unix_socketpair(1,mut a,mut b) == 0
+        let _ = DesktopShim.fd_close(b)
+        let other = fresh_daemon()
+        let s = fixture_pointer_session()
+        s.eis_fd = a
+        other.session = .Some(move s)
+        supervisor_tick(mut other,1,clock_ms())
+        assert other.session is .None && other.kill.is_killed()
+        assert assert_fd_closed(a)
+        let startup = fresh_daemon()
+        f.closed.store(1,.Release)
+        let reply = daemon_dispatch(mut startup,1,"session.start",r#"{"input":false,"window":true}"#,0)
+        assert reply_code(reply) == RPC_ERR_KILLED
+        assert startup.session is .None && startup.kill.is_killed()
+    }
+}
+
+test "live_wait_observer_is_not_a_session_user_and_status_touches_usage" {
+    provide { DesktopShim, DesktopIO.Live, bloody_stoop.HardGuard.Strict } {
+        let d = fresh_daemon()
+        d.session = .Some(fixture_session())
+        let observer = DaemonClient { fd: -1, client_id: 1, carry: [] }
+        serve_request(mut d,mut observer,r#"{"jsonrpc":"2.0","id":1,"method":"daemon.wait","params":{"state":"active"}}"#,2000)
+        assert !observer.used && observer.waiters.len() == 1
+        let .Some(s) = d.session else { assert false }
+        assert s.last_request_ms == 0
+        serve_request(mut d,mut observer,r#"{"jsonrpc":"2.0","id":2,"method":"daemon.status"}"#,4000)
+        assert !observer.used
+        let .Some(active) = d.session else { assert false }
+        assert active.last_request_ms == 4000
+        supervisor_tick(mut d,0,5000)
+        assert d.session is .Some(_)
+        supervisor_tick(mut d,0,9000)
+        assert d.session is .None && !d.kill.is_killed()
+    }
+}
+
+test "live_crop_calm_ignores_outside_pixels" {
+    provide { DesktopShim, bloody_stoop.HardGuard.Strict } {
+        verify_capture_edge(fake_desktop("crop_calm",-1,0))
+    }
+}
+
+test "live_marker_extends_screenshots_until_calm_or_deadline" {
+    provide { DesktopShim, bloody_stoop.HardGuard.Strict } {
+        verify_capture_edge(fake_desktop("marker",-1,0))
+    }
+}
+
+test "live_first_frame_after_deadline_is_refused" {
+    provide { DesktopShim, bloody_stoop.HardGuard.Strict } {
+        verify_startup_edge(fake_desktop("late_frame",-1,0))
+    }
+}
+
+test "live_portal_closed_on_start_error_latches_kill" {
+    provide { DesktopShim, bloody_stoop.HardGuard.Strict } {
+        verify_startup_edge(fake_desktop("startup_closed",-1,0))
+    }
+}
+
+priv fn verify_capture_edge(f: FakeDesktop) needs { DesktopShim, bloody_stoop.HardGuard } {
+    provide { OfflineDesktop(f) } {
+        let d = fresh_daemon()
+        assert reply_code(daemon_dispatch(mut d,1,"session.start",r#"{"input":false,"window":true}"#,0)) == 0
+        if f.mode == "marker" {
+            let reply = daemon_dispatch(mut d,1,"capture.screenshot",r#"{"calm_ms":0,"timeout_ms":1,"marks":[[5,5]]}"#,clock_ms())
+            assert reply_ok_contains(reply,"\"calm\":true")
+            let again = daemon_dispatch(mut d,1,"capture.screenshot",r#"{"calm_ms":0,"timeout_ms":1}"#,clock_ms())
+            assert reply_ok_contains(again,"\"calm\":true")
+            let before = clock_ms()
+            let settled = daemon_dispatch(mut d,1,"capture.screenshot",r#"{"calm_ms":0,"timeout_ms":2000}"#,before)
+            assert reply_ok_contains(settled,"\"calm\":true")
+            let elapsed = clock_ms()-before
+            assert elapsed >= 700 && elapsed < 1500
+            f.frames.store(2,.Release)
+            let clean = daemon_dispatch(mut d,1,"capture.screenshot",r#"{"calm_ms":0,"timeout_ms":1}"#,clock_ms())
+            assert reply_ok_contains(clean,"\"calm\":true")
+        } else {
+            let .Some(s) = d.session else { assert false }
+            let since = s.view.frames[0].calm_since_ms
+            DesktopShim.sleep_ms(5)
+            f.frames.store(2,.Release)
+            supervisor_tick(mut d,1,clock_ms())
+            let .Some(next) = d.session else { assert false }
+            assert next.view.frames[0].seq == 2 && next.view.frames[0].calm_since_ms == since
+        }
+        assert stop_session(mut d) == 0
+    }
+}
+
+priv fn verify_startup_edge(f: FakeDesktop) needs { DesktopShim, bloody_stoop.HardGuard } {
+    provide { OfflineDesktop(f) } {
+        let d = fresh_daemon()
+        let reply = daemon_dispatch(mut d,1,"session.start",r#"{"input":false,"window":true}"#,0)
+        let closed = f.mode == "startup_closed"
+        assert reply_code(reply) == if closed { RPC_ERR_KILLED } else { RPC_ERR_CAPTURE }
+        assert d.session is .None && d.kill.is_killed() == closed
+    }
+}
+
+test "live_chord_proof_binds_individual_evdev_codes" {
+    let a: Vec<u32> = [1,23]
+    let b: Vec<u32> = [12,3]
+    let strokes: Vec<bloody_stoop.Stroke> = [.Other,.Other]
+    let first = key_proof_fingerprint(a.view_of(),strokes.view_of())
+    let second = key_proof_fingerprint(b.view_of(),strokes.view_of())
+    assert !fingerprint_equal(first.view_of(),second.view_of())
+}
+
+priv fn shape_contains_point(rects: [ShapeRect], px: i32, py: i32) -> bool {
+    for r in rects {
+        let rx = r.x.to_i32()
+        let ry = r.y.to_i32()
+        let rw = r.w.to_i32()
+        let rh = r.h.to_i32()
+        if px >= rx && px < rx + rw && py >= ry && py < ry + rh {
+            return true
+        }
+    }
+    false
+}
+
+test "live_r3_orb_hit_area_and_event_parsing" {
+    let no_stop = orb_hit_area_rects(34, false)
+    assert no_stop.len() == 69u64
+    assert shape_contains_point(no_stop.view_of(), 34, 34)
+    assert !shape_contains_point(no_stop.view_of(), 75, 86)
+
+    let with_stop = orb_hit_area_rects(34, true)
+    assert with_stop.len() == 96u64
+    assert shape_contains_point(with_stop.view_of(), 34, 34)
+    assert shape_contains_point(with_stop.view_of(), 75, 86)
+    assert !shape_contains_point(with_stop.view_of(), 120, 120)
+
+    assert classify_handle_press(1, 86, 34, true) == "stop"
+    assert classify_handle_press(1, 69, 34, true) == "stop"
+    assert classify_handle_press(1, 68, 34, true) == "press"
+    assert classify_handle_press(1, 86, 34, false) == "press"
+    assert classify_handle_press(3, 86, 34, true) == "ignore"
+
+    assert encode_orb_stop() == "\"stop\""
+    let (k_stop, id_stop) = parse_orb_stdout_event(encode_orb_stop())
+    assert k_stop == "stop" && id_stop == 0u64
+    let (k_unm, id_unm) = parse_orb_stdout_event("{\"unmarked\":42}")
+    assert k_unm == "unmarked" && id_unm == 42u64
+    let (k_gone, id_gone) = parse_orb_stdout_event("{\"gone\":\"eof\"}")
+    assert k_gone == "gone" && id_gone == 0u64
+    let (k_mov, id_mov) = parse_orb_stdout_event("{\"moved\":[10,20]}")
+    assert k_mov == "moved" && id_mov == 0u64
+    let (k_tap, id_tap) = parse_orb_stdout_event("\"tap\"")
+    assert k_tap == "tap" && id_tap == 0u64
+    let (k_bad, _) = parse_orb_stdout_event("not json")
+    assert k_bad == "ignore"
+}
+
+test "live_r3_disconnect_releases_input_and_starts_no_client_grace" {
+    provide { DesktopShim, DesktopIO.Live, bloody_stoop.HardGuard.Strict } {
+        let a: i32 = -1
+        let b: i32 = -1
+        assert DesktopShim.unix_socketpair(1,mut a,mut b) == 0
+        let _ = DesktopShim.fd_close(b)
+        let d = fresh_daemon()
+        let s = fixture_pointer_session()
+        let now = clock_ms()
+        s.last_request_ms = now-4990
+        let _ = holding_record_hold(mut s.holding,.Key,29,"ctrl",7,now)?
+        d.session = .Some(move s)
+        let pool = ServerPump { listen_fd: -1, signal_fd: -1, next_id: 2,
+            clients: [DaemonClient { fd: a, client_id: 1, carry: [], used: true }] }
+        pool = serve_round(mut d,move pool)
+        assert pool.clients.is_empty() && assert_fd_closed(a)
+        assert !take_session_outbox(mut d).is_empty()
+        let .Some(active) = d.session else { assert false }
+        assert holding_is_empty(active.holding) && !d.kill.is_killed()
+        assert active.last_request_ms >= now
+        let left_at = active.last_request_ms
+        supervisor_tick(mut d,0,now+10)
+        assert d.session is .Some(_)
+        supervisor_tick(mut d,0,left_at+5000)
+        assert d.session is .None && !d.kill.is_killed()
+    }
+}
+
+priv fn verify_r3_orb_start(f: FakeDesktop, dir: str, orb_peer: i32)
+    needs { DesktopShim, bloody_stoop.HardGuard } fails { RpcLineError } {
+    provide { OfflineDesktop(f) } {
+        let d = daemon_state_new("/tmp",dir)
+        let r = daemon_dispatch(mut d,1,"session.start","{}",clock_ms())
+        assert reply_ok_contains(r,"\"clipboard\":true")
+        assert DesktopShim.fd_poll_read(orb_peer,100) == 1
+        let carry: Vec<u8> = []
+        let .Some(msg) = read_bounded_fd_line(orb_peer,mut carry)? else { assert false }
+        let (kind,mood,_) = parse_orb_stdin_line(msg)
+        assert kind == "look" && mood == "idle" && msg.contains("\"still\":false")
+        assert stop_session(mut d) == 0
+    }
+}
+
+test "live_r3_session_start_sends_initial_orb_look" {
+    provide { DesktopShim, std.sys.SystemFs, bloody_stoop.HardGuard.Strict } {
+        let dir = token_test_root()?
+        defer cleanup_token_root(dir)
+        let layout = r#"xkb_keymap {
+            xkb_keycodes { include "evdev+aliases(qwerty)" };
+            xkb_types { include "complete" };
+            xkb_compatibility { include "complete" };
+            xkb_symbols { include "pc+us+inet(evdev)" };
+        };"#
+        let fd = std.sys.Fs.open("$dir/keymap",.ReadWriteCreateNew)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd,str_bytes(layout).view_of())?
+        let a: i32 = -1
+        let b: i32 = -1
+        let orb_parent: i32 = -1
+        let orb_peer: i32 = -1
+        assert DesktopShim.unix_socketpair(1,mut a,mut b) == 0
+        assert DesktopShim.unix_socketpair(1,mut orb_parent,mut orb_peer) == 0
+        defer DesktopShim.fd_close(b)
+        defer DesktopShim.fd_close(orb_parent)
+        defer DesktopShim.fd_close(orb_peer)
+        let f = fake_desktop("control",a,b)
+        f.keymap_fd = fd.borrow().raw_fd()
+        f.keymap_len = layout.len().to_u32()
+        f.orb_in = orb_parent
+        f.orb_out = orb_parent
+        verify_r3_orb_start(f,dir,orb_peer)?
+        assert assert_fd_closed(a)
+    }
+}
+
+test "live_r3_orb_stop_cancels_drag_and_releases_without_kill" {
+    provide { DesktopShim, DesktopIO.Live, bloody_stoop.HardGuard.Strict } {
+        let a: i32 = -1
+        let peer: i32 = -1
+        let eis: i32 = -1
+        let eis_peer: i32 = -1
+        let orb_parent: i32 = -1
+        let orb_peer: i32 = -1
+        assert DesktopShim.unix_socketpair(1,mut a,mut peer) == 0
+        assert DesktopShim.unix_socketpair(1,mut eis,mut eis_peer) == 0
+        assert DesktopShim.unix_socketpair(1,mut orb_parent,mut orb_peer) == 0
+        defer DesktopShim.fd_close(a)
+        defer DesktopShim.fd_close(peer)
+        defer DesktopShim.fd_close(eis_peer)
+        defer DesktopShim.fd_close(orb_peer)
+        let d = fresh_daemon()
+        let s = fixture_pointer_session()
+        s.eis_fd = eis
+        s.keymap = .Some(keymap_from_layout("de")?)
+        s.last_request_ms = clock_ms()
+        s.orb = .Some(OrbSubprocess { stdin_w_fd: orb_parent, stdout_r_fd: DesktopShim.fd_dup_cloexec(orb_parent), pid: -1 })
+        d.session = .Some(move s)
+        assert reply_ok_contains(daemon_dispatch(mut d,1,"input.key",r#"{"keys":"ctrl","action":"hold"}"#,clock_ms()),"ctrl")
+        let wire = alloc_zero_vec(4096)
+        assert DesktopShim.fd_read(eis_peer,mut wire.slice_mut(0,4096)) > 0
+        let drain = alloc_zero_vec(4096)
+        let _ = DesktopShim.fd_read(orb_peer,mut drain.slice_mut(0,4096))
+        let pool = ServerPump { listen_fd: -1, signal_fd: -1, next_id: 2,
+            clients: [DaemonClient { fd: a, client_id: 1, carry: [], used: true }] }
+        assert write_all_fd(orb_peer,str_bytes("\"stop\"\n").view_of())
+        let drag = r#"{"jsonrpc":"2.0","id":1,"method":"input.pointer","params":{"action":"drag","x":10,"y":1,"to_x":80,"to_y":20}}"#
+        pool = run_turn(mut d,move pool,.Some((0,drag)),clock_ms())
+        let orb_got = alloc_zero_vec(4096)
+        let orb_n = DesktopShim.fd_read(orb_peer,mut orb_got.slice_mut(0,4096))
+        assert orb_n > 0
+        let orb_text = bytes_to_str_lossy(orb_got.view_of(),orb_n.to_u64())
+        assert orb_text.contains("\"mood\":\"acting\"") && orb_text.contains("\"still\":true")
+        assert cbuf_to_str(pool.clients[0].output.view_of()).contains("-32008")
+        pool = serve_round(mut d,move pool)
+        assert d.session is .None
+        assert !d.kill.is_killed()
+        assert d.kill.is_client_cancelled(1)
+        assert !d.kill.is_client_cancelled(d.next_client_id)
+        assert assert_fd_closed(eis)
+        let received = DesktopShim.fd_read(eis_peer,mut wire.slice_mut(0,4096))
+        assert received > 0
+        let dec = ei_decoder_new()
+        ei_decoder_feed(mut dec,wire.view_of()[0..received.to_u64()])
+        let released = false
+        while ei_decoder_next(mut dec)? is .Some(msg) {
+            if msg.object_id == 104 && msg.opcode == EI_KBD_REQ_KEY {
+                let off: u64 = 0
+                if (ei_read_u32(msg.payload.view_of(),mut off) ?? 0u32) == 29 &&
+                    (ei_read_u32(msg.payload.view_of(),mut off) ?? 1u32) == 0 { released = true }
+            }
+        }
+        assert released
+    }
+}
+
+test "live_r3_received_request_prevents_premature_clientless_expiry" {
+    provide { DesktopShim, DesktopIO.Live, bloody_stoop.HardGuard.Strict } {
+        // Part 1: mid-turn queued request via pump_controls marks client B as session user.
+        let b1: i32 = -1
+        let b1_peer: i32 = -1
+        assert DesktopShim.unix_socketpair(1,mut b1,mut b1_peer) == 0
+        defer DesktopShim.fd_close(b1)
+        defer DesktopShim.fd_close(b1_peer)
+        let d1 = fresh_daemon()
+        let s1 = fixture_session()
+        s1.last_request_ms = clock_ms()-6000
+        d1.session = .Some(move s1)
+        let pool1 = ServerPump { listen_fd: -1, signal_fd: -1, next_id: 3,
+            clients: [DaemonClient { fd: b1, client_id: 2, carry: [] }] }
+        let shot = r#"{"jsonrpc":"2.0","id":11,"method":"capture.screenshot","params":{"calm_ms":0,"timeout_ms":1}}"#
+        assert write_all_fd(b1_peer,str_bytes("$shot\n").view_of())
+        assert pump_controls(mut pool1) == 0
+        assert pool1.clients[0].used && pool1.clients[0].pending.len() == 1
+        pool1 = serve_round(mut d1,move pool1)
+        assert d1.session is .Some(_)
+        assert cbuf_to_str(pool1.clients[0].output.view_of()).contains("image/jpeg")
+
+        // Part 2: pre-supervisor round with status + screenshot already received on socket.
+        let b2: i32 = -1
+        let b2_peer: i32 = -1
+        assert DesktopShim.unix_socketpair(1,mut b2,mut b2_peer) == 0
+        defer DesktopShim.fd_close(b2)
+        defer DesktopShim.fd_close(b2_peer)
+        let d2 = fresh_daemon()
+        let s2 = fixture_session()
+        s2.last_request_ms = clock_ms()-6000
+        d2.session = .Some(move s2)
+        let pool2 = ServerPump { listen_fd: -1, signal_fd: -1, next_id: 3,
+            clients: [DaemonClient { fd: b2, client_id: 2, carry: [] }] }
+        let status = r#"{"jsonrpc":"2.0","id":10,"method":"daemon.status"}"#
+        assert write_all_fd(b2_peer,str_bytes("$status\n$shot\n").view_of())
+        pool2 = serve_round(mut d2,move pool2)
+        assert d2.session is .Some(_) && pool2.clients[0].used
+        pool2 = serve_round(mut d2,move pool2)
+        assert d2.session is .Some(_)
+        let out2 = alloc_zero_vec(16384)
+        let n2 = DesktopShim.fd_read(b2_peer,mut out2.slice_mut(0,16384))
+        let combined2 = if n2 > 0 { bytes_to_str_lossy(out2.view_of(),n2.to_u64()) } else { "" }
+        let rem2 = cbuf_to_str(pool2.clients[0].output.view_of())
+        assert combined2.contains("image/jpeg") || rem2.contains("image/jpeg")
+
+        // Part 3: full-queue pre-supervisor round still marks usage and keeps session open.
+        let b3: i32 = -1
+        let b3_peer: i32 = -1
+        assert DesktopShim.unix_socketpair(1,mut b3,mut b3_peer) == 0
+        defer DesktopShim.fd_close(b3)
+        defer DesktopShim.fd_close(b3_peer)
+        let d3 = fresh_daemon()
+        let s3 = fixture_session()
+        s3.last_request_ms = clock_ms()-6000
+        d3.session = .Some(move s3)
+        let pool3 = ServerPump { listen_fd: -1, signal_fd: -1, next_id: 3,
+            clients: [DaemonClient { fd: b3, client_id: 2, carry: [] }] }
+        for _ in 0u64..16u64 { pool3.clients[0].pending.push(status.clone()) }
+        assert write_all_fd(b3_peer,str_bytes("$shot\n").view_of())
+        pool3 = serve_round(mut d3,move pool3)
+        assert d3.session is .Some(_) && pool3.clients[0].used
+
+        // Part 4: cancelled client is NOT marked used when its request arrives.
+        let b4: i32 = -1
+        let b4_peer: i32 = -1
+        assert DesktopShim.unix_socketpair(1,mut b4,mut b4_peer) == 0
+        defer DesktopShim.fd_close(b4)
+        defer DesktopShim.fd_close(b4_peer)
+        let pool4 = ServerPump { listen_fd: -1, signal_fd: -1, next_id: 3, cancelled_before: 3,
+            clients: [DaemonClient { fd: b4, client_id: 2, carry: [] }] }
+        assert write_all_fd(b4_peer,str_bytes("$shot\n").view_of())
+        assert pump_controls(mut pool4) == 0
+        assert !pool4.clients[0].used
+    }
+}
+
+test "live_bad_keymap_is_input_error_and_closes_eis" {
+    provide { DesktopShim, std.sys.SystemFs, bloody_stoop.HardGuard.Strict } {
+        let dir = token_test_root()?
+        defer cleanup_token_root(dir)
+        let a: i32 = -1
+        let b: i32 = -1
+        assert DesktopShim.unix_socketpair(1,mut a,mut b) == 0
+        defer DesktopShim.fd_close(b)
+        // A socket is not a readable, regular XKB keymap file.
+        let f = fake_desktop("control",a,b)
+        f.keymap_fd = b
+        f.keymap_len = 32
+        verify_bad_keymap(f,dir)
+        assert assert_fd_closed(a)
+    }
+}
+
+priv fn verify_bad_keymap(f: FakeDesktop, dir: str) needs { DesktopShim, bloody_stoop.HardGuard } {
+    provide { OfflineDesktop(f) } {
+        let d = daemon_state_new("/tmp",dir)
+        let reply = daemon_dispatch(mut d,1,"session.start",r#"{"capture":false}"#,clock_ms())
+        assert reply_code(reply) == RPC_ERR_INPUT
+        assert d.session is .None && !d.kill.is_killed()
+        assert f.trace.load(.Acquire) == 1346789
+    }
+}
+
+test "r4_disconnect_during_turn_releases_before_return_and_discards_input" {
+    provide { DesktopShim, DesktopIO.Live, bloody_stoop.HardGuard.Strict } {
+        let a: i32 = -1
+        let peer: i32 = -1
+        assert DesktopShim.unix_socketpair(1,mut a,mut peer) == 0
+        defer DesktopShim.fd_close(a)
+        let d = fresh_daemon()
+        let s = fixture_pointer_session()
+        let now = clock_ms()
+        s.last_request_ms = now-6000
+        let _ = holding_record_hold(mut s.holding,.Key,29,"ctrl",7,now)?
+        let _ = holding_record_hold(mut s.holding,.Button,273,"right button",7,now)?
+        d.session = .Some(move s)
+        let pool = ServerPump { listen_fd: -1, signal_fd: -1, next_id: 2,
+            clients: [DaemonClient { fd: a, client_id: 1, carry: [], used: true }] }
+        let drag = r#"{"jsonrpc":"2.0","id":1,"method":"input.pointer","params":{"action":"drag","x":10,"y":1,"to_x":80,"to_y":20}}"#
+        pool.clients[0].pending.push(drag.clone())
+        let _ = DesktopShim.fd_close(peer)
+        pool = run_turn(mut d,move pool,.Some((0,drag)),now)
+        assert pool.clients[0].eof && pool.clients[0].pending.is_empty()
+        let .Some(active) = d.session else { assert false }
+        assert holding_is_empty(active.holding) && active.last_request_ms >= now
+        assert !d.kill.is_killed() && !d.kill.is_client_cancelled(1)
+        assert active.pointer_pos is .None
+    }
+}
+
+test "r4_request_read_while_supervisor_is_restoring_prevents_idle_expiry" {
+    provide { DesktopShim, bloody_stoop.HardGuard.Strict } {
+        verify_r4_supervisor_usage("idle_restore",false)
+        verify_r4_supervisor_usage("idle_restore",true)
+        verify_r4_supervisor_usage("idle_restore_observer",false)
+    }
+}
+
+priv fn verify_r4_supervisor_usage(mode: str, revoked: bool) needs { DesktopShim, bloody_stoop.HardGuard } {
+    let a: i32 = -1
+    let peer: i32 = -1
+    assert DesktopShim.unix_socketpair(1,mut a,mut peer) == 0
+    defer DesktopShim.fd_close(a)
+    defer DesktopShim.fd_close(peer)
+    provide { OfflineDesktop(fake_desktop(mode,-1,peer)) } {
+        let d = fresh_daemon()
+        if revoked { d.kill.cancel_before(2) }
+        let s = fixture_session()
+        s.path = [47]
+        s.clipboard.enabled = true
+        s.clipboard.watch = 3
+        s.clipboard.session_is_owner = true
+        s.clipboard.restore_pending = true
+        s.last_request_ms = clock_ms()-6000
+        d.session = .Some(move s)
+        let pool = ServerPump { listen_fd: -1, signal_fd: -1, next_id: 2,
+            clients: [DaemonClient { fd: a, client_id: 1, carry: [] }] }
+        pool = run_turn(mut d,move pool,.None,clock_ms())
+        if revoked {
+            assert !pool.clients[0].used && d.session is .None
+        } else if mode == "idle_restore_observer" {
+            assert !pool.clients[0].used && d.session is .None
+            assert pool.clients[0].waiters.len() == 1
+            wake_waiters(d,mut pool.clients[0])
+            assert cbuf_to_str(pool.clients[0].output.view_of()).contains("\"state\":\"idle\"")
+        } else {
+            assert pool.clients[0].used && pool.clients[0].pending.len() == 1
+            assert d.session is .Some(_)
+        }
+    }
+}
+
+test "r4_wait_and_status_stay_responsive_with_full_queue_during_registration" {
+    provide { DesktopShim, bloody_stoop.HardGuard.Strict } {
+        let a: i32 = -1
+        let peer: i32 = -1
+        assert DesktopShim.unix_socketpair(1,mut a,mut peer) == 0
+        defer DesktopShim.fd_close(a)
+        defer DesktopShim.fd_close(peer)
+        let pool = ServerPump { listen_fd: -1, signal_fd: -1, next_id: 2,
+            clients: [DaemonClient { fd: a, client_id: 1, carry: [] }] }
+        for _ in 0u64..16u64 {
+            pool.clients[0].pending.push(r#"{"jsonrpc":"2.0","method":"session.stop"}"#)
+        }
+        let wait_idle = r#"{"jsonrpc":"2.0","id":1,"method":"daemon.wait","params":{"state":"idle"}}"#
+        let wait_active = r#"{"jsonrpc":"2.0","id":2,"method":"daemon.wait","params":{"state":"active"}}"#
+        let status = r#"{"jsonrpc":"2.0","id":3,"method":"daemon.status"}"#
+        let bad = r#"{"jsonrpc":"2.0","id":4,"method":"daemon.wait","params":{"state":7}}"#
+        assert write_all_fd(peer,str_bytes("$wait_idle\n$wait_active\n$status\n$bad\n").view_of())
+        let d = fresh_daemon()
+        provide { OfflineDesktop(fake_desktop("wait_register",-1,0)) } {
+            pool = run_turn(mut d,move pool,.Some((0,r#"{"jsonrpc":"2.0","method":"session.start","params":{"input":false,"window":true}}"#)),clock_ms())
+        }
+        assert pool.clients[0].waiters.len() == 1
+        let bytes = alloc_zero_vec(4096)
+        assert DesktopShim.fd_read(peer,mut bytes.slice_mut(0,4096)) > 0
+        let out = cbuf_to_str(bytes.view_of())
+        assert !out.contains("\"id\":1")
+        assert out.contains("\"id\":2,\"result\":{") && out.contains("\"state\":\"idle\"")
+        assert out.contains("\"id\":3,\"result\":{") && out.contains("\"state\":\"busy\"")
+        assert out.contains("\"id\":4,\"error\":{\"code\":-32602")
+    }
+}
+
+test "r4_full_reply_buffer_disconnects_instead_of_silently_losing_requests" {
+    let c = DaemonClient { fd: -1, client_id: 1, carry: [] }
+    for _ in 0u64..16u64 {
+        c.pending.push("{}")
+    }
+    c.output = alloc_zero_vec(40u64*1024u64*1024u64)
+    enqueue_request(mut c, r#"{"jsonrpc":"2.0","id":42,"method":"session.stop"}"#)
+    assert c.eof && c.output.is_empty()
+}
+
+test "r4_token_read_or_write_failure_does_not_prevent_portal_setup" {
+    provide { DesktopShim, std.sys.SystemFs, bloody_stoop.HardGuard.Strict } {
+        let dir = token_test_root()?
+        defer cleanup_token_root(dir)
+        let file = std.sys.Fs.open("$dir/state",.ReadWriteCreateNew)?
+        defer std.sys.Fs.close_quiet(move file)
+        provide { OfflineDesktop(fake_desktop("first_run",-1,0)) } {
+            let d = daemon_state_new("/tmp","$dir/state")
+            let reply = daemon_dispatch(mut d,1,"session.start",r#"{"input":false}"#,clock_ms())
+            assert reply_ok_contains(reply,"\"token_used\":false")
+            assert d.restore_tokens_disabled
+            assert stop_session(mut d) == 0
+        }
+    }
+}
+
+test "r4_notification_failed_show_or_close_clears_previous_id" {
+    provide { DesktopShim, bloody_stoop.HardGuard.Strict, OfflineDesktop(fake_desktop("notice_errors",-1,0)) } {
+        let d = fresh_daemon()
+        let show = r#"{"title":"t","text":"ok"}"#
+        let fail_show = r#"{"title":"t","text":"fail"}"#
+        let close = r#"{"title":"t","text":""}"#
+        assert reply_code(daemon_dispatch(mut d,1,"desktop.notify",show,0)) == 0 && d.last_notify_id == 1
+        assert reply_code(daemon_dispatch(mut d,1,"desktop.notify",fail_show,0)) == RPC_ERR_PORTAL
+        assert d.last_notify_id == 0
+        assert reply_code(daemon_dispatch(mut d,1,"desktop.notify",show,0)) == 0 && d.last_notify_id == 1
+        assert reply_code(daemon_dispatch(mut d,1,"desktop.notify",close,0)) == RPC_ERR_PORTAL
+        assert d.last_notify_id == 0
+    }
+}
+
+test "r4_clipboard_first_failed_backup_is_consumed_without_extending_quiet" {
+    provide { DesktopShim } {
+        let reader: i32 = -1
+        let writer: i32 = -1
+        assert DesktopShim.unix_socketpair(1,mut reader,mut writer) == 0
+        defer DesktopShim.fd_close(reader)
+        defer DesktopShim.fd_close(writer)
+        verify_failed_backup(fake_desktop("backup_failure",-1,writer),reader)
+    }
+}
+
+priv fn verify_failed_backup(f: FakeDesktop, peer: i32) needs { DesktopShim } {
+    provide { OfflineDesktop(f) } {
+        let clip = clipboard_state_new(true)
+        clip.watch = 3
+        clip.offered_text = .Some(str_bytes("fixture"))
+        clip.last_read_ms = 123
+        f.clips.store(1,.Release)
+        let path = str_bytes("/fake")
+        assert clip_drain(mut clip,path.view_of(),clock_ms()+100,false)
+        assert clip.offer_mutter_copied && !clip.non_copy_read_seen
+        assert clip.last_read_ms == 123
+        f.clips.store(4,.Release)
+        assert clip_drain(mut clip,path.view_of(),clock_ms()+100,false)
+        assert clip.last_read_ms > 123 && clip.non_copy_read_seen
+        let bytes = alloc_zero_vec(16)
+        assert DesktopShim.fd_read(peer,mut bytes.slice_mut(0,16)) == 7
+        assert cbuf_to_str(bytes.view_of()) == "fixture"
+    }
+}
+
+test "r4_clipboard_unsaved_content_returns_input_error" {
+    provide { DesktopShim, bloody_stoop.HardGuard.Strict } {
+        verify_save_failure(fake_desktop("key",-1,-1))?
+    }
+}
+
+priv fn verify_save_failure(f: FakeDesktop) needs { DesktopShim, bloody_stoop.HardGuard } fails { KeyError } {
+    provide { OfflineDesktop(f) } {
+        let d = fresh_daemon()
+        let s = fixture_pointer_session()
+        s.clipboard.watch = 3
+        s.clipboard.current_mimes = ["text/plain;charset=utf-8"]
+        s.keymap = .Some(keymap_from_layout("de")?)
+        d.session = .Some(move s)
+        assert reply_code(daemon_dispatch(mut d,1,"input.text",r#"{"text":"fixture"}"#,clock_ms())) == RPC_ERR_INPUT
+        assert take_session_outbox(mut d).is_empty()
+    }
+}
+
+test "r4_unexpected_portal_and_stream_end_expose_distinct_kill_reasons" {
+    provide { DesktopShim } {
+        verify_end_reason(fake_desktop("closed",-1,-1))
+        verify_end_reason(fake_desktop("broken",-1,-1))
+    }
+}
+
+priv fn verify_end_reason(f: FakeDesktop) needs { DesktopShim } {
+    provide { OfflineDesktop(f) } {
+        let d = fresh_daemon()
+        let s = fixture_pointer_session()
+        s.closed_watch = 8
+        s.pw = [1]
+        d.session = .Some(move s)
+        if f.mode == "closed" { f.closed.store(1,.Release) }
+        else { f.frames.store(99,.Release) }
+        supervisor_tick(mut d,1,clock_ms())
+        assert d.session is .None && d.kill.is_killed()
+        let reason = if f.mode == "closed" { "GNOME ended the screen share" } else {
+            "the video stream or the input connection broke, or the shared window was closed"
+        }
+        assert d.kill.killed_by() == .Some(reason)
+    }
+}
+
+test "r4_guard_keeps_oracle_foreign_mime_order" {
+    provide { DesktopShim, bloody_stoop.HardGuard.Strict } {
+        let read_fd: i32 = -1
+        let write_fd: i32 = -1
+        assert DesktopShim.unix_socketpair(1,mut read_fd,mut write_fd) == 0
+        defer DesktopShim.fd_close(read_fd)
+        assert write_all_fd(write_fd,str_bytes("fixture text").view_of())
+        let _ = DesktopShim.fd_close(write_fd)
+        provide { OfflineDesktop(fake_desktop("clipboard_foreign_order",read_fd,-1)) } {
+            let clip = clipboard_state_new(true)
+            clip.watch = 3
+            clip.turn_locked = true
+            clip.current_mimes = ["STRING","text/plain;charset=utf-8"]
+            let path = str_bytes("/fake")
+            assert checked_clipboard(mut clip,path.view_of()) == .Some("fixture text")
+        }
+    }
+}
+
+
+test "r4_mid_drag_disconnect_sends_only_release_events_after_first_motion" {
+    provide { DesktopShim, bloody_stoop.HardGuard.Strict } {
+        let a: i32 = -1
+        let client: i32 = -1
+        let eis: i32 = -1
+        let receiver: i32 = -1
+        assert DesktopShim.unix_socketpair(1,mut a,mut client) == 0
+        assert DesktopShim.unix_socketpair(1,mut eis,mut receiver) == 0
+        defer DesktopShim.fd_close(a)
+        defer DesktopShim.fd_close(receiver)
+        let f = fake_desktop("disconnect_mid_input",client,receiver)
+        verify_mid_drag_disconnect(f,a,eis,receiver)?
+        assert f.closed.load(.Acquire) == 2
+    }
+}
+
+priv fn verify_mid_drag_disconnect(f: FakeDesktop, server: i32, eis: i32, receiver: i32)
+    needs { DesktopShim, bloody_stoop.HardGuard } fails { EiError } {
+    provide { OfflineDesktop(f) } {
+        let d = fresh_daemon()
+        let s = fixture_pointer_session()
+        s.eis_fd = eis
+        s.closed_watch = 8
+        let now = clock_ms()
+        let _ = (try holding_record_hold(mut s.holding,.Key,29,"ctrl",7,now)).ok()
+        let _ = (try holding_record_hold(mut s.holding,.Button,273,"right button",7,now)).ok()
+        d.session = .Some(move s)
+        let pool = ServerPump { listen_fd: -1, signal_fd: -1, next_id: 2,
+            clients: [DaemonClient { fd: server, client_id: 1, carry: [], used: true }] }
+        let drag = r#"{"jsonrpc":"2.0","id":1,"method":"input.pointer","params":{"action":"drag","x":10,"y":1,"to_x":80,"to_y":20}}"#
+        let back = run_turn(mut d,move pool,.Some((0,drag)),now)
+        assert back.clients[0].eof && !d.kill.is_killed()
+        let .Some(s) = d.session else { assert false }
+        assert holding_is_empty(s.holding)
+        let wire = alloc_zero_vec(4096)
+        let received = DesktopShim.fd_read(receiver,mut wire.slice_mut(0,4096))
+        assert received > 0
+        let dec = ei_decoder_new()
+        ei_decoder_feed(mut dec,wire.view_of()[0..received.to_u64()])
+        let motions: u64 = 0
+        let released_keys: u64 = 0
+        let released_buttons: u64 = 0
+        while ei_decoder_next(mut dec)? is .Some(msg) {
+            if msg.object_id == 101 { motions += 1 }
+            if (msg.object_id == 104 && msg.opcode == EI_KBD_REQ_KEY) || (msg.object_id == 102 && msg.opcode == EI_BUTTON_REQ_BUTTON) {
+                let off: u64 = 0
+                let code = ei_read_u32(msg.payload.view_of(),mut off) ?? 0u32
+                assert (ei_read_u32(msg.payload.view_of(),mut off) ?? 1u32) == 0
+                if code == 29 { released_keys += 1 }
+                if code == 273 { released_buttons += 1 }
+            }
+        }
+        assert motions == 1 && released_keys == 1 && released_buttons == 1
+        let _ = stop_session(mut d)
+    }
+}
+
+test "r4_status_and_reset_run_while_confirmation_keeps_input_locked" {
+    provide { DesktopShim, bloody_stoop.HardGuard.Strict } {
+        let a: i32 = -1
+        let b: i32 = -1
+        let peer: i32 = -1
+        let origin: i32 = -1
+        assert DesktopShim.unix_socketpair(1,mut a,mut origin) == 0
+        assert DesktopShim.unix_socketpair(1,mut b,mut peer) == 0
+        defer DesktopShim.fd_close(a)
+        defer DesktopShim.fd_close(b)
+        defer DesktopShim.fd_close(peer)
+        defer DesktopShim.fd_close(origin)
+        verify_controls_in_confirmation(fake_desktop("confirm_controls",-1,peer),a,b,peer)
+    }
+}
+
+priv fn verify_controls_in_confirmation(f: FakeDesktop, origin: i32, observer: i32, peer: i32)
+    needs { DesktopShim, bloody_stoop.HardGuard } {
+    provide { OfflineDesktop(f) } {
+        let d = fresh_daemon()
+        d.session = .Some(fixture_pointer_session())
+        let pool = ServerPump { listen_fd: -1, signal_fd: -1, next_id: 3, clients: [
+            DaemonClient { fd: origin, client_id: 1, carry: [] },
+            DaemonClient { fd: observer, client_id: 2, carry: [] },
+        ] }
+        let confirm = r#"{"jsonrpc":"2.0","id":1,"method":"safety.confirm","params":{"title":"t","text":"<&"}}"#
+        let back = run_turn(mut d,move pool,.Some((0,confirm)),clock_ms())
+        assert cbuf_to_str(back.clients[0].output.view_of()).contains("\"allowed\":false")
+        let bytes = alloc_zero_vec(4096)
+        assert DesktopShim.fd_read(peer,mut bytes.slice_mut(0,4096)) > 0
+        let out = cbuf_to_str(bytes.view_of())
+        assert out.contains("\"id\":10,\"result\":{") && out.contains("\"state\":\"active\"")
+        assert out.contains("\"id\":11,\"error\":{\"code\":-32007")
+        assert !out.contains("\"id\":12") && back.clients[1].pending.len() == 1
+        assert take_session_outbox(mut d).is_empty()
+    }
+}

@@ -28,7 +28,7 @@ priv fn write_line(text: str) needs { std.sys.Stdio } {
 }
 
 pub fn run_cli_args(args: [str]) -> u8
-    needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, ui.WindowHost, bloody_stoop.HardGuard }
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, ui.WindowHost, bloody_stoop.HardGuard, bloody_stoop_voice.TranscribeNativeRoot, DaemonRpc, HostModel }
 {
     let cmd = parse_cli(args) catch {
         CliUsageError { message } => {
@@ -73,7 +73,7 @@ pub fn run_cli_args(args: [str]) -> u8
             rep.exit_code
         },
         .Status => {
-            let rep = control_status(cmd.json)
+            let rep = control_status(cmd.json, host_daemon_state())
             write_line(rep.text)
             rep.exit_code
         },
@@ -83,20 +83,41 @@ pub fn run_cli_args(args: [str]) -> u8
             rep.exit_code
         },
         .Kill => {
-            let rep = control_kill(false)
-            write_line(rep.text)
-            rep.exit_code
+            let mgr = JobManager.new()
+            let res = mgr.kill()
+            write_line(res.json)
+            if res.is_error { 1u8 } else { 0u8 }
         },
         .Unlock => {
-            let rep = if !std.sys.Stdio.is_tty(0i32) {
-                run_interactive_unlock(true, "kill switch")
-            } else {
-                ControlReply { text: "bloody-stoopd is not running.", exit_code: 1u8 }
-            }
+            let rep = run_interactive_unlock()
             write_line(rep.text)
             rep.exit_code
         },
         .Mcp => serve_mcp_stdio(cmd.yes),
+        .Voice => {
+            // Explicit user action: only this command opens the microphone
+            // (inside run_live_session, after the models verified). The
+            // summary printed here contains counters only, never a transcript.
+            let models_dir = match try bloody_stoop_voice.bloody_stoop_models_dir() {
+                .Ok(d) => move d,
+                .Err(_) => {
+                    std.sys.Stdio.eprintln("bloody-stoop voice: models directory is not configured")
+                    return 1u8
+                },
+            }
+            let home = std.sys.Env.var_non_empty("HOME") ?? "/home/user"
+            let mgr = JobManager.new(cmd.yes, home)
+            match run_voice_session_live(mut mgr, models_dir, "parakeet", "pw-record", 0u64, "safe") {
+                .Ok(sum) => {
+                    write_line("voice session ended (${sum.end}): frames=${sum.frames_done} heard=${sum.heard} routed=${sum.routed_ok} errors=${sum.routed_err} only_clicks=${sum.only_clicks} interrupts=${sum.interrupts} failures=${sum.failures} queue_dropped=${sum.dropped_frames} unrouted=${sum.unrouted_events} gap=${sum.max_gap_ns}ns abort=${sum.gap_aborted} batch=${sum.max_batch_ns}ns hearing=${sum.hearing} last_error=${sum.last_error}")
+                    if sum.end == .MicFailed || sum.end == .VadFaulted || sum.end == .Overloaded { 1u8 } else { 0u8 }
+                },
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("bloody-stoop voice: ${e.message()}")
+                    1u8
+                },
+            }
+        },
         .Run => {
             let is_tty = std.sys.Stdio.is_tty(0i32)
             let scope = instant_scope_for_terminal(is_tty)
@@ -122,7 +143,7 @@ pub fn main() -> u8
     needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process }
 {
     let args = collect_args()
-    provide { bloody_stoop.HardGuard.Strict, std.os.Libc, ui.WindowHost } {
+    provide { bloody_stoop.HardGuard.Strict, std.os.Libc, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Dns.Live, http.DnsLookup, std.sys.Random.Live, std.sys.TlsRoots.Live, std.tasks.PoolTasks, ui.WindowHost, bloody_stoop_voice.TranscribeNativeRoot, DaemonRpc.Live, HostModel.Live, bloody_stoop_providers.EarlyAction.Defer, bloody_stoop_providers.Transport.Live, bloody_stoop_providers.ModelBackend.Live, bloody_stoop_providers.ModelProvider.Live, HostSocket } {
         run_cli_args(args.view_of())
     }
 }

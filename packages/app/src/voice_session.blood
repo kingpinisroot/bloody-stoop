@@ -1,0 +1,777 @@
+namespace bloody_stoop_app
+
+// Gate 8b productive voice session host (app side): a controllable,
+// frame-driven session core plus Heard -> JobManager routing.
+//
+// Safety invariants (parity with oracle voice/mod.rs and Gate 8a):
+//   - Only VoiceEvent.Heard is routed, and only through the existing
+//     JobManager.run_task, i.e. through the real core planner and the
+//     non-bypassable bloody_stoop.HardGuard effect. Voice NEVER executes
+//     anything directly and NEVER grants approval: VoiceEvent.OnlyClicks
+//     (a spoken "yes" during an approval prompt) is counted and dropped,
+//     the daemon dialog is the only approval path, and
+//     --yes keeps its screenshots-only meaning inside run_task.
+//   - Interrupt cancels a running job only when one is actually active;
+//     Pause/Resume have no JobManager equivalent and are counted as
+//     notices, never silently turned into approvals or task starts.
+//     JobManager is synchronous. An event on this same thread cannot
+//     preempt run_task or its approval dialog. Busy.Asking is not
+//     entered here. Pause/Resume affect the voice engine only.
+//   - No transcript or audio is ever logged here: RouteReport carries
+//     each JobResult for the caller, and VoiceCommandSummary carries
+//     counters only (no text fields at all).
+//   - Audio is processed only while the session is Running. A Faulted
+//     session drops further frames until reset() succeeds against the
+//     live VadOracle; a failed reset keeps the fault latched.
+//   - EOF (MicRead.Eof or finish()) calls VoiceEngine.flush_audio()
+//     explicitly so lookahead frames are judged before the events are
+//     routed. A mic failure stops WITHOUT flushing.
+
+@derive(Copy, Eq, Show)
+pub enum VoiceSessionState {
+    Stopped,
+    Running,
+    Faulted,
+}
+
+// Bounded queue between mic reads and engine processing: at most
+// this many 512-sample frames (~4 s) wait for STT/routing, capping
+// memory. HONEST LIMIT: the live loop drains every SESSION_BATCH (8)
+// frames, far below this bound, so dropped_frames stays 0 in live
+// runs and says NOTHING about pw-record pipe loss while STT/routing
+// blocks reads - that loss is bounded/detected only by the gap abort
+// (SESSION_GAP_ABORT_NS), never proven absent.
+pub const SESSION_QUEUE_MAX: u64 = 128u64
+pub const SESSION_BATCH: u64 = 8u64
+// Gap abort: the live loop measures the wall time from a mic read
+// completing until its processing AND routing finished. A single gap
+// beyond SESSION_GAP_ABORT_NS aborts the session as Overloaded - by
+// 2 s with no reads, the OS pipe (~1 s of audio) has certainly
+// overflowed, so continuing would silently lose audio. This is a
+// single-event tripwire, never a cumulative counter: many small gaps
+// never abort. It detects loss after the fact; it cannot prevent it
+// or claim loss-free capture. pw-record's own internal buffering
+// during one slow batch remains unmeasurable from here.
+pub const SESSION_GAP_ABORT_NS: u64 = 2_000_000_000u64
+
+pub struct VoiceSession {
+    engine: bloody_stoop_voice.VoiceEngine,
+    state: VoiceSessionState,
+    access: str,
+    queue: Vec<Vec<f32>>,
+    dropped_frames: u64,
+    paused: bool,
+    gap_abort_ns: u64,
+    max_gap_ns: u64,
+    gap_aborted: bool,
+    max_batch_ns: u64,
+    unrouted_events: u64,
+}
+
+pub fn VoiceSession.new(
+    busy: bloody_stoop_voice.Busy, language: bloody_stoop_voice.Language, access: str = "safe"
+) -> VoiceSession {
+    VoiceSession {
+        engine: bloody_stoop_voice.VoiceEngine.new(busy, language, true),
+        state: .Stopped,
+        access: if access == "full" { "full" } else { "safe" },
+        queue: [],
+        dropped_frames: 0u64,
+        paused: false,
+        gap_abort_ns: SESSION_GAP_ABORT_NS,
+        max_gap_ns: 0u64,
+        gap_aborted: false,
+        max_batch_ns: 0u64,
+        unrouted_events: 0u64,
+    }
+}
+
+pub fn VoiceSession.state(s: VoiceSession) -> VoiceSessionState {
+    s.state
+}
+
+pub fn VoiceSession.is_running(s: VoiceSession) -> bool {
+    s.state == .Running
+}
+
+pub fn VoiceSession.set_busy(mut s: VoiceSession, busy: bloody_stoop_voice.Busy) {
+    s.engine.set_busy(busy)
+}
+
+// Explicit start: the ONLY transition that makes feed_* accept frames.
+// Returns false (no-op) when already started or faulted: a faulted
+// session must go through reset() first.
+pub fn VoiceSession.start(mut s: VoiceSession) -> bool {
+    if s.state != .Stopped {
+        return false
+    }
+    s.state = .Running
+    true
+}
+
+priv fn VoiceSession.note_events(mut s: VoiceSession, events: [bloody_stoop_voice.VoiceEvent]) {
+    for ev in events {
+        if ev is .Failed(_) {
+            s.state = .Faulted
+        }
+    }
+    if s.engine.vad_broken() {
+        s.state = .Faulted
+    }
+}
+
+// Queue one captured frame for batched processing. Returns false and
+// counts dropped_frames when the bounded queue is full (or the
+// session is not Running): overload is visible, never silent.
+pub fn VoiceSession.queue_frame(mut s: VoiceSession, samples: [f32]) -> bool {
+    if s.state != .Running {
+        // Consistent counting: EVERY rejected frame is counted here
+        // (non-running, faulted, or overflow), never silently dropped.
+        // This counts only OUR queue rejects - pw-record pipe loss
+        // during blocked reads is not measured by this counter.
+        s.dropped_frames += 1u64
+        return false
+    }
+    if s.queue.len() >= SESSION_QUEUE_MAX {
+        s.dropped_frames += 1u64
+        return false
+    }
+    let frame: Vec<f32> = []
+    for i in 0u64..samples.len() {
+        frame.push(samples[i])
+    }
+    s.queue.push(move frame)
+    true
+}
+
+pub fn VoiceSession.queued_frames(s: VoiceSession) -> u64 {
+    s.queue.len()
+}
+
+pub fn VoiceSession.dropped_frames(s: VoiceSession) -> u64 {
+    s.dropped_frames
+}
+
+pub fn VoiceSession.is_paused(s: VoiceSession) -> bool {
+    s.paused
+}
+
+pub fn VoiceSession.unrouted_events(s: VoiceSession) -> u64 {
+    s.unrouted_events
+}
+
+pub fn VoiceSession.max_gap_ns(s: VoiceSession) -> u64 {
+    s.max_gap_ns
+}
+
+pub fn VoiceSession.gap_aborted(s: VoiceSession) -> bool {
+    s.gap_aborted
+}
+
+// Record one processing gap (mic-read completion to routing done).
+// Returns true exactly when THIS gap trips the abort limit; small
+// gaps accumulate only into max_gap_ns, never into an abort.
+pub fn VoiceSession.note_gap(mut s: VoiceSession, dt_ns: u64) -> bool {
+    if dt_ns > s.max_gap_ns {
+        s.max_gap_ns = dt_ns
+    }
+    if dt_ns > s.gap_abort_ns {
+        s.gap_aborted = true
+        return true
+    }
+    false
+}
+
+pub fn VoiceSession.max_batch_ns(s: VoiceSession) -> u64 {
+    s.max_batch_ns
+}
+
+// Drain the queue through the engine, collecting all events.
+pub fn VoiceSession.process_queued(
+    mut s: VoiceSession
+) -> Vec<bloody_stoop_voice.VoiceEvent>
+    needs { bloody_stoop_voice.Transcriber, bloody_stoop_voice.VadOracle }
+{
+    if s.state != .Running {
+        return []
+    }
+    let queued = std.mem.take(mut s.queue)
+    let total = queued.len()
+    let seen: u64 = 0u64
+    let out: Vec<bloody_stoop_voice.VoiceEvent> = []
+    let t0 = std.perf.now_ns()
+    for f in move queued {
+        seen += 1u64
+        let evs = s.feed_frame(f.view_of())
+        for ev in move evs {
+            out.push(move ev)
+        }
+        if s.state == .Faulted {
+            // Mid-batch fault: stop here; the unprocessed remainder
+            // is counted below, never silently swallowed.
+            break
+        }
+    }
+    if seen < total {
+        s.dropped_frames += total - seen
+    }
+    let dt = std.perf.now_ns() - t0
+    if dt > s.max_batch_ns {
+        s.max_batch_ns = dt
+    }
+    out
+}
+
+// Feed one captured PCM frame (512 samples from MicStream; any chunk is
+// accepted, the engine frames it). Returns the events produced, which
+// the caller routes via route_events. While Stopped/Faulted the frame
+// is dropped and an empty vec is returned (visible, not silent loss:
+// the caller can check state()).
+pub fn VoiceSession.feed_frame(
+    mut s: VoiceSession, samples: [f32]
+) -> Vec<bloody_stoop_voice.VoiceEvent>
+    needs { bloody_stoop_voice.Transcriber, bloody_stoop_voice.VadOracle }
+{
+    if s.state != .Running {
+        return []
+    }
+    s.engine.push_audio(samples)
+    s.engine.glance()
+    let events = s.engine.take_events()
+    s.note_events(events.view_of())
+    events
+}
+
+// Feed one MicStream read. Eof and Deaf finish the session with an
+// explicit flush_audio(); Failed faults the session WITHOUT flushing.
+pub fn VoiceSession.feed_mic_read(
+    mut s: VoiceSession, move read: bloody_stoop_voice.MicRead
+) -> Vec<bloody_stoop_voice.VoiceEvent>
+    needs { bloody_stoop_voice.Transcriber, bloody_stoop_voice.VadOracle }
+{
+    if s.state != .Running {
+        return []
+    }
+    match move read {
+        .Frame { samples } => s.feed_frame(samples.view_of()),
+        .Eof => s.finish(),
+        .Deaf => s.finish(),
+        .Failed { .. } => {
+            s.state = .Faulted
+            s.engine.take_events()
+        },
+    }
+}
+
+// EOF/stop: explicitly flush the engine (judges lookahead, pads a
+// partial frame) and return the final events. Ends Stopped, or
+// Faulted when the flush surfaced a failure.
+pub fn VoiceSession.finish(
+    mut s: VoiceSession
+) -> Vec<bloody_stoop_voice.VoiceEvent>
+    needs { bloody_stoop_voice.Transcriber, bloody_stoop_voice.VadOracle }
+{
+    if s.state != .Running {
+        return []
+    }
+    // EOF semantics: the user has stopped speaking. Push enough
+    // trailing silence to exceed the maximum sentence patience
+    // (VOICE_UNFINISHED = 60 frames) so an active sentence ENDS here
+    // instead of leaking into a restart; flush_audio() then judges
+    // any lookahead lag. A broken VAD drops the push and faults below.
+    let zeros: Vec<f32> = []
+    for _i in 0u64..((bloody_stoop_voice.VOICE_UNFINISHED + 1u64) * bloody_stoop_voice.SEG_FRAME) {
+        zeros.push(0.0f32)
+    }
+    s.engine.push_audio(zeros.view_of())
+    s.engine.flush_audio()
+    let events = s.engine.take_events()
+    s.state = .Stopped
+    s.note_events(events.view_of())
+    events
+}
+
+// Explicit recovery from a faulted/broken VAD state. Only a confirmed
+// source reset clears the fault; on Err the session stays Faulted and
+// the error is returned to the caller (never claimed as recovered).
+pub fn VoiceSession.reset(
+    mut s: VoiceSession
+) -> Result<(), bloody_stoop_voice.VadError>
+    needs { bloody_stoop_voice.VadOracle }
+{
+    match s.engine.reset_vad() {
+        .Ok(()) => {
+            s.state = .Stopped
+            .Ok(())
+        },
+        .Err(e) => {
+            // A failed reset latches Faulted even from Running/Stopped:
+            // the session must not silently keep accepting audio.
+            s.state = .Faulted
+            .Err(move e)
+        },
+    }
+}
+
+pub struct RouteReport {
+    // One JobResult per routed Heard command, in order. These are the
+    // existing JobManager results (planner/HardGuard outcomes); they are
+    // returned to the caller, never printed or logged by the session.
+    results: Vec<JobResult>,
+    heard: u64,
+    routed_ok: u64,
+    routed_err: u64,
+    only_clicks: u64,
+    interrupts: u64,
+    pauses: u64,
+    resumes: u64,
+    failures: u64,
+    // Last routed error reason (redacted, task text never included).
+    last_error: str,
+    hearing: bool,
+    hearing_seen: bool,
+}
+
+// Route engine events through the existing JobManager. Heard commands
+// run the full run_task path (instant matching, core planner, Hard
+// Guard, safe/full approval rules); every other event is a counted
+// notice with NO job side effect, except Interrupt which cancels an
+// actually-active job. Spoken approval (OnlyClicks) changes nothing.
+pub fn VoiceSession.route_events(
+    mut s: VoiceSession,
+    mut mgr: JobManager,
+    move events: Vec<bloody_stoop_voice.VoiceEvent>,
+) -> RouteReport
+    needs { bloody_stoop.HardGuard, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, DaemonRpc, HostModel }
+{
+    let rep = RouteReport {
+        results: [],
+        heard: 0u64,
+        routed_ok: 0u64,
+        routed_err: 0u64,
+        only_clicks: 0u64,
+        interrupts: 0u64,
+        pauses: 0u64,
+        resumes: 0u64,
+        failures: 0u64,
+        last_error: "",
+        hearing: false,
+        hearing_seen: false,
+    }
+    for ev in move events {
+        match move ev {
+            .Heard(text) => {
+                rep.heard += 1u64
+                let res = mgr.run_task(
+                    TaskRequest { task: move text, access: s.access.clone(), wait: true },
+                    .All,
+                )
+                if res.is_error {
+                    rep.routed_err += 1u64
+                    rep.last_error = job_error_text(res.json)
+                } else {
+                    rep.routed_ok += 1u64
+                }
+                rep.results.push(move res)
+            },
+            .Interrupt(_) => {
+                rep.interrupts += 1u64
+                if mgr.active_id is .Some(_) {
+                    let _ = mgr.cancel(.None)
+                }
+            },
+            .OnlyClicks => {
+                rep.only_clicks += 1u64
+            },
+            .Pause => {
+                rep.pauses += 1u64
+                s.paused = true
+                s.set_busy(.Paused)
+            },
+            .Resume => {
+                rep.resumes += 1u64
+                if s.paused {
+                    s.paused = false
+                    s.set_busy(.No)
+                }
+            },
+            .Failed(_) => {
+                rep.failures += 1u64
+                s.state = .Faulted
+            },
+            .Live => {},
+            .Hearing(on) => {
+                rep.hearing_seen = true
+                rep.hearing = on
+            },
+            .Late(_) => {},
+            .Loading(_) => {},
+            .TalkOver(_) => {},
+            .NotUnderstood => {},
+        }
+    }
+    rep
+}
+
+@derive(Copy, Eq, Show)
+pub enum VoiceEnd {
+    MicEof,
+    MicDeaf,
+    MicFailed,
+    FrameLimit,
+    VadFaulted,
+    Overloaded,
+}
+
+// Counters-only summary of one live voice command run. Deliberately has
+// NO text field: the CLI prints these numbers, never a transcript.
+pub struct VoiceCommandSummary {
+    end: VoiceEnd,
+    frames_done: u64,
+    heard: u64,
+    routed_ok: u64,
+    routed_err: u64,
+    only_clicks: u64,
+    interrupts: u64,
+    pauses: u64,
+    resumes: u64,
+    failures: u64,
+    last_error: str,
+    hearing: bool,
+    hearing_seen: bool,
+    dropped_frames: u64,
+    max_gap_ns: u64,
+    gap_aborted: bool,
+    max_batch_ns: u64,
+    unrouted_events: u64,
+}
+
+// Terminal-status mapping: a faulted session (e.g. flush failure at
+// EOF) overrides MicEof/MicDeaf/FrameLimit with VadFaulted so the CLI
+// exits non-zero instead of reporting a clean end.
+pub fn end_after_finish(was: VoiceEnd, state: VoiceSessionState) -> VoiceEnd {
+    // Cause preservation: a mic failure faults the session by design,
+    // but the terminal cause stays MicFailed (never re-labelled as a
+    // VAD fault). Flush faults on MicEof/MicDeaf/FrameLimit do become
+    // VadFaulted.
+    if was == .MicFailed {
+        return .MicFailed
+    }
+    if state == .Faulted {
+        .VadFaulted
+    } else {
+        was
+    }
+}
+
+priv fn add_route(mut acc: VoiceCommandSummary, rep: RouteReport) {
+    acc.heard += rep.heard
+    acc.routed_ok += rep.routed_ok
+    acc.routed_err += rep.routed_err
+    acc.only_clicks += rep.only_clicks
+    acc.interrupts += rep.interrupts
+    acc.pauses += rep.pauses
+    acc.resumes += rep.resumes
+    acc.failures += rep.failures
+    if rep.hearing_seen {
+        acc.hearing = rep.hearing
+        acc.hearing_seen = true
+    }
+    if !rep.last_error.is_empty() {
+        acc.last_error = rep.last_error.clone()
+    }
+}
+
+// Route one batch with the engine marked busy, like a running agent:
+// Heard commands execute synchronously through JobManager while the
+// engine is in Busy.Agent, then the session returns to idle.
+priv fn route_batch(
+    mut s: VoiceSession,
+    mut mgr: JobManager,
+    move events: Vec<bloody_stoop_voice.VoiceEvent>,
+) -> RouteReport
+    needs { bloody_stoop.HardGuard, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, DaemonRpc, HostModel }
+{
+    s.set_busy(.Agent)
+    let rep = s.route_events(mut mgr, move events)
+    if s.is_paused() {
+        s.set_busy(.Paused)
+    } else {
+        s.set_busy(.No)
+    }
+    rep
+}
+
+priv fn empty_route_report() -> RouteReport {
+    RouteReport {
+        results: [],
+        heard: 0u64,
+        routed_ok: 0u64,
+        routed_err: 0u64,
+        only_clicks: 0u64,
+        interrupts: 0u64,
+        pauses: 0u64,
+        resumes: 0u64,
+        failures: 0u64,
+        last_error: "",
+        hearing: false,
+        hearing_seen: false,
+    }
+}
+
+// Guarded routing: the gap since t0 (mic-read completion) is
+// checked BEFORE EACH event, not just around the whole batch. If
+// processing or a previous event's routing already exceeded the gap
+// limit, no further events are executed: the remaining ones (current
+// included) are counted in unrouted_events. A latched gap_aborted
+// from an earlier batch is respected on entry the same way, so a
+// terminal tail after a drain abort is never routed. This guarantees
+// a slow batch is never executed late and silently; it cannot
+// retroactively prevent pipe loss that already happened during
+// processing (no loss-free claim).
+pub fn VoiceSession.route_guarded(
+    mut s: VoiceSession, mut mgr: JobManager, t0_ns: u64,
+    move events: Vec<bloody_stoop_voice.VoiceEvent>,
+) -> RouteReport
+    needs { bloody_stoop.HardGuard, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, DaemonRpc, HostModel }
+{
+    if s.gap_aborted {
+        s.unrouted_events += events.len()
+        return empty_route_report()
+    }
+    let rep = empty_route_report()
+    let total = events.len()
+    let idx: u64 = 0u64
+    for ev in move events {
+        if s.note_gap(std.perf.now_ns() - t0_ns) {
+            s.unrouted_events += total - idx
+            return rep
+        }
+        let one: Vec<bloody_stoop_voice.VoiceEvent> = []
+        one.push(move ev)
+        let r = route_batch(mut s, mut mgr, move one)
+        rep.heard += r.heard
+        rep.routed_ok += r.routed_ok
+        rep.routed_err += r.routed_err
+        rep.only_clicks += r.only_clicks
+        rep.interrupts += r.interrupts
+        rep.pauses += r.pauses
+        rep.resumes += r.resumes
+        rep.failures += r.failures
+        if !r.last_error.is_empty() {
+            rep.last_error = r.last_error.clone()
+        }
+        if r.hearing_seen {
+            rep.hearing_seen = true
+            rep.hearing = r.hearing
+        }
+        for res in move r.results {
+            rep.results.push(move res)
+        }
+        idx += 1u64
+    }
+    let _aborted_again = s.note_gap(std.perf.now_ns() - t0_ns)
+    rep
+}
+
+// Terminal mapping for EOF/deaf/frame-limit/mic-failure ends: a
+// tripped gap abort becomes Overloaded (exit 1) reliably, except a
+// mic failure whose cause stays MicFailed (also exit 1).
+pub fn terminal_end(was: VoiceEnd, state: VoiceSessionState, gap_aborted: bool) -> VoiceEnd {
+    if was == .MicFailed {
+        return .MicFailed
+    }
+    if gap_aborted {
+        return .Overloaded
+    }
+    end_after_finish(was, state)
+}
+
+// The live control flow's per-frame step, factored for tests: when at
+// least SESSION_BATCH frames are queued, process + route them and
+// measure the FULL gap (processing and routing) via note_gap. Below
+// the batch threshold this is an idle no-op returning an empty report.
+pub fn VoiceSession.pump_if_ready(
+    mut s: VoiceSession, mut mgr: JobManager
+) -> RouteReport
+    needs { bloody_stoop_voice.Transcriber, bloody_stoop_voice.VadOracle, bloody_stoop.HardGuard, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, DaemonRpc, HostModel }
+{
+    if s.queued_frames() < SESSION_BATCH {
+        return empty_route_report()
+    }
+    let t0 = std.perf.now_ns()
+    let evs = s.process_queued()
+    s.route_guarded(mut mgr, t0, move evs)
+}
+
+// Terminal drain used at EOF/deaf/failure/frame-limit: process every
+// queued frame and route the batch (gap measured the same way).
+pub fn VoiceSession.drain_and_route(
+    mut s: VoiceSession, mut mgr: JobManager
+) -> RouteReport
+    needs { bloody_stoop_voice.Transcriber, bloody_stoop_voice.VadOracle, bloody_stoop.HardGuard, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, DaemonRpc, HostModel }
+{
+    let t0 = std.perf.now_ns()
+    let evs = s.process_queued()
+    s.route_guarded(mut mgr, t0, move evs)
+}
+
+// One explicit live run, frame-driven through VoiceSession:
+//   1. Verified models open FIRST (STT pin + Silero VAD pin). On any
+//      model error this returns Err and the microphone is NEVER opened.
+//   2. Only then is MicStream opened and the session started; every mic
+//      read goes through feed_mic_read, so EOF/deaf flush explicitly
+//      via VoiceEngine.flush_audio() and a mic failure stops WITHOUT
+//      flushing. Each batch is routed through JobManager immediately.
+//   3. A VAD fault triggers one explicit reset(): confirmed recovery
+//      restarts the session, a failed reset ends it as VadFaulted.
+//   4. Owners close LIFO (mic stop, VAD, STT) on every path.
+// `max_frames == 0` means no frame limit (EOF / deaf / failure ends).
+pub fn run_voice_session_live(
+    mut mgr: JobManager,
+    models_dir: str,
+    stt_model_id: str,
+    mic_program: str,
+    max_frames: u64,
+    access: str,
+) -> Result<VoiceCommandSummary, bloody_stoop_voice.LocalSttError>
+    needs { bloody_stoop.HardGuard, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, bloody_stoop_voice.TranscribeNativeRoot, DaemonRpc, HostModel }
+{
+    let stt = match try bloody_stoop_voice.open_local_stt_pin(models_dir, stt_model_id) {
+        .Ok(s) => move s,
+        .Err(e) => return .Err(move e),
+    }
+    let vad = match try bloody_stoop_voice.open_silero_vad_pin(models_dir, "vad") {
+        .Ok(v) => move v,
+        .Err(e) => {
+            bloody_stoop_voice.LocalStt.close(move stt)
+            return .Err(move e)
+        },
+    }
+    let stt_h = stt.handles()
+    let vad_h = vad.handles()
+    let session = VoiceSession.new(.No, .Auto, access)
+    let acc = VoiceCommandSummary {
+        end: .MicFailed,
+        frames_done: 0u64,
+        heard: 0u64,
+        routed_ok: 0u64,
+        routed_err: 0u64,
+        only_clicks: 0u64,
+        interrupts: 0u64,
+        pauses: 0u64,
+        resumes: 0u64,
+        failures: 0u64,
+        last_error: "",
+        hearing: false,
+        hearing_seen: false,
+        dropped_frames: 0u64,
+        max_gap_ns: 0u64,
+        gap_aborted: false,
+        max_batch_ns: 0u64,
+        unrouted_events: 0u64,
+    }
+    provide { bloody_stoop_voice.Transcriber.Local(stt_h), bloody_stoop_voice.VadOracle.SileroLive(vad_h) } {
+        match try bloody_stoop_voice.MicStream.open(mic_program) {
+            .Ok(opened) => {
+                let mic = move opened
+                if session.start() {
+                    let stop = false
+                    while !stop && session.is_running() {
+                        if max_frames > 0u64 && acc.frames_done >= max_frames {
+                            let qrep = session.drain_and_route(mut mgr)
+                            add_route(mut acc, qrep)
+                            let ft0 = std.perf.now_ns()
+                            let tail = session.finish()
+                            let rep = session.route_guarded(mut mgr, ft0, move tail)
+                            add_route(mut acc, rep)
+                            acc.end = terminal_end(.FrameLimit, session.state(), session.gap_aborted())
+                            stop = true
+                        } else {
+                            match mic.read_frame() {
+                                .Frame { samples } => {
+                                    acc.frames_done += 1u64
+                                    // Producer step: bounded queue only.
+                                    // The pump (live control flow, also
+                                    // unit-tested) processes + routes in
+                                    // batches and measures the full gap.
+                                    let _accepted = session.queue_frame(samples.view_of())
+                                    let rep = session.pump_if_ready(mut mgr)
+                                    add_route(mut acc, rep)
+                                    if session.gap_aborted() {
+                                        acc.end = .Overloaded
+                                        stop = true
+                                    } else if session.state() == .Faulted {
+                                        match session.reset() {
+                                            .Ok(()) => {
+                                                let _restarted = session.start()
+                                            },
+                                            .Err(_) => {
+                                                acc.end = .VadFaulted
+                                                stop = true
+                                            },
+                                        }
+                                    }
+                                },
+                                .Eof => {
+                                    let qrep = session.drain_and_route(mut mgr)
+                                    add_route(mut acc, qrep)
+                                    let r = bloody_stoop_voice.MicRead.Eof
+                                    let ft0 = std.perf.now_ns()
+                                    let evs = session.feed_mic_read(move r)
+                                    let rep = session.route_guarded(mut mgr, ft0, move evs)
+                                    acc.end = terminal_end(.MicEof, session.state(), session.gap_aborted())
+                                    add_route(mut acc, rep)
+                                    stop = true
+                                },
+                                .Deaf => {
+                                    let qrep = session.drain_and_route(mut mgr)
+                                    add_route(mut acc, qrep)
+                                    let r = bloody_stoop_voice.MicRead.Deaf
+                                    let ft0 = std.perf.now_ns()
+                                    let evs = session.feed_mic_read(move r)
+                                    let rep = session.route_guarded(mut mgr, ft0, move evs)
+                                    acc.end = terminal_end(.MicDeaf, session.state(), session.gap_aborted())
+                                    add_route(mut acc, rep)
+                                    stop = true
+                                },
+                                .Failed { .. } => {
+                                    // Counted as a failure (never a clean
+                                    // end). Queued frames already captured
+                                    // are still processed (no flush), then
+                                    // the failure faults the session.
+                                    acc.failures += 1u64
+                                    let qrep = session.drain_and_route(mut mgr)
+                                    add_route(mut acc, qrep)
+                                    let r = bloody_stoop_voice.MicRead.Failed { detail: "microphone read failed" }
+                                    let ft0 = std.perf.now_ns()
+                                    let evs = session.feed_mic_read(move r)
+                                    let rep = session.route_guarded(mut mgr, ft0, move evs)
+                                    acc.end = terminal_end(.MicFailed, session.state(), session.gap_aborted())
+                                    add_route(mut acc, rep)
+                                    stop = true
+                                },
+                            }
+                        }
+                    }
+                }
+                bloody_stoop_voice.MicStream.stop(move mic)
+            },
+            .Err(_) => {
+                // Mic program could not be spawned: no audio captured,
+                // models close below, summary reports MicFailed.
+                acc.end = .MicFailed
+            },
+        }
+    }
+    acc.dropped_frames = session.dropped_frames()
+    acc.max_gap_ns = session.max_gap_ns()
+    acc.gap_aborted = session.gap_aborted()
+    acc.max_batch_ns = session.max_batch_ns()
+    acc.unrouted_events = session.unrouted_events()
+    bloody_stoop_voice.discard_stt_handles(move stt_h)
+    bloody_stoop_voice.discard_vad_handles(move vad_h)
+    bloody_stoop_voice.SileroVad.close(move vad)
+    bloody_stoop_voice.LocalStt.close(move stt)
+    .Ok(acc)
+}

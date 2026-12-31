@@ -5,6 +5,7 @@
 #include <gio/gunixfdlist.h>
 #include <poll.h>
 #include <signal.h>
+#include <spawn.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -30,6 +31,7 @@
 #define MUTTER_PATH "/org/gnome/Mutter/DisplayConfig"
 #define NOTIFY_BUS "org.freedesktop.Notifications"
 #define NOTIFY_PATH "/org/freedesktop/Notifications"
+#define PORTAL_START_INVALID_RESULT 2
 
 // ---------------------------------------------------------------------------
 // Low-level POSIX FD / SCM_RIGHTS / monotonic clock helpers
@@ -44,6 +46,38 @@ uint64_t bs_clock_monotonic_us(void) {
         return 0;
     }
     return (uint64_t)ts.tv_sec * 1000000ULL + (uint64_t)ts.tv_nsec / 1000ULL;
+}
+
+// The callback runs synchronously on the daemon thread. No Blood borrows
+// survive a call into GLib, and the PipeWire threads never see the handle.
+extern int32_t bs_poll_turn(uint64_t);
+static _Thread_local uint64_t turn_handle;
+static _Thread_local uint64_t clip_deadline_ms;
+
+void bs_turn_bind(uint64_t handle) { turn_handle = handle; }
+int32_t bs_turn_interrupted(void) {
+    return turn_handle ? bs_poll_turn(turn_handle) : 0;
+}
+uint64_t bs_wall_ms(void) { return (uint64_t)(g_get_real_time() / 1000); }
+void bs_clip_deadline(uint64_t deadline) { clip_deadline_ms = deadline; }
+static int clip_timeout(void) {
+    uint64_t now = bs_clock_monotonic_us() / 1000;
+    if (!clip_deadline_ms) return 2000;
+    if (now >= clip_deadline_ms) return 1;
+    return (int)MIN(clip_deadline_ms - now, 2000);
+}
+
+int32_t bs_read_keymap(int32_t fd, uint8_t *dst, size_t size) {
+    struct stat st;
+    if (!size || !dst || fstat(fd, &st) || !S_ISREG(st.st_mode) ||
+        st.st_size < (off_t)size) return -EINVAL;
+    for (size_t pos = 0; pos < size;) {
+        ssize_t got = pread(fd, dst + pos, size - pos, (off_t)pos);
+        if (got < 0 && errno == EINTR) continue;
+        if (got <= 0) return -EIO;
+        pos += (size_t)got;
+    }
+    return 0;
 }
 
 int32_t bs_fd_set_nonblocking(int32_t fd, int32_t nonblock) {
@@ -261,7 +295,7 @@ static void copy_err(uint8_t *buf, size_t cap, const char *msg) {
 }
 
 static char *dup_cstr(const uint8_t *bytes, size_t len) {
-    if (len > 65536) {
+    if (len > 65536 || (bytes == NULL && len != 0)) {
         return NULL;
     }
     for (size_t i = 0; i < len; i++) {
@@ -318,12 +352,14 @@ static int32_t copy_gstring_out(GString *g, uint8_t *out_buf, size_t out_cap, si
     return 0;
 }
 
-static char *make_request_path(GDBusConnection *bus, const char *token) {
+static char *make_handle_path(GDBusConnection *bus, const char *kind, const char *token) {
     const char *unique = g_dbus_connection_get_unique_name(bus);
     if (unique == NULL || unique[0] != ':') {
         return NULL;
     }
-    GString *san = g_string_new("/org/freedesktop/portal/desktop/request/");
+    GString *san = g_string_new(PORTAL_PATH "/");
+    g_string_append(san, kind);
+    g_string_append_c(san, '/');
     for (const char *p = unique + 1; *p != 0; p++) {
         g_string_append_c(san, *p == '.' ? '_' : *p);
     }
@@ -339,7 +375,94 @@ static char *next_handle_token(void) {
 }
 
 typedef struct {
+    GMainContext *ctx;
+    GDBusConnection *bus;
+    guint subscription;
+    char *path;
+    GHashTable *early_closed;
+    gboolean ended;
+} SessionWatch;
+
+static _Thread_local SessionWatch *current_watch;
+
+static void portal_closed(GDBusConnection *bus, const char *sender, const char *path,
+                          const char *iface, const char *signal, GVariant *args, gpointer data) {
+    (void)bus; (void)sender; (void)iface; (void)signal; (void)args;
+    SessionWatch *w = data;
+    if (g_strcmp0(path, w->path) == 0) {
+        w->ended = TRUE;
+    } else if (w->early_closed) {
+        if (g_hash_table_size(w->early_closed) >= 256) w->ended = TRUE;
+        else g_hash_table_add(w->early_closed, g_strdup(path));
+    }
+}
+
+static SessionWatch *portal_session_watch(GDBusConnection *bus, char *predicted_path) {
+    SessionWatch *w = g_new0(SessionWatch, 1);
+    w->bus = g_object_ref(bus);
+    w->path = predicted_path;
+    w->early_closed = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+    w->ctx = g_main_context_new();
+    g_main_context_push_thread_default(w->ctx);
+    w->subscription = g_dbus_connection_signal_subscribe(bus, PORTAL_BUS, SESSION_IFACE,
+        "Closed", NULL, NULL, G_DBUS_SIGNAL_FLAGS_NONE, portal_closed, w, NULL);
+    g_main_context_pop_thread_default(w->ctx);
+    return w;
+}
+
+int32_t bs_portal_session_closed_poll(uint64_t handle) {
+    SessionWatch *w = (SessionWatch *)(uintptr_t)handle;
+    if (!w) return -EINVAL;
+    for (int i = 0; i < 16 && g_main_context_iteration(w->ctx, FALSE); ++i) {}
+    return w->ended || g_dbus_connection_is_closed(w->bus);
+}
+
+void bs_portal_session_closed_close(uint64_t handle) {
+    SessionWatch *w = (SessionWatch *)(uintptr_t)handle;
+    if (!w) return;
+    if (current_watch == w) current_watch = NULL;
+    g_dbus_connection_signal_unsubscribe(w->bus, w->subscription);
+    g_main_context_unref(w->ctx);
+    g_object_unref(w->bus);
+    g_clear_pointer(&w->early_closed, g_hash_table_unref);
+    g_free(w->path);
+    g_free(w);
+}
+
+extern int32_t bs_pw_broken(uint64_t handle);
+
+typedef struct {
     GMainLoop *loop;
+    int eis_fd;
+    const uint64_t *pw;
+    size_t count;
+} WaitSources;
+
+static gboolean interrupt_wait(gpointer data) {
+    WaitSources *w = data;
+    struct pollfd fd = { .fd = w->eis_fd, .events = POLLRDHUP };
+    gboolean stop = bs_turn_interrupted() ||
+        (current_watch && bs_portal_session_closed_poll((uint64_t)(uintptr_t)current_watch)) ||
+        (fd.fd >= 0 && poll(&fd, 1, 0) > 0);
+    for (size_t i = 0; !stop && i < w->count; ++i) stop = bs_pw_broken(w->pw[i]);
+    if (!stop) return G_SOURCE_CONTINUE;
+    g_main_loop_quit(w->loop);
+    return G_SOURCE_REMOVE;
+}
+
+static void run_interruptible(GMainLoop *loop, int eis_fd, const uint64_t *pw, size_t count) {
+    WaitSources sources = {loop, eis_fd, pw, count};
+    GSource *poller = g_timeout_source_new(8);
+    g_source_set_callback(poller, interrupt_wait, &sources, NULL);
+    g_source_attach(poller, g_main_loop_get_context(loop));
+    g_main_loop_run(loop);
+    g_source_destroy(poller);
+    g_source_unref(poller);
+}
+
+typedef struct {
+    GMainLoop *loop;
+    const char *path;
     gboolean got_response;
     guint32 response_code;
     GVariant *results;
@@ -355,11 +478,10 @@ static void on_request_response(GDBusConnection *conn,
                                 gpointer user_data) {
     (void)conn;
     (void)sender_name;
-    (void)object_path;
     (void)interface_name;
     (void)signal_name;
     RequestWait *w = (RequestWait *)user_data;
-    if (w->got_response) {
+    if (w->got_response || g_strcmp0(object_path, w->path) != 0) {
         return;
     }
     if (parameters != NULL && g_variant_is_of_type(parameters, G_VARIANT_TYPE("(ua{sv})"))) {
@@ -374,6 +496,108 @@ static gboolean on_wait_timeout(gpointer user_data) {
     w->timed_out = TRUE;
     g_main_loop_quit(w->loop);
     return G_SOURCE_REMOVE;
+}
+
+typedef struct {
+    GMainLoop *loop;
+    GVariant *reply;
+    GError *error;
+    gboolean done;
+} RequestMethod;
+
+static void on_request_method_done(GObject *source, GAsyncResult *result, gpointer data) {
+    RequestMethod *method = data;
+    method->reply = g_dbus_connection_call_finish(G_DBUS_CONNECTION(source), result, &method->error);
+    method->done = TRUE;
+    g_main_loop_quit(method->loop);
+}
+
+static GVariant *call_interruptible(GDBusConnection *bus, const char *name, const char *path,
+                                    const char *iface, const char *method, GVariant *params,
+                                    const GVariantType *reply_type, int timeout, int eis_fd,
+                                    const uint64_t *pw, size_t count, GError **error) {
+    // Keep early signals queued on the caller's context until the reply identifies the request.
+    g_autoptr(GMainContext) ctx = g_main_context_new();
+    g_autoptr(GMainLoop) loop = g_main_loop_new(ctx, FALSE);
+    g_autoptr(GCancellable) cancel = g_cancellable_new();
+    RequestMethod call = { .loop = loop };
+    g_main_context_push_thread_default(ctx);
+    g_dbus_connection_call(bus, name, path, iface, method, params, reply_type,
+        G_DBUS_CALL_FLAGS_NONE, timeout, cancel, on_request_method_done, &call);
+    g_main_context_pop_thread_default(ctx);
+    run_interruptible(loop, eis_fd, pw, count);
+    gboolean cancelled = FALSE;
+    if (!call.done) {
+        cancelled = TRUE;
+        g_cancellable_cancel(cancel);
+        while (!call.done) g_main_context_iteration(ctx, TRUE);
+    }
+    if (cancelled && call.reply != NULL) {
+        g_clear_pointer(&call.reply, g_variant_unref);
+        if (call.error == NULL) {
+            g_set_error_literal(&call.error, G_IO_ERROR, G_IO_ERROR_CANCELLED, "Operation was cancelled");
+        }
+    }
+    if (error) *error = call.error;
+    else g_clear_error(&call.error);
+    return call.reply;
+}
+
+typedef struct {
+    GMainLoop *loop;
+    GVariant *reply;
+    GUnixFDList *out_fd_list;
+    GError *error;
+    gboolean done;
+} RequestFdMethod;
+
+static void on_request_fd_method_done(GObject *source, GAsyncResult *result, gpointer data) {
+    RequestFdMethod *method = data;
+    method->reply = g_dbus_connection_call_with_unix_fd_list_finish(
+        G_DBUS_CONNECTION(source), &method->out_fd_list, result, &method->error);
+    method->done = TRUE;
+    g_main_loop_quit(method->loop);
+}
+
+static GVariant *call_with_unix_fd_list_interruptible(
+    GDBusConnection *bus, const char *name, const char *path,
+    const char *iface, const char *method, GVariant *params,
+    const GVariantType *reply_type, int timeout, GUnixFDList *fd_list,
+    GUnixFDList **out_fd_list, int eis_fd, const uint64_t *pw, size_t count,
+    GError **error) {
+    if (out_fd_list) *out_fd_list = NULL;
+    g_autoptr(GMainContext) ctx = g_main_context_new();
+    g_autoptr(GMainLoop) loop = g_main_loop_new(ctx, FALSE);
+    g_autoptr(GCancellable) cancel = g_cancellable_new();
+    RequestFdMethod call = { .loop = loop };
+    g_main_context_push_thread_default(ctx);
+    g_dbus_connection_call_with_unix_fd_list(
+        bus, name, path, iface, method, params, reply_type,
+        G_DBUS_CALL_FLAGS_NONE, timeout, fd_list, cancel,
+        on_request_fd_method_done, &call);
+    g_main_context_pop_thread_default(ctx);
+    run_interruptible(loop, eis_fd, pw, count);
+    gboolean cancelled = FALSE;
+    if (!call.done) {
+        cancelled = TRUE;
+        g_cancellable_cancel(cancel);
+        while (!call.done) g_main_context_iteration(ctx, TRUE);
+    }
+    if (cancelled && call.reply != NULL) {
+        g_clear_pointer(&call.reply, g_variant_unref);
+        g_clear_object(&call.out_fd_list);
+        if (call.error == NULL) {
+            g_set_error_literal(&call.error, G_IO_ERROR, G_IO_ERROR_CANCELLED, "Operation was cancelled");
+        }
+    }
+    if (call.reply == NULL) {
+        g_clear_object(&call.out_fd_list);
+    }
+    if (out_fd_list) *out_fd_list = call.out_fd_list;
+    else g_clear_object(&call.out_fd_list);
+    if (error) *error = call.error;
+    else g_clear_error(&call.error);
+    return call.reply;
 }
 
 static int32_t portal_call_request(GDBusConnection *bus,
@@ -392,12 +616,14 @@ static int32_t portal_call_request(GDBusConnection *bus,
     memset(&wait, 0, sizeof(wait));
     wait.loop = g_main_loop_new(ctx, FALSE);
 
+    // Queue signals for either request path before making the method call.
+    // This private context dispatches only after we know the returned path.
     guint sub = g_dbus_connection_signal_subscribe(
         bus,
         PORTAL_BUS,
         REQUEST_IFACE,
         "Response",
-        req_path,
+        NULL,
         NULL,
         G_DBUS_SIGNAL_FLAGS_NONE,
         on_request_response,
@@ -405,21 +631,15 @@ static int32_t portal_call_request(GDBusConnection *bus,
         NULL);
 
     GError *err = NULL;
-    GVariant *reply = g_dbus_connection_call_sync(
-        bus,
-        PORTAL_BUS,
-        PORTAL_PATH,
-        iface,
-        method,
-        params,
-        G_VARIANT_TYPE("(o)"),
-        G_DBUS_CALL_FLAGS_NONE,
-        timeout_ms > 0 ? timeout_ms : 30000,
-        NULL,
-        &err);
+    GVariant *reply = call_interruptible(bus, PORTAL_BUS, PORTAL_PATH, iface, method, params,
+        G_VARIANT_TYPE("(o)"), timeout_ms > 0 ? MIN(timeout_ms, 5000) : 5000, -1, NULL, 0, &err);
 
     if (reply == NULL) {
         g_dbus_connection_signal_unsubscribe(bus, sub);
+        if (req_path != NULL) {
+            g_dbus_connection_call(bus, PORTAL_BUS, req_path, REQUEST_IFACE, "Close",
+                NULL, NULL, G_DBUS_CALL_FLAGS_NONE, 1000, NULL, NULL, NULL);
+        }
         copy_err(err_buf, err_cap, err != NULL ? err->message : "portal call failed");
         g_clear_error(&err);
         g_main_loop_unref(wait.loop);
@@ -428,25 +648,7 @@ static int32_t portal_call_request(GDBusConnection *bus,
         return -EIO;
     }
 
-    const char *returned_path = NULL;
-    g_variant_get(reply, "(&o)", &returned_path);
-    gboolean resubbed = FALSE;
-    if (returned_path != NULL && strcmp(returned_path, req_path) != 0) {
-        g_dbus_connection_signal_unsubscribe(bus, sub);
-        sub = g_dbus_connection_signal_subscribe(
-            bus,
-            PORTAL_BUS,
-            REQUEST_IFACE,
-            "Response",
-            returned_path,
-            NULL,
-            G_DBUS_SIGNAL_FLAGS_NONE,
-            on_request_response,
-            &wait,
-            NULL);
-        resubbed = TRUE;
-    }
-    (void)resubbed;
+    g_variant_get(reply, "(&o)", &wait.path);
 
     GSource *timer = NULL;
     if (timeout_ms > 0) {
@@ -456,7 +658,7 @@ static int32_t portal_call_request(GDBusConnection *bus,
     }
 
     if (!wait.got_response) {
-        g_main_loop_run(wait.loop);
+        run_interruptible(wait.loop, -1, NULL, 0);
     }
 
     if (timer != NULL) {
@@ -465,10 +667,9 @@ static int32_t portal_call_request(GDBusConnection *bus,
     }
     g_dbus_connection_signal_unsubscribe(bus, sub);
 
-    if (wait.timed_out && !wait.got_response && returned_path != NULL) {
-        g_dbus_connection_call_sync(
-            bus, PORTAL_BUS, returned_path, REQUEST_IFACE, "Close",
-            NULL, NULL, G_DBUS_CALL_FLAGS_NONE, 1000, NULL, NULL);
+    if (!wait.got_response) {
+        g_dbus_connection_call(bus, PORTAL_BUS, wait.path, REQUEST_IFACE, "Close",
+            NULL, NULL, G_DBUS_CALL_FLAGS_NONE, 1000, NULL, NULL, NULL);
     }
 
     g_variant_unref(reply);
@@ -510,6 +711,9 @@ int32_t bs_portal_ping(void) {
     return (int32_t)glib_major_version;
 }
 
+// Keep this connection alive between Register, CreateSession and Start.
+static GDBusConnection *registered_bus;
+
 int32_t bs_portal_register_app(const uint8_t *app_id,
                                size_t len,
                                uint8_t *err_buf,
@@ -527,12 +731,14 @@ int32_t bs_portal_register_app(const uint8_t *app_id,
         g_free(id);
         return -EIO;
     }
+    g_set_object(&registered_bus, bus);
+    g_dbus_connection_set_exit_on_close(bus, FALSE);
     GVariantBuilder opts;
     g_variant_builder_init(&opts, G_VARIANT_TYPE("a{sv}"));
     GVariant *params = g_variant_new("(sa{sv})", id, &opts);
-    GVariant *reply = g_dbus_connection_call_sync(
+    GVariant *reply = call_interruptible(
         bus, PORTAL_BUS, PORTAL_PATH, REGISTRY_IFACE, "Register",
-        params, NULL, G_DBUS_CALL_FLAGS_NONE, 5000, NULL, &err);
+        params, NULL, 5000, -1, NULL, 0, &err);
     g_free(id);
     g_object_unref(bus);
     if (reply == NULL) {
@@ -556,9 +762,9 @@ int32_t bs_mutter_monitors(uint8_t *out_buf, size_t out_cap, size_t *out_len) {
         return -EIO;
     }
     const char *sig = "(ua((ssss)a(siiddada{sv})a{sv})a(iiduba(ssss)a{sv})a{sv})";
-    GVariant *reply = g_dbus_connection_call_sync(
+    GVariant *reply = call_interruptible(
         bus, MUTTER_BUS, MUTTER_PATH, MUTTER_BUS, "GetCurrentState",
-        NULL, G_VARIANT_TYPE(sig), G_DBUS_CALL_FLAGS_NONE, 5000, NULL, &err);
+        NULL, G_VARIANT_TYPE(sig), 5000, -1, NULL, 0, &err);
     g_object_unref(bus);
     if (reply == NULL) {
         copy_err(out_buf, out_cap, err != NULL ? err->message : "GetCurrentState failed");
@@ -595,7 +801,9 @@ int32_t bs_portal_create_session(const uint8_t *iface,
                                  int32_t timeout_ms,
                                  uint8_t *out_buf,
                                  size_t out_cap,
-                                 size_t *out_len) {
+                                 size_t *out_len,
+                                 uint64_t *closed_watch) {
+    if (closed_watch) *closed_watch = 0;
     if (out_len != NULL) {
         *out_len = 0;
     }
@@ -614,7 +822,7 @@ int32_t bs_portal_create_session(const uint8_t *iface,
     }
     char *htok = next_handle_token();
     char *stok = next_handle_token();
-    char *req_path = make_request_path(bus, htok);
+    char *req_path = make_handle_path(bus, "request", htok);
     if (req_path == NULL) {
         g_free(htok);
         g_free(stok);
@@ -630,6 +838,12 @@ int32_t bs_portal_create_session(const uint8_t *iface,
     g_variant_builder_add(&opts, "{sv}", "session_handle_token", g_variant_new_string(stok));
     GVariant *params = g_variant_new("(a{sv})", &opts);
 
+    SessionWatch *watch = closed_watch ?
+        portal_session_watch(bus, make_handle_path(bus, "session", stok)) : NULL;
+    if (watch) {
+        *closed_watch = (uint64_t)(uintptr_t)watch;
+        current_watch = watch;
+    }
     GVariant *results = NULL;
     int32_t rc = portal_call_request(bus, ifname, "CreateSession", params, req_path, timeout_ms, &results, out_buf, out_cap);
     g_free(htok);
@@ -652,6 +866,17 @@ int32_t bs_portal_create_session(const uint8_t *iface,
         return -EPROTO;
     }
     const char *path_str = g_variant_get_string(sh, NULL);
+    if (!g_variant_is_object_path(path_str)) {
+        g_variant_unref(sh);
+        g_variant_unref(results);
+        return -EPROTO;
+    }
+    if (watch) {
+        watch->ended = watch->ended || g_hash_table_contains(watch->early_closed, path_str);
+        g_clear_pointer(&watch->early_closed, g_hash_table_unref);
+        g_free(watch->path);
+        watch->path = g_strdup(path_str);
+    }
     GString *out = g_string_new(path_str);
     rc = copy_gstring_out(out, out_buf, out_cap, out_len);
     g_string_free(out, TRUE);
@@ -700,7 +925,12 @@ int32_t bs_portal_select_devices(const uint8_t *session_path,
         copy_err(err_buf, err_cap, "invalid session path");
         return -EINVAL;
     }
-    char *rt = (restore_token != NULL && rt_len > 0) ? dup_cstr(restore_token, rt_len) : NULL;
+    char *rt = rt_len > 0 ? dup_cstr(restore_token, rt_len) : NULL;
+    if (rt_len > 0 && !rt) {
+        g_free(sp);
+        copy_err(err_buf, err_cap, "invalid restore token");
+        return -EINVAL;
+    }
     GError *err = NULL;
     GDBusConnection *bus = g_bus_get_sync(G_BUS_TYPE_SESSION, NULL, &err);
     if (bus == NULL) {
@@ -711,7 +941,7 @@ int32_t bs_portal_select_devices(const uint8_t *session_path,
         return -EIO;
     }
     char *htok = next_handle_token();
-    char *req_path = make_request_path(bus, htok);
+    char *req_path = make_handle_path(bus, "request", htok);
 
     GVariantBuilder opts;
     g_variant_builder_init(&opts, G_VARIANT_TYPE("a{sv}"));
@@ -748,7 +978,12 @@ int32_t bs_portal_select_sources(const uint8_t *session_path,
         copy_err(err_buf, err_cap, "invalid session path");
         return -EINVAL;
     }
-    char *rt = (restore_token != NULL && rt_len > 0) ? dup_cstr(restore_token, rt_len) : NULL;
+    char *rt = rt_len > 0 ? dup_cstr(restore_token, rt_len) : NULL;
+    if (rt_len > 0 && !rt) {
+        g_free(sp);
+        copy_err(err_buf, err_cap, "invalid restore token");
+        return -EINVAL;
+    }
     GError *err = NULL;
     GDBusConnection *bus = g_bus_get_sync(G_BUS_TYPE_SESSION, NULL, &err);
     if (bus == NULL) {
@@ -759,7 +994,7 @@ int32_t bs_portal_select_sources(const uint8_t *session_path,
         return -EIO;
     }
     char *htok = next_handle_token();
-    char *req_path = make_request_path(bus, htok);
+    char *req_path = make_handle_path(bus, "request", htok);
 
     GVariantBuilder opts;
     g_variant_builder_init(&opts, G_VARIANT_TYPE("a{sv}"));
@@ -803,9 +1038,9 @@ int32_t bs_portal_request_clipboard(const uint8_t *session_path,
     GVariantBuilder opts;
     g_variant_builder_init(&opts, G_VARIANT_TYPE("a{sv}"));
     GVariant *params = g_variant_new("(oa{sv})", sp, &opts);
-    GVariant *reply = g_dbus_connection_call_sync(
+    GVariant *reply = call_interruptible(
         bus, PORTAL_BUS, PORTAL_PATH, CLIPBOARD_IFACE, "RequestClipboard",
-        params, NULL, G_DBUS_CALL_FLAGS_NONE, 5000, NULL, &err);
+        params, NULL, 5000, -1, NULL, 0, &err);
     g_free(sp);
     g_object_unref(bus);
     if (reply == NULL) {
@@ -815,6 +1050,11 @@ int32_t bs_portal_request_clipboard(const uint8_t *session_path,
     }
     g_variant_unref(reply);
     return 0;
+}
+
+static gboolean optional_result_type(GVariant *dict, const char *key, const GVariantType *type) {
+    g_autoptr(GVariant) value = g_variant_lookup_value(dict, key, NULL);
+    return !value || g_variant_is_of_type(value, type);
 }
 
 int32_t bs_portal_start(const uint8_t *iface,
@@ -846,7 +1086,7 @@ int32_t bs_portal_start(const uint8_t *iface,
         return -EIO;
     }
     char *htok = next_handle_token();
-    char *req_path = make_request_path(bus, htok);
+    char *req_path = make_handle_path(bus, "request", htok);
 
     GVariantBuilder opts;
     g_variant_builder_init(&opts, G_VARIANT_TYPE("a{sv}"));
@@ -863,6 +1103,13 @@ int32_t bs_portal_start(const uint8_t *iface,
     if (rc != 0) {
         return rc;
     }
+    if (!optional_result_type(results, "devices", G_VARIANT_TYPE_UINT32) ||
+        !optional_result_type(results, "clipboard_enabled", G_VARIANT_TYPE_BOOLEAN) ||
+        !optional_result_type(results, "restore_token", G_VARIANT_TYPE_STRING) ||
+        !optional_result_type(results, "streams", G_VARIANT_TYPE("a(ua{sv})"))) {
+        g_variant_unref(results);
+        return PORTAL_START_INVALID_RESULT;
+    }
 
     guint32 devices = 0;
     g_variant_lookup(results, "devices", "u", &devices);
@@ -870,6 +1117,10 @@ int32_t bs_portal_start(const uint8_t *iface,
     g_variant_lookup(results, "clipboard_enabled", "b", &clip_enabled);
     const char *restore_tok = NULL;
     g_variant_lookup(results, "restore_token", "&s", &restore_tok);
+    if (restore_tok && strlen(restore_tok) > 4096) {
+        g_variant_unref(results);
+        return PORTAL_START_INVALID_RESULT;
+    }
 
     GString *json = g_string_new("{");
     g_string_append_printf(json, "\"devices\":%u,\"clipboard_enabled\":%s,",
@@ -890,6 +1141,12 @@ int32_t bs_portal_start(const uint8_t *iface,
             guint32 node_id = 0;
             GVariant *props = NULL;
             g_variant_get(item, "(u@a{sv})", &node_id, &props);
+            if (!optional_result_type(props, "mapping_id", G_VARIANT_TYPE_STRING) ||
+                !optional_result_type(props, "source_type", G_VARIANT_TYPE_UINT32) ||
+                !optional_result_type(props, "position", G_VARIANT_TYPE("(ii)")) ||
+                !optional_result_type(props, "size", G_VARIANT_TYPE("(ii)"))) {
+                rc = PORTAL_START_INVALID_RESULT;
+            }
             if (i > 0) {
                 g_string_append_c(json, ',');
             }
@@ -915,15 +1172,21 @@ int32_t bs_portal_start(const uint8_t *iface,
             g_string_append_c(json, '}');
             g_variant_unref(props);
             g_variant_unref(item);
+            if (rc || json->len > out_cap) {
+                rc = PORTAL_START_INVALID_RESULT;
+                break;
+            }
         }
         g_variant_unref(streams);
     }
     g_string_append(json, "]}");
     g_variant_unref(results);
 
-    rc = copy_gstring_out(json, out_buf, out_cap, out_len);
+    if (rc == 0) rc = copy_gstring_out(json, out_buf, out_cap, out_len);
     g_string_free(json, TRUE);
-    return rc;
+    // The successful Response consumed the restore token, even if the caller
+    // cannot use the grant or store its serialized metadata.
+    return rc == 0 ? 0 : PORTAL_START_INVALID_RESULT;
 }
 
 static int32_t call_returning_fd(const char *iface,
@@ -940,10 +1203,11 @@ static int32_t call_returning_fd(const char *iface,
         return -EIO;
     }
     GUnixFDList *fd_list = NULL;
-    GVariant *reply = g_dbus_connection_call_with_unix_fd_list_sync(
+    GVariant *reply = call_with_unix_fd_list_interruptible(
         bus, PORTAL_BUS, PORTAL_PATH, iface, method,
-        params, G_VARIANT_TYPE("(h)"), G_DBUS_CALL_FLAGS_NONE,
-        5000, NULL, &fd_list, NULL, &err);
+        params, G_VARIANT_TYPE("(h)"),
+        strcmp(iface, CLIPBOARD_IFACE) == 0 ? clip_timeout() : 2000,
+        NULL, &fd_list, -1, NULL, 0, &err);
     g_object_unref(bus);
     if (reply == NULL) {
         copy_err(err_buf, err_cap, err != NULL ? err->message : "portal fd call failed");
@@ -975,36 +1239,73 @@ static int32_t call_returning_fd(const char *iface,
     return clo;
 }
 
-int32_t bs_portal_connect_to_eis(const uint8_t *session_path,
-                                 size_t sp_len,
-                                 uint8_t *err_buf,
-                                 size_t err_cap) {
-    char *sp = dup_cstr(session_path, sp_len);
-    if (sp == NULL) {
-        copy_err(err_buf, err_cap, "invalid session path");
-        return -EINVAL;
+typedef struct {
+    GMainContext *ctx;
+    GCancellable *cancel;
+    gboolean done;
+    int fd;
+} PortalFdRequest;
+
+static void portal_fd_done(GObject *source, GAsyncResult *result, gpointer data) {
+    PortalFdRequest *req = data;
+    g_autoptr(GUnixFDList) fds = NULL;
+    g_autoptr(GVariant) reply = g_dbus_connection_call_with_unix_fd_list_finish(
+        G_DBUS_CONNECTION(source), &fds, result, NULL);
+    if (reply && fds) {
+        int index = -1;
+        g_variant_get(reply, "(h)", &index);
+        if (index >= 0 && index < g_unix_fd_list_get_length(fds)) {
+            int fd = g_unix_fd_list_get(fds, index, NULL);
+            if (fd >= 0) {
+                req->fd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+                close(fd);
+            }
+        }
     }
-    GVariantBuilder opts;
-    g_variant_builder_init(&opts, G_VARIANT_TYPE("a{sv}"));
-    GVariant *params = g_variant_new("(oa{sv})", sp, &opts);
-    g_free(sp);
-    return call_returning_fd(REMOTEDESKTOP_IFACE, "ConnectToEIS", params, err_buf, err_cap);
+    req->done = TRUE;
 }
 
-int32_t bs_portal_open_pipewire_remote(const uint8_t *session_path,
-                                       size_t sp_len,
-                                       uint8_t *err_buf,
-                                       size_t err_cap) {
-    char *sp = dup_cstr(session_path, sp_len);
-    if (sp == NULL) {
-        copy_err(err_buf, err_cap, "invalid session path");
-        return -EINVAL;
-    }
+uint64_t bs_portal_fd_begin(const uint8_t *session_path, size_t sp_len, _Bool eis) {
+    g_autofree char *sp = dup_cstr(session_path, sp_len);
+    if (!sp || !g_variant_is_object_path(sp)) return 0;
+    g_autoptr(GDBusConnection) bus = g_bus_get_sync(G_BUS_TYPE_SESSION, NULL, NULL);
+    if (!bus) return 0;
+    PortalFdRequest *req = g_new0(PortalFdRequest, 1);
+    req->ctx = g_main_context_new();
+    req->cancel = g_cancellable_new();
+    req->fd = -1;
     GVariantBuilder opts;
     g_variant_builder_init(&opts, G_VARIANT_TYPE("a{sv}"));
-    GVariant *params = g_variant_new("(oa{sv})", sp, &opts);
-    g_free(sp);
-    return call_returning_fd(SCREENCAST_IFACE, "OpenPipeWireRemote", params, err_buf, err_cap);
+    g_main_context_push_thread_default(req->ctx);
+    g_dbus_connection_call_with_unix_fd_list(bus, PORTAL_BUS, PORTAL_PATH,
+        eis ? REMOTEDESKTOP_IFACE : SCREENCAST_IFACE,
+        eis ? "ConnectToEIS" : "OpenPipeWireRemote",
+        g_variant_new("(oa{sv})", sp, &opts), G_VARIANT_TYPE("(h)"),
+        G_DBUS_CALL_FLAGS_NONE, 2000, NULL, req->cancel, portal_fd_done, req);
+    g_main_context_pop_thread_default(req->ctx);
+    return (uint64_t)(uintptr_t)req;
+}
+
+int32_t bs_portal_fd_poll(uint64_t handle, int32_t *fd) {
+    PortalFdRequest *req = (PortalFdRequest *)(uintptr_t)handle;
+    if (!req || !fd) return -EINVAL;
+    while (!req->done && g_main_context_iteration(req->ctx, FALSE)) {}
+    if (!req->done) return 0;
+    if (req->fd < 0) return -EIO;
+    *fd = req->fd;
+    req->fd = -1;
+    return 1;
+}
+
+void bs_portal_fd_close(uint64_t handle) {
+    PortalFdRequest *req = (PortalFdRequest *)(uintptr_t)handle;
+    if (!req) return;
+    g_cancellable_cancel(req->cancel);
+    while (!req->done) g_main_context_iteration(req->ctx, TRUE);
+    if (req->fd >= 0) close(req->fd);
+    g_object_unref(req->cancel);
+    g_main_context_unref(req->ctx);
+    g_free(req);
 }
 
 // ---------------------------------------------------------------------------
@@ -1023,6 +1324,8 @@ typedef struct {
 
 static void clip_push_event(ClipWatch *cw, char *json_str) {
     if (g_queue_get_length(cw->events) >= 1024) {
+        g_queue_clear_full(cw->events, g_free);
+        g_queue_push_tail(cw->events, g_strdup("{\"kind\":\"closed\"}"));
         g_free(json_str);
         return;
     }
@@ -1243,9 +1546,9 @@ int32_t bs_clip_set_selection(const uint8_t *session_path,
     g_variant_builder_init(&opts, G_VARIANT_TYPE("a{sv}"));
     g_variant_builder_add(&opts, "{sv}", "mime_types", g_variant_builder_end(&arr));
     GVariant *params = g_variant_new("(oa{sv})", sp, &opts);
-    GVariant *reply = g_dbus_connection_call_sync(
+    GVariant *reply = call_interruptible(
         bus, PORTAL_BUS, PORTAL_PATH, CLIPBOARD_IFACE, "SetSelection",
-        params, NULL, G_DBUS_CALL_FLAGS_NONE, 5000, NULL, &err);
+        params, NULL, clip_timeout(), -1, NULL, 0, &err);
     g_free(sp);
     g_free(mimes);
     g_object_unref(bus);
@@ -1313,9 +1616,9 @@ int32_t bs_clip_selection_write_done(const uint8_t *session_path,
         return -EIO;
     }
     GVariant *params = g_variant_new("(oub)", sp, (guint32)serial, success != 0);
-    GVariant *reply = g_dbus_connection_call_sync(
+    GVariant *reply = call_interruptible(
         bus, PORTAL_BUS, PORTAL_PATH, CLIPBOARD_IFACE, "SelectionWriteDone",
-        params, NULL, G_DBUS_CALL_FLAGS_NONE, 5000, NULL, &err);
+        params, NULL, clip_timeout(), -1, NULL, 0, &err);
     g_free(sp);
     g_object_unref(bus);
     if (reply == NULL) {
@@ -1405,9 +1708,9 @@ int32_t bs_notify_close(uint32_t id) {
         g_clear_error(&err);
         return -EIO;
     }
-    GVariant *reply = g_dbus_connection_call_sync(
+    GVariant *reply = call_interruptible(
         bus, NOTIFY_BUS, NOTIFY_PATH, NOTIFY_BUS, "CloseNotification",
-        g_variant_new("(u)", (guint32)id), NULL, G_DBUS_CALL_FLAGS_NONE, 2000, NULL, &err);
+        g_variant_new("(u)", (guint32)id), NULL, 2000, -1, NULL, 0, &err);
     g_object_unref(bus);
     if (reply == NULL) {
         g_clear_error(&err);
@@ -1453,7 +1756,11 @@ int32_t bs_notify_ask(const uint8_t *app_name,
                       uint8_t urgency,
                       int32_t expire_timeout,
                       int32_t timeout_ms,
+                      int32_t eis_fd,
+                      const uint64_t *pw,
+                      size_t pw_count,
                       uint32_t *out_id) {
+    const gint64 deadline = g_get_monotonic_time() + (gint64)MAX(timeout_ms, 0) * 1000;
     if (out_id != NULL) {
         *out_id = 0;
     }
@@ -1536,9 +1843,12 @@ int32_t bs_notify_ask(const uint8_t *app_name,
     g_free(b);
     g_free(actions_nl);
 
-    GVariant *reply = g_dbus_connection_call_sync(
+    g_autoptr(GError) call_error = NULL;
+    gint64 remaining = deadline - g_get_monotonic_time();
+    int method_timeout = timeout_ms > 0 ? (int)CLAMP((remaining + 999) / 1000, 1, 5000) : 5000;
+    GVariant *reply = call_interruptible(
         bus, NOTIFY_BUS, NOTIFY_PATH, NOTIFY_BUS, "Notify",
-        params, G_VARIANT_TYPE("(u)"), G_DBUS_CALL_FLAGS_NONE, 5000, NULL, NULL);
+        params, G_VARIANT_TYPE("(u)"), method_timeout, eis_fd, pw, pw_count, &call_error);
     if (reply == NULL) {
         g_dbus_connection_signal_unsubscribe(bus, sub_act);
         g_dbus_connection_signal_unsubscribe(bus, sub_cls);
@@ -1547,7 +1857,8 @@ int32_t bs_notify_ask(const uint8_t *app_name,
         g_main_context_unref(ctx);
         g_object_unref(bus);
         g_free(allow);
-        return -EIO;
+        return g_error_matches(call_error, G_IO_ERROR, G_IO_ERROR_CANCELLED) ||
+            (timeout_ms > 0 && g_get_monotonic_time() >= deadline) ? 2 : -EIO;
     }
     g_variant_get(reply, "(u)", &nw.target_id);
     g_variant_unref(reply);
@@ -1557,14 +1868,15 @@ int32_t bs_notify_ask(const uint8_t *app_name,
     }
 
     GSource *timer = NULL;
-    if (timeout_ms > 0) {
-        timer = g_timeout_source_new((guint)timeout_ms);
+    if (timeout_ms > 0 && g_get_monotonic_time() < deadline) {
+        timer = g_timeout_source_new(0);
+        g_source_set_ready_time(timer, deadline);
         g_source_set_callback(timer, on_notify_timeout, &nw, NULL);
         g_source_attach(timer, ctx);
     }
 
-    if (!nw.done) {
-        g_main_loop_run(nw.loop);
+    if (timer != NULL) {
+        run_interruptible(nw.loop, eis_fd, pw, pw_count);
     }
 
     if (timer != NULL) {
@@ -1579,7 +1891,7 @@ int32_t bs_notify_ask(const uint8_t *app_name,
     g_main_context_unref(ctx);
     g_object_unref(bus);
     g_free(allow);
-    if (nw.timed_out) {
+    if (nw.timed_out || !nw.done || g_get_monotonic_time() >= deadline) {
         return 2;
     }
     return nw.allowed ? 1 : 0;
@@ -1605,8 +1917,8 @@ int32_t bs_notify_show(const uint8_t *app_name,
     char *t = dup_cstr(title, title_len);
     char *b = dup_cstr(body, body_len);
     char *actions_nl = dup_cstr(actions_nl_raw, actions_len);
-    char *de = (desktop_entry != NULL && de_len > 0) ? dup_cstr(desktop_entry, de_len) : NULL;
-    if (app == NULL || t == NULL || b == NULL || actions_nl == NULL) {
+    char *de = de_len > 0 ? dup_cstr(desktop_entry, de_len) : NULL;
+    if (app == NULL || t == NULL || b == NULL || actions_nl == NULL || (de_len > 0 && !de)) {
         g_free(app);
         g_free(t);
         g_free(b);
@@ -1658,9 +1970,9 @@ int32_t bs_notify_show(const uint8_t *app_name,
     g_free(actions_nl);
     g_free(de);
 
-    GVariant *reply = g_dbus_connection_call_sync(
+    GVariant *reply = call_interruptible(
         bus, NOTIFY_BUS, NOTIFY_PATH, NOTIFY_BUS, "Notify",
-        params, G_VARIANT_TYPE("(u)"), G_DBUS_CALL_FLAGS_NONE, 5000, NULL, &err);
+        params, G_VARIANT_TYPE("(u)"), 5000, -1, NULL, 0, &err);
     g_object_unref(bus);
     if (reply == NULL) {
         g_clear_error(&err);
@@ -1738,7 +2050,7 @@ uint64_t bs_shortcuts_open(const uint8_t *shortcut_id,
     size_t sp_len = 0;
     int32_t rc = bs_portal_create_session(
         (const uint8_t *)SHORTCUTS_IFACE, strlen(SHORTCUTS_IFACE),
-        timeout_ms, sp_buf, sizeof(sp_buf) - 1, &sp_len);
+        timeout_ms, sp_buf, sizeof(sp_buf) - 1, &sp_len, NULL);
     if (rc != 0 || sp_len == 0) {
         g_free(sid);
         g_free(d);
@@ -1767,7 +2079,7 @@ uint64_t bs_shortcuts_open(const uint8_t *shortcut_id,
     g_main_context_pop_thread_default(sw->ctx);
 
     char *htok = next_handle_token();
-    char *req_path = make_request_path(bus, htok);
+    char *req_path = make_handle_path(bus, "request", htok);
 
     GVariantBuilder info;
     g_variant_builder_init(&info, G_VARIANT_TYPE("a{sv}"));
@@ -1998,6 +2310,7 @@ static int valid_single_component(const char *s) {
 static int open_anchored_0700_dir(const char *base_dir,
                                   const char *sub_dir,
                                   int create_sub,
+                                  gboolean create_base,
                                   uint8_t *err_buf,
                                   size_t err_cap) {
     if (base_dir == NULL || base_dir[0] == 0 || !valid_single_component(sub_dir)) {
@@ -2042,6 +2355,27 @@ static int open_anchored_0700_dir(const char *base_dir,
             return -EINVAL;
         }
         int next_fd = openat(cur_fd, comp, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (next_fd < 0 && errno == ENOENT && create_base) {
+            struct stat parent;
+            if (fstat(cur_fd, &parent) < 0 || parent.st_uid != getuid() || (parent.st_mode & 0022)) {
+                close(cur_fd);
+                copy_err(err_buf, err_cap, "unsafe parent for state directory");
+                return -EPERM;
+            }
+            if (mkdirat(cur_fd, comp, 0700) == 0 || errno == EEXIST) {
+                next_fd = openat(cur_fd, comp, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+                if (next_fd >= 0) {
+                    struct stat created;
+                    if (fstat(next_fd, &created) < 0 || created.st_uid != getuid() || (created.st_mode & 0022)) {
+                        close(next_fd);
+                        close(cur_fd);
+                        copy_err(err_buf, err_cap, "unsafe state directory");
+                        return -EPERM;
+                    }
+                    (void)fsync(cur_fd);
+                }
+            }
+        }
         if (next_fd < 0) {
             int e = errno;
             close(cur_fd);
@@ -2118,7 +2452,7 @@ int32_t bs_secure_token_write(const uint8_t *base_dir,
         return -EINVAL;
     }
 
-    int dirfd = open_anchored_0700_dir(base, sub, 1, err_buf, err_cap);
+    int dirfd = open_anchored_0700_dir(base, sub, 1, TRUE, err_buf, err_cap);
     g_free(base);
     g_free(sub);
     if (dirfd < 0) {
@@ -2190,6 +2524,26 @@ int32_t bs_secure_token_write(const uint8_t *base_dir,
     return 0;
 }
 
+static int secure_token_metadata(const struct stat *st, uid_t owner, uint8_t *err_buf, size_t err_cap) {
+    if (!S_ISREG(st->st_mode)) {
+        copy_err(err_buf, err_cap, "token is not a regular file");
+        return -EPERM;
+    }
+    if (st->st_uid != owner) {
+        copy_err(err_buf, err_cap, "token owner mismatch");
+        return -EPERM;
+    }
+    if ((st->st_mode & 0777) != 0600) {
+        copy_err(err_buf, err_cap, "token mode must be 0600");
+        return -EPERM;
+    }
+    if (st->st_nlink != 1) {
+        copy_err(err_buf, err_cap, "token hardlink rejected (nlink != 1)");
+        return -EPERM;
+    }
+    return 0;
+}
+
 // Returns: 0 = read ok, 1 = not found (ENOENT), <0 = security/IO error.
 int32_t bs_secure_token_read(const uint8_t *base_dir,
                              size_t base_len,
@@ -2216,7 +2570,7 @@ int32_t bs_secure_token_read(const uint8_t *base_dir,
         return -EINVAL;
     }
 
-    int dirfd = open_anchored_0700_dir(base, sub, 0, err_buf, err_cap);
+    int dirfd = open_anchored_0700_dir(base, sub, 0, FALSE, err_buf, err_cap);
     g_free(base);
     g_free(sub);
     if (dirfd < 0) {
@@ -2227,7 +2581,7 @@ int32_t bs_secure_token_read(const uint8_t *base_dir,
         return dirfd;
     }
 
-    int fd = openat(dirfd, fname, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    int fd = openat(dirfd, fname, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
     int open_err = errno;
     close(dirfd);
     g_free(fname);
@@ -2246,25 +2600,10 @@ int32_t bs_secure_token_read(const uint8_t *base_dir,
         copy_err(err_buf, err_cap, "fstat token failed");
         return -e;
     }
-    if (!S_ISREG(st.st_mode)) {
+    int metadata = secure_token_metadata(&st, getuid(), err_buf, err_cap);
+    if (metadata != 0) {
         close(fd);
-        copy_err(err_buf, err_cap, "token is not a regular file");
-        return -EPERM;
-    }
-    if (st.st_uid != getuid()) {
-        close(fd);
-        copy_err(err_buf, err_cap, "token owner mismatch");
-        return -EPERM;
-    }
-    if ((st.st_mode & 0777) != 0600) {
-        close(fd);
-        copy_err(err_buf, err_cap, "token mode must be 0600");
-        return -EPERM;
-    }
-    if (st.st_nlink != 1) {
-        close(fd);
-        copy_err(err_buf, err_cap, "token hardlink rejected (nlink != 1)");
-        return -EPERM;
+        return metadata;
     }
     if (st.st_size < 0 || (uint64_t)st.st_size > (uint64_t)out_cap) {
         close(fd);
@@ -2312,7 +2651,7 @@ int32_t bs_secure_token_remove(const uint8_t *base_dir,
         copy_err(err_buf, err_cap, "invalid token remove arguments");
         return -EINVAL;
     }
-    int dirfd = open_anchored_0700_dir(base, sub, 0, err_buf, err_cap);
+    int dirfd = open_anchored_0700_dir(base, sub, 0, FALSE, err_buf, err_cap);
     g_free(base);
     g_free(sub);
     if (dirfd < 0) {
@@ -2343,6 +2682,7 @@ int32_t bs_unix_listen_anchored(const uint8_t *base_dir,
                                 size_t sock_len,
                                 uint8_t *err_buf,
                                 size_t err_cap) {
+    signal(SIGPIPE, SIG_IGN);
     char *base = dup_cstr(base_dir, base_len);
     char *sub = dup_cstr(sub_dir, sub_len);
     char *sname = dup_cstr(sock_name, sock_len);
@@ -2353,7 +2693,7 @@ int32_t bs_unix_listen_anchored(const uint8_t *base_dir,
         copy_err(err_buf, err_cap, "invalid socket path");
         return -EINVAL;
     }
-    int dirfd = open_anchored_0700_dir(base, sub, 1, err_buf, err_cap);
+    int dirfd = open_anchored_0700_dir(base, sub, 1, FALSE, err_buf, err_cap);
     if (dirfd < 0) {
         g_free(base);
         g_free(sub);
@@ -2480,7 +2820,7 @@ int32_t bs_unix_connect_anchored(const uint8_t *base_dir,
         copy_err(err_buf, err_cap, "invalid socket path");
         return -EINVAL;
     }
-    int dirfd = open_anchored_0700_dir(base, sub, 0, err_buf, err_cap);
+    int dirfd = open_anchored_0700_dir(base, sub, 0, FALSE, err_buf, err_cap);
     if (dirfd < 0) {
         g_free(base);
         g_free(sub);
@@ -2587,9 +2927,26 @@ int32_t bs_spawn_orb_subprocess(const uint8_t *exe_path,
         return -e;
     }
 
-    pid_t pid = fork();
-    if (pid < 0) {
-        int e = errno;
+    // GLib and PipeWire may have helper threads. Keep allocation and all
+    // environment processing in the parent and pass only X11 settings.
+    char **env = g_new0(char *, 1);
+    const char *names[] = { "HOME", "DISPLAY", "XAUTHORITY", "LANG", "LC_ALL" };
+    for (size_t i = 0; i < G_N_ELEMENTS(names); ++i) {
+        const char *value = g_getenv(names[i]);
+        if (value) env = g_environ_setenv(env, names[i], value, TRUE);
+    }
+    pid_t pid;
+    char *argv[] = {exe, "orb", NULL};
+    posix_spawn_file_actions_t actions;
+    int e = posix_spawn_file_actions_init(&actions);
+    if (!e) {
+        e = posix_spawn_file_actions_adddup2(&actions, in_pipe[0], STDIN_FILENO);
+        if (!e) e = posix_spawn_file_actions_adddup2(&actions, out_pipe[1], STDOUT_FILENO);
+        if (!e) e = posix_spawn(&pid, exe, &actions, NULL, argv, env);
+        posix_spawn_file_actions_destroy(&actions);
+    }
+    g_strfreev(env);
+    if (e) {
         close(in_pipe[0]);
         close(in_pipe[1]);
         close(out_pipe[0]);
@@ -2597,24 +2954,6 @@ int32_t bs_spawn_orb_subprocess(const uint8_t *exe_path,
         g_free(exe);
         return -e;
     }
-    if (pid == 0) {
-        // Child: wire stdin/stdout, strip WAYLAND_DISPLAY & WAYLAND_SOCKET so X11/XWayland is used.
-        (void)dup2(in_pipe[0], STDIN_FILENO);
-        (void)dup2(out_pipe[1], STDOUT_FILENO);
-        close(in_pipe[0]);
-        close(in_pipe[1]);
-        close(out_pipe[0]);
-        close(out_pipe[1]);
-        unsetenv("WAYLAND_DISPLAY");
-        unsetenv("WAYLAND_SOCKET");
-        char *argv[3];
-        argv[0] = exe;
-        argv[1] = "orb";
-        argv[2] = NULL;
-        execv(exe, argv);
-        _exit(127);
-    }
-
     g_free(exe);
     close(in_pipe[0]);
     close(out_pipe[1]);
@@ -2632,7 +2971,18 @@ int32_t bs_reap_child(int32_t pid, int32_t send_term) {
         (void)kill((pid_t)pid, SIGTERM);
     }
     int status = 0;
-    pid_t rc = waitpid((pid_t)pid, &status, WNOHANG);
+    pid_t rc;
+    for (int i = 0; ; ++i) {
+        rc = waitpid((pid_t)pid, &status, WNOHANG);
+        if (rc < 0 && errno == EINTR) continue;
+        if (rc != 0 || !send_term) break;
+        if (i >= 20) {
+            (void)kill((pid_t)pid, SIGKILL);
+            do { rc = waitpid((pid_t)pid, &status, 0); } while (rc < 0 && errno == EINTR);
+            break;
+        }
+        bs_sleep_ms(2);
+    }
     if (rc < 0) {
         return -errno;
     }

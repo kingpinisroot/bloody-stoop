@@ -119,7 +119,9 @@ test "capture_settle_marker_extends_to_lag" {
     assert !wait.ready_now
     assert !wait.should_early_encode
     assert wait.deadline_ms == 3000u64
-    let ready = settle_evaluate(1700u64, 1000u64, 1000u64, .None, opts, true)
+    let marked = settle_evaluate(1700u64, 1000u64, 1000u64, .None, opts, true)
+    assert marked.ready_now && marked.settled
+    let ready = settle_evaluate(1700u64, 1000u64, 1000u64, .None, opts, false)
     assert ready.ready_now
     assert ready.settled
 }
@@ -365,7 +367,7 @@ test "capture_early_cache_miss_on_different_encoding_params" {
     // request. Removing max_pixels/quality from the cache key must turn this red.
     let rgba = solid_rgba(40000u64, 10u8, 20u8, 30u8, 255u8)
     let cache = early_cache_new()
-    early_cache_prepare(mut cache, 7u64, rgba.view_of(), 200u32, 200u32, 10000u32, 10u8)?
+    early_cache_prepare(mut cache, 7u64, rgba.view_of(), 200u32, 200u32, 10000u32, 10u8)
     let shot = early_cache_finish(mut cache, 7u64, rgba.view_of(), 200u32, 200u32, 40000u32, 90u8)?
     assert shot.image_width == 200u32
     assert shot.image_height == 200u32
@@ -374,14 +376,14 @@ test "capture_early_cache_miss_on_different_encoding_params" {
 
     // Quality-only change misses as well.
     let cache_q = early_cache_new()
-    early_cache_prepare(mut cache_q, 7u64, rgba.view_of(), 200u32, 200u32, 40000u32, 10u8)?
+    early_cache_prepare(mut cache_q, 7u64, rgba.view_of(), 200u32, 200u32, 40000u32, 10u8)
     let shot_q = early_cache_finish(mut cache_q, 7u64, rgba.view_of(), 200u32, 200u32, 40000u32, 90u8)?
     assert shot_q.image_width == 200u32
     assert cache_q.reuse_count == 0u64
 
     // Same source bytes but different source dims are a different picture.
     let cache_d = early_cache_new()
-    early_cache_prepare(mut cache_d, 7u64, rgba.view_of(), 200u32, 200u32, 40000u32, 90u8)?
+    early_cache_prepare(mut cache_d, 7u64, rgba.view_of(), 200u32, 200u32, 40000u32, 90u8)
     let shot_d = early_cache_finish(mut cache_d, 7u64, rgba.view_of(), 100u32, 100u32, 40000u32, 90u8)?
     assert shot_d.image_width == 100u32
     assert shot_d.image_height == 100u32
@@ -392,7 +394,7 @@ test "capture_early_cache_reuse_on_identical_key" {
     // Full key match (seq + source identity + params) still reuses the encode.
     let rgba = solid_rgba(40000u64, 10u8, 20u8, 30u8, 255u8)
     let cache = early_cache_new()
-    early_cache_prepare(mut cache, 7u64, rgba.view_of(), 200u32, 200u32, 10000u32, 10u8)?
+    early_cache_prepare(mut cache, 7u64, rgba.view_of(), 200u32, 200u32, 10000u32, 10u8)
     let shot = early_cache_finish(mut cache, 7u64, rgba.view_of(), 200u32, 200u32, 10000u32, 10u8)?
     assert shot.image_width == 100u32
     assert shot.image_height == 100u32
@@ -409,12 +411,12 @@ test "capture_early_cache_reuse_on_identical_key" {
 test "capture_early_cache_prepare_reencodes_on_same_seq_pixel_mutation" {
     let rgba_a = solid_rgba(40000u64, 10u8, 20u8, 30u8, 255u8)
     let cache = early_cache_new()
-    early_cache_prepare(mut cache, 7u64, rgba_a.view_of(), 200u32, 200u32, 40000u32, 85u8)?
+    early_cache_prepare(mut cache, 7u64, rgba_a.view_of(), 200u32, 200u32, 40000u32, 85u8)
     assert cache.encode_count == 1u64
 
     let rgba_b = solid_rgba(40000u64, 10u8, 20u8, 30u8, 255u8)
     rgba_b[0] = 99u8
-    early_cache_prepare(mut cache, 7u64, rgba_b.view_of(), 200u32, 200u32, 40000u32, 85u8)?
+    early_cache_prepare(mut cache, 7u64, rgba_b.view_of(), 200u32, 200u32, 40000u32, 85u8)
     assert cache.encode_count == 2u64
     assert cache.cached_source.view_of() == rgba_b.view_of()
 
@@ -423,4 +425,25 @@ test "capture_early_cache_prepare_reencodes_on_same_seq_pixel_mutation" {
     assert shot.image_height == 200u32
     assert cache.reuse_count == 1u64
     assert cache.encode_count == 2u64
+}
+
+test "r4_capture_ready_wins_at_extended_marker_deadline" {
+    let opts = SettleOpts { calm_ms: 120, react_ms: 250, timeout_ms: 5 }
+    let waiting = settle_evaluate(1699,1000,1000,.None,opts,true)
+    assert !waiting.ready_now && waiting.deadline_ms == 1700
+    let tie = settle_evaluate(1700,1000,1000,.None,opts,true)
+    assert tie.ready_now && tie.settled
+    let moving = settle_evaluate(1700,1000,1690,.None,opts,true)
+    assert moving.ready_now && !moving.settled
+}
+
+test "r4_early_encoder_error_belongs_to_a_single_final_frame" {
+    let cache = early_cache_new()
+    let malformed: Vec<u8> = [0]
+    early_cache_prepare(mut cache,1,malformed.view_of(),100,100,10000,80)
+    assert (try early_cache_finish(mut cache,1,malformed.view_of(),100,100,10000,80)) is .Err(_)
+    assert cache.encode_count == 1 && cache.reuse_count == 1
+    let valid = solid_rgba(10000,10,20,30,255)
+    let shot = early_cache_finish(mut cache,2,valid.view_of(),100,100,10000,80)?
+    assert !shot.jpeg.is_empty() && cache.encode_count == 2 && cache.reuse_count == 1
 }

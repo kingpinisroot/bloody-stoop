@@ -41,6 +41,33 @@ priv layer Replay: Transport needs { http.Client, std.sys.Process, EarlyAction, 
     }
 }
 
+// Test-batch-only HTTP replay. It is absent from production provider builds.
+pub layer Transport.Scripted(script: str): Transport needs { http.Client, http.ClientStubCtrl, std.sys.Process, EarlyAction, std.sys.Clock } {
+    fn send(mut run: Run, req: http.ClientRequest, _cancel: std.tasks.CancelToken, mut f: Frame) fails { ProviderError } {
+        let parsed = try std.json.Doc.parse(script)
+        let .Ok(doc) = parsed else { fail invalid() }
+        let root = doc.root()
+        let index = http.ClientStubCtrl.request_count()
+        let .Some(step) = root.at(index) else { fail invalid() }
+        let status = match step.get("status") { .Some(n) => n.as_u64() ?? 0u64, .None => 0u64 }
+        let text = match step.get("text") { .Some(n) => n.as_str() ?? "", .None => "" }
+        if status < 100u64 || status > 599u64 || text.is_empty() && status < 300u64 { fail invalid() }
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on(.Post,.Any,status.to_u16(),text)
+        let response = http.Client.open(req) catch { e => fail scrub(e) }
+        let (response_status,_,handle) = response.into_parts()
+        defer http.Client.close_body_quiet(move handle)
+        let bytes = std.bytes.Bytes.new()
+        loop {
+            let chunk = http.Client.read_body(mut handle,16_384) catch { e => fail scrub(e) }
+            if response_status < 300 { feed(mut f,mut run,chunk.data.view_of(),std.sys.Clock.now())? }
+            else { bytes.push_bytes(chunk.data.view_of()) }
+            if chunk.done { break }
+        }
+        if response_status >= 300 { fail http_error(response_status,bytes.to_str() ?? "") }
+    }
+}
+
 priv fn replay(chat: Chat, text: str, size: u64) -> Reply needs { std.sys.Process, std.sys.Fs, std.os.Libc, Transport, http.ClientStubCtrl, std.sys.Random } fails { ProviderError } {
     http.ClientStubCtrl.clear_routes()
     http.ClientStubCtrl.set_chunk_size(size)
@@ -80,6 +107,72 @@ test "sse_done_and_keepalive_lines_ignored" {
     provide { std.sys.Random.Live, std.sys.SystemFs, std.os.Libc, std.sys.SystemProcess, http.Client.Stub(http.ClientStubConfig.empty()), EarlyAction.Defer, std.sys.Clock.Test, Replay } {
         let r = replay(fixture(),": ping\r\n\ndata: [DONE]\n$HELLO$END\ndata: [DONE]\r\n",3)?
         assert r.text == "Hello" && r.calls.is_empty()
+    }
+}
+
+test "core_provider_prepare_submit_feedback_runs_18_batches" {
+    provide { std.sys.Random.Live, std.sys.SystemProcess, std.sys.SystemFs, std.os.Libc, std.sys.Env.Test, std.sys.Clock.Test,
+        std.tasks.Tasks.Deterministic, http.Client.Stub(http.ClientStubConfig.empty()), EarlyAction.Defer, Replay } {
+        let chat = custom("http://localhost:9000","synthetic-model",std.Redacted.new(""))?
+        let run = prepared(chat)?
+        defer close(move run)
+        let source = std.tasks.CancelSource.new()
+        defer source.close()
+        route(429,r#"{"retryDelay":"1s"}"#)
+        assert next_turn(mut run,chat,sample(),source.token())? is .Refresh
+        assert run.pending is .Null
+        let refreshed = prepare(mut run,shot_at("refresh")?,[])?
+        assert refreshed.get_view("system") is .Some(_)
+        assert run.pending is .Null
+
+        let piece = r#"{"actions":[{"action":"key","keys":"a","critical":false}]}"#
+        for i in 1u64..=18u64 {
+            route(200,"${tool_line(piece)}$END")
+            match next_turn(mut run,chat,sample(),source.token())? {
+                .Completed { plan, .. } => assert string(plan,"status") == "act",
+                .Interrupted { .. } => assert false,
+                .Refresh => assert false,
+            }
+            assert run.pending.len() == 1
+            let .Some(step) = run.pending.at_view(0) else { assert false }
+            assert get(step,"step_index").as_u64() == .Some(1)
+            let result = parse(r#"{"step_index":1,"result":"Done."}"#)?
+            let turn = prepare(mut run,shot_at("cycle-$i")?,[move result])?
+            assert turn.get_view("system") is .Some(_)
+            assert run.pending is .Null
+        }
+        assert http.ClientStubCtrl.request_count() == 19u64
+    }
+}
+
+test "core_provider_partial_feedback_resolves_pending_and_stops" {
+    provide { std.sys.Random.Live, std.sys.SystemProcess, std.sys.SystemFs, std.os.Libc, std.sys.Env.Test, std.sys.Clock.Test,
+        std.tasks.Tasks.Deterministic, http.Client.Stub(http.ClientStubConfig.empty()), EarlyAction.Defer, Replay } {
+        let chat = custom("http://localhost:9000","synthetic-model",std.Redacted.new(""))?
+        let run = prepared(chat)?
+        defer close(move run)
+        let source = std.tasks.CancelSource.new()
+        defer source.close()
+
+        route(200,"${tool_line(r#"{"actions":[{"action":"key","keys":"a","critical":false}]}"#)}$END")
+        assert next_turn(mut run,chat,sample(),source.token())? is .Completed { .. }
+        assert run.pending.len() == 1
+        let .Some(step_a) = run.pending.at_view(0) else { assert false }
+        assert get(step_a,"step_index").as_u64() == .Some(1u64)
+        let done = parse(r#"{"step_index":1,"result":"Done."}"#)?
+        let _ = prepare(mut run,shot_at("a-done")?,[move done])?
+        assert run.pending is .Null
+
+        route(200,"${tool_line(r#"{"actions":[{"action":"key","keys":"b","critical":false}]}"#)}$END")
+        assert next_turn(mut run,chat,sample(),source.token())? is .Completed { .. }
+        assert run.pending.len() == 1
+        let .Some(step_b) = run.pending.at_view(0) else { assert false }
+        assert get(step_b,"step_index").as_u64() == .Some(1u64)
+        let failed = parse(r#"{"step_index":1,"result":"Failed: input failed."}"#)?
+        let _ = prepare(mut run,shot_at("b-failed")?,[move failed])?
+        assert run.pending is .Null
+        assert run.held.is_empty()
+        assert http.ClientStubCtrl.request_count() == 2u64
     }
 }
 

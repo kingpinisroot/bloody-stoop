@@ -18,6 +18,63 @@ pub const VOICE_PAUSE: u64 = 6u64
 pub const VOICE_BRIEF: u64 = 22u64
 pub const VOICE_CALM_MS: u64 = 400u64
 
+// Maximum number of fed-but-not-yet-judged VAD frames retained in the
+// lookahead pending queue. One frame is 512 samples (32 ms / ~2 KiB PCM),
+// so 256 frames bound the queue to ~8.2 s / ~512 KiB even if a source
+// stops judging forever. Real Silero lookahead is 1-2 frames and a single
+// native batch is capped at 16 probs in the shim, so this is far above any
+// legitimate catch-up depth; crossing it means a broken/lying source and
+// fails closed instead of growing without bound.
+pub const VAD_MAX_PENDING_FRAMES: u64 = 256u64
+
+// Result of validating one incoming VAD judgement batch against the
+// engine's frame accounting. Strict, non-lossy contract:
+//   Valid         - batch starts exactly at the next unjudged frame,
+//                   is non-empty, finite and fits the buffered queue
+//   Duplicate     - first_frame is behind the queue base (already judged)
+//   Gap           - first_frame is ahead of the queue base (lost frames)
+//   NegativeFirst - negative first_frame from the source
+//   Empty         - zero probabilities
+//   NonFinite     - a probability is NaN/Inf
+//   TooMany       - batch judges more frames than are buffered
+@derive(Copy, Eq, Show)
+pub enum VadBatchIssue {
+    Valid,
+    Empty,
+    NegativeFirst,
+    Duplicate,
+    Gap,
+    NonFinite,
+    TooMany,
+}
+
+pub fn classify_vad_batch(
+    first_frame: i64, probs: [f32], expected_base: u64, buffered: u64
+) -> VadBatchIssue {
+    if first_frame < 0i64 {
+        return .NegativeFirst
+    }
+    if probs.is_empty() {
+        return .Empty
+    }
+    let first = first_frame.to_u64()
+    if first < expected_base {
+        return .Duplicate
+    }
+    if first > expected_base {
+        return .Gap
+    }
+    if probs.len() > buffered {
+        return .TooMany
+    }
+    for i in 0u64..probs.len() {
+        if !std.f64.is_finite(probs[i].to_f64()) {
+            return .NonFinite
+        }
+    }
+    .Valid
+}
+
 @derive(Copy, Eq, Show)
 pub enum Busy {
     No,
@@ -60,14 +117,47 @@ pub service Transcriber {
     fn glance_ms() -> u64;
 }
 
-pub service VadOracle default VadOracle.Energy {
-    fn probability(frame: [f32]) -> f32;
+// VAD failures are visible values, never silent substitutes:
+//   - NotJudgedYet: the model has a lookahead lag and returned no
+//     probability for this frame yet (the oracle's empty-probs case).
+//   - Failed: the probability source itself failed (busy, closed,
+//     native error). detail is a static text, never audio or paths.
+@derive(Eq, Show)
+pub enum VadError {
+    NotJudgedYet,
+    Failed { detail: str },
 }
 
-// Explicit energy-VAD layer for Gate 8a (NEVER labeled Silero).
+// NO default layer: a live voice session must explicitly provide its
+// probability source (energy heuristic or real Silero). Implicit
+// substitution is exactly what this service shape forbids.
+// One batch of newly judged probabilities: probs[i] is the speech
+// probability of PCM frame (first_frame + i). A source with lookahead
+// lag returns a batch starting at an earlier frame than the one just
+// fed; the engine buffers PCM frames and assigns by first_frame.
+pub struct VadJudgement {
+    first_frame: i64,
+    probs: Vec<f32>,
+}
+
+pub service VadOracle {
+    fn probability(frame: [f32], frame_index: u64) -> Result<VadJudgement, VadError>;
+    // End the stream and return all outstanding judgements, if any.
+    fn flush() -> Result<Option<VadJudgement>, VadError>;
+    fn reset() -> Result<(), VadError>;
+}
+
+// Explicit energy-VAD layer for Gate 8a (NEVER labeled Silero). It is
+// available, but only when a caller provides it by name.
 pub layer VadOracle.Energy: VadOracle {
-    fn probability(frame: [f32]) -> f32 {
-        energy_vad_prob(frame)
+    fn probability(frame: [f32], frame_index: u64) -> Result<VadJudgement, VadError> {
+        .Ok(VadJudgement { first_frame: frame_index.to_i64(), probs: [energy_vad_prob(frame)] })
+    }
+    fn flush() -> Result<Option<VadJudgement>, VadError> {
+        .Ok(.None)
+    }
+    fn reset() -> Result<(), VadError> {
+        .Ok(())
     }
 }
 
@@ -87,7 +177,103 @@ pub struct VoiceEngine {
     draft: Option<str> = .None,
     glanced: u64 = 0u64,
     settled: bool = false,
+    vad_failures: u64 = 0u64,
+    vad_lag: u64 = 0u64,
+    vad_broken: bool = false,
+    // Frames fed to the probability source but not yet judged
+    // (lookahead lag): PCM kept indexed so late judgements are
+    // assigned to the right frame, never dropped or misassigned.
+    pending: Vec<Vec<f32>> = [],
+    pending_base: u64 = 0u64,
+    next_index: u64 = 0u64,
     events: Vec<VoiceEvent> = [],
+}
+
+// Count of frames whose VAD probability source failed (visible in
+// diagnostics; NotJudgedYet lookahead frames are NOT counted).
+pub fn VoiceEngine.vad_failures(e: VoiceEngine) -> u64 {
+    e.vad_failures
+}
+
+pub fn VoiceEngine.vad_broken(e: VoiceEngine) -> bool {
+    e.vad_broken
+}
+
+// Frames buffered awaiting judgement (lookahead lag). They are kept
+// as indexed PCM and assigned their probability by first_frame when
+// the source catches up - never fed as fabricated silence, never
+// dropped silently: the count stays visible here.
+pub fn VoiceEngine.vad_lag_frames(e: VoiceEngine) -> u64 {
+    e.vad_lag
+}
+
+// Explicit recovery after a VAD failure: resets the probability
+// source, the segmenter and the failure state ONLY when the source
+// confirms its reset. If the source reset itself fails, the broken
+// state (and the failure count) is retained and the error returned -
+// reset_vad never claims recovery it did not achieve.
+// Full utterance/wake-session reset: segmenter, draft, sentence
+// classification, attention/quiet state and every buffered PCM frame
+// (including unjudged lookahead frames and the partial-frame rest)
+// are cleared, and frame indexing restarts at 0. Used on VAD failure
+// and on confirmed recovery, so no stale utterance can produce a
+// wake/command after an error.
+priv fn VoiceEngine.reset_utterance(mut e: VoiceEngine, discard_events: bool) {
+    // A queued transition also needs an off notification. In particular,
+    // a consumer may have seen on and still be waiting for a queued off.
+    let queued = std.mem.take(mut e.events)
+    let hearing_off = e.hearing
+    for ev in move queued {
+        if ev is .Hearing(_) {
+            hearing_off = true
+        } else if !discard_events {
+            e.tell(move ev)
+        }
+    }
+    if hearing_off {
+        e.tell(.Hearing(false))
+    }
+    e.segmenter.reset()
+    e.draft = .None
+    e.sentence = .Unknown
+    e.sure = false
+    e.obeyed = false
+    e.alone = false
+    e.quiet = VOICE_ALONE
+    e.attentive = 0u64
+    e.hearing = false
+    e.glanced = 0u64
+    e.settled = false
+    e.rest = []
+    e.pending = []
+    e.pending_base = 0u64
+    e.next_index = 0u64
+    e.vad_lag = 0u64
+}
+
+// Shared visible VAD failure stop: count + event + full utterance
+// reset + source reset (its own failure is a second visible event).
+priv fn VoiceEngine.vad_fail_stop(mut e: VoiceEngine, move detail: str) needs { VadOracle } {
+    e.vad_failures += 1u64
+    e.vad_broken = true
+    e.reset_utterance(true)
+    e.tell(.Failed(move detail))
+    match VadOracle.reset() {
+        .Ok(()) => {},
+        .Err(_) => e.tell(.Failed("vad reset failed")),
+    }
+}
+
+pub fn VoiceEngine.reset_vad(mut e: VoiceEngine) -> Result<(), VadError> needs { VadOracle } {
+    match VadOracle.reset() {
+        .Ok(()) => {
+            e.reset_utterance(false)
+            e.vad_failures = 0u64
+            e.vad_broken = false
+            .Ok(())
+        },
+        .Err(err) => .Err(move err),
+    }
 }
 
 pub fn VoiceEngine.new(busy: Busy = .No, language: Language = .Auto, hands_free: bool = true) -> VoiceEngine {
@@ -102,19 +288,31 @@ pub fn VoiceEngine.set_busy(mut e: VoiceEngine, busy: Busy) {
     e.busy = busy
 }
 
-pub fn VoiceEngine.set_hands_free(mut e: VoiceEngine, on: bool) {
+pub fn VoiceEngine.set_hands_free(mut e: VoiceEngine, on: bool) needs { VadOracle } {
     e.hands_free = on
     e.forget_sentence()
 }
 
-pub fn VoiceEngine.forget_sentence(mut e: VoiceEngine) {
-    e.segmenter.reset()
-    e.rest = []
-    e.sentence = .Unknown
-    e.draft = .None
-    e.attentive = 0u64
+// Full sentence/session reset used by the hands-free toggle and explicit
+// forget. Besides the segmenter/draft state it MUST clear the lookahead
+// machinery: the pending PCM queue, its base index, the fed-frame counter
+// and the lag count - otherwise late judgements from the previous session
+// would be assigned to new audio. The VAD source stream is reset too so
+// its lookahead/recurrent state cannot leak across the reset; a failed
+// source reset is a visible event, never a silent success. The VAD broken
+// latch/failure count are intentionally NOT cleared here: recovery from a
+// hard VAD failure stays the explicit reset_vad() action.
+pub fn VoiceEngine.forget_sentence(mut e: VoiceEngine) needs { VadOracle } {
+    match VadOracle.reset() {
+        .Ok(()) => e.reset_utterance(false),
+        .Err(_) => {
+            e.reset_utterance(true)
+            e.vad_broken = true
+            e.vad_failures += 1u64
+            e.tell(.Failed("vad reset failed"))
+        },
+    }
     e.quiet = 0u64
-    e.attention(false)
 }
 
 pub fn VoiceEngine.take_events(mut e: VoiceEngine) -> Vec<VoiceEvent> {
@@ -305,6 +503,20 @@ pub fn VoiceEngine.push_audio(mut e: VoiceEngine, pcm: [f32]) needs { Transcribe
     if !e.hands_free {
         return
     }
+    if e.vad_broken {
+        // Stopped after a visible VAD failure: audio is dropped (and
+        // the caller can see vad_broken) until reset_vad is called.
+        // No further probability calls are made against a broken source.
+        return
+    }
+    // Validate the entire chunk before any source sees it, even if the
+    // invalid sample would otherwise remain in a partial frame.
+    for i in 0u64..pcm.len() {
+        if !std.f64.is_finite(pcm[i].to_f64()) {
+            e.vad_fail_stop("vad input is not finite")
+            return
+        }
+    }
     for i in 0u64..pcm.len() {
         e.rest.push(pcm[i])
     }
@@ -324,9 +536,65 @@ pub fn VoiceEngine.push_audio(mut e: VoiceEngine, pcm: [f32]) needs { Transcribe
     for fi in 0u64..n_frames {
         let off = fi * SEG_FRAME
         let frame = all.view_of()[off..off + SEG_FRAME]
-        let prob = VadOracle.probability(frame)
+        // Failure handling: NotJudgedYet (lookahead lag) KEEPS the frame
+        // in the indexed pending queue (counted in vad_lag) - it is never
+        // fed to the segmenter as fabricated silence and never dropped.
+        // Failed (including a NaN/Inf probability from any source, a
+        // duplicate/gap batch, or an overgrown pending backlog) is a
+        // hard, visible stop: Failed event with a static detail, queued
+        // stale events discarded, segmenter+draft+pending reset, source
+        // reset (its own failure is a second visible Failed event), and
+        // no further audio until reset_vad.
+        let idx = e.next_index
+        e.next_index += 1u64
+        let owned_frame: Vec<f32> = []
+        for i2 in 0u64..frame.len() {
+            owned_frame.push(frame[i2])
+        }
+        e.pending.push(move owned_frame)
+        e.vad_lag = e.pending.len()
+        if e.pending.len() > VAD_MAX_PENDING_FRAMES {
+            e.vad_fail_stop("vad pending backlog too large")
+            break
+        }
+        match VadOracle.probability(frame, idx) {
+            .Err(.NotJudgedYet) => {},
+            .Err(.Failed { detail }) => {
+                e.vad_fail_stop(detail)
+                return
+            },
+            .Ok(j) => {
+                if !e.apply_vad_batch(j) {
+                    return
+                }
+            },
+        }
+    }
+}
+
+priv fn VoiceEngine.apply_vad_batch(mut e: VoiceEngine, j: VadJudgement) -> bool needs { Transcriber, VadOracle } {
+    let issue = classify_vad_batch(j.first_frame, j.probs.view_of(), e.pending_base, e.pending.len())
+    if issue != .Valid {
+        let reason = match issue {
+            .Duplicate => "vad duplicate judgement",
+            .NonFinite => "vad probability is not finite",
+            _ => "vad judgement out of order",
+        }
+        e.vad_fail_stop(reason)
+        return false
+    }
+    let pending = std.mem.take(mut e.pending)
+    let k: u64 = 0u64
+    for pf in move pending {
+        if k == j.probs.len() {
+            e.pending.push(move pf)
+            continue
+        }
+        let pv = j.probs[k]
+        k += 1u64
         let pat = e.patience()
-        let edge = e.segmenter.push(frame, prob, pat)
+        let prob = clamp_probability(pv)
+        let edge = e.segmenter.push(pf.view_of(), prob, pat)
         match edge {
             .None => {
                 if e.segmenter.active {
@@ -360,6 +628,54 @@ pub fn VoiceEngine.push_audio(mut e: VoiceEngine, pcm: [f32]) needs { Transcribe
             },
         }
     }
+    e.pending_base += k
+    e.vad_lag = e.pending.len()
+    true
+}
+
+// Drain lookahead at EOF. Pad only an existing partial frame, and
+// require the terminal batch to account for every frame still pending.
+pub fn VoiceEngine.flush_audio(mut e: VoiceEngine) needs { Transcriber, VadOracle } {
+    if !e.hands_free || e.vad_broken {
+        return
+    }
+    if !e.rest.is_empty() {
+        let padding: Vec<f32> = []
+        for _i in e.rest.len()..SEG_FRAME {
+            padding.push(0.0f32)
+        }
+        e.push_audio(padding.view_of())
+        if e.vad_broken {
+            return
+        }
+    }
+    match VadOracle.flush() {
+        .Ok(.Some(j)) => {
+            if j.probs.len() < e.pending.len() {
+                e.vad_fail_stop("vad flush left frames unjudged")
+                return
+            }
+            if !e.apply_vad_batch(j) {
+                return
+            }
+        },
+        .Ok(.None) => {
+            if !e.pending.is_empty() {
+                e.vad_fail_stop("vad flush left frames unjudged")
+                return
+            }
+        },
+        .Err(.Failed { detail }) => {
+            e.vad_fail_stop(detail)
+            return
+        },
+        .Err(.NotJudgedYet) => {
+            e.vad_fail_stop("vad flush left frames unjudged")
+            return
+        },
+    }
+    e.next_index = 0u64
+    e.pending_base = 0u64
 }
 
 pub fn VoiceEngine.glance(mut e: VoiceEngine) needs { Transcriber } {

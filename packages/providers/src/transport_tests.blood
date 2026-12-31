@@ -47,7 +47,7 @@ test "silence_watchdog_aborts_silent_stream" {
 test "prod_composition_has_no_tls_none_and_verifies_certs" {
     provide { std.sys.SystemFs, std.os.Libc, std.sys.SystemProcess, std.sys.Clock.Test, std.sys.Env.Test,
         std.sys.Net.Live, std.sys.Poll.Live, std.sys.Dns.Memory, std.sys.Random.Live, std.sys.TlsRoots.Test,
-        std.tasks.Tasks.Deterministic, EarlyAction.Defer, ModelProvider.Live, ModelBackend.Live } {
+        std.tasks.Tasks.Deterministic, EarlyAction.Defer, http.DnsLookup, Transport.Live, ModelProvider.Live, ModelBackend.Live } {
         let code = std.sys.Fs.read_text("packages/providers/src/transport.blood")?
         assert code.contains("provide { http.tls.Live }") && code.contains("tls.TrustStore.system()")
         assert !code.contains("TlsNone") && !code.contains("tls.Unaudited")
@@ -79,7 +79,7 @@ test "prod_composition_has_no_tls_none_and_verifies_certs" {
 test "live_loopback_rejects_untrusted_peer_certificate" {
     provide { std.sys.SystemFs, std.os.Libc, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Env.Test,
         std.sys.Net.Live, std.sys.Poll.Live, std.sys.Dns.Memory, std.sys.Random.Live, std.sys.TlsRoots.Test,
-        std.tasks.Tasks.Deterministic, EarlyAction.Defer, ModelProvider.Live } {
+        std.tasks.Tasks.Deterministic, EarlyAction.Defer, http.DnsLookup, Transport.Live, ModelProvider.Live } {
         let root = test_dir()?
         defer discard_dir(root)
         let cert = "$root/peer.pem"

@@ -33,7 +33,7 @@ pub fn SttError.message(e: SttError) -> str {
         .RedirectRejected { status } => "Speech service: HTTP $status, redirects are not allowed",
         .HttpStatus { status, reason } => "Speech service: HTTP $status, $reason",
         .NetworkFailed => "Speech service: connection failed",
-        .LocalEnginePending => "Local STT engine pending Gate 8b",
+        .LocalEnginePending => "local STT engine unavailable",
     }
 }
 

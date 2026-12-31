@@ -1,0 +1,186 @@
+namespace bloody_stoop_app
+
+// Gate 8b HostModel.Live wiring tests: pure act schema, screenshot
+// image map/pruning, consent gate, fixed error mapping, and the
+// fail-closed open/cancel paths. All screen data is synthetic; no
+// real key, network call, desktop or microphone is touched. The
+// provider submit/replay path itself is covered inside
+// packages/providers (gate6/openai_chat tests); here only the app
+// side mapping around from_prepared is exercised.
+
+test "live_act_schema_matches_oracle_toolbox" {
+    let pixel = host_act_tool_json(.None)
+    let doc = try std.json.Doc.parse(pixel)
+    let .Ok(parsed) = doc else { assert false }
+    let root = parsed.root()
+    let .Some(name_node) = root.get("name") else { assert false }
+    assert (name_node.as_str() ?? "") == "act"
+    assert pixel.contains(r#""required":["actions"]"#)
+    assert pixel.contains(r#""minItems":1"#)
+    assert pixel.contains(r#""additionalProperties":false"#)
+    // Exactly the eight oracle actions, each pinned to its enum name.
+    for name in ["click", "drag", "scroll", "key", "type", "hold", "release", "wait"] {
+        assert pixel.contains("\"enum\":[\"$name\"]")
+    }
+    assert pixel.contains("Pixels from the left edge of the screenshot")
+    assert pixel.contains(r#""enum":["ctrl","shift","alt","super"]"#)
+    assert pixel.contains("button Speichern")
+    assert pixel.contains("field E-Mail")
+    assert pixel.contains("folder Archiv")
+    assert pixel.contains("What is dragged")
+    assert pixel.contains("Wheel clicks. 5 is about half a page.")
+    assert pixel.contains("Does not press Enter")
+    assert pixel.contains("at most 30 seconds")
+    assert pixel.contains("true replaces what is in the field, false adds to it")
+    assert pixel.contains("true if the text goes into a terminal window")
+    assert pixel.contains("cannot easily be undone")
+    // Grid variant: coordinate descriptions switch to 0..grid wording.
+    let grid = host_act_tool_json(.Some(1000u64))
+    assert grid.contains("From 0 at the left edge of the screenshot to 1000 at the right edge")
+    assert grid.contains("From 0 at the top edge of the screenshot to 1000 at the bottom edge")
+    assert !grid.contains("Pixels from the left edge")
+    let gdoc = try std.json.Doc.parse(grid)
+    let .Ok(gparsed) = gdoc else { assert false }
+    let .Some(gname_node) = gparsed.root().get("name") else { assert false }
+    assert (gname_node.as_str() ?? "") == "act"
+}
+
+test "live_image_map_insert_and_pruning" {
+    let images: Map<str, str> = Map.new()
+    assert host_live_images_insert(mut images, r#"{"image_id":"synth-1","data":"AAAA","mime":"image/png"}"#)
+    assert host_live_images_insert(mut images, r#"{"image_id":"synth-2","data":"BBBB","mime":"image/jpeg"}"#)
+    // Missing data or id never enters the map (fail-closed insert).
+    assert !host_live_images_insert(mut images, r#"{"image_id":"synth-3","mime":"image/png"}"#)
+    assert !host_live_images_insert(mut images, r#"{"data":"CCCC"}"#)
+    assert !host_live_images_insert(mut images, r#"{"image_id":"","data":"CCCC"}"#)
+    assert !host_live_images_insert(mut images, r#"{"image_id":"synth-4","data":""}"#)
+    assert images.len() == 2u64
+    // Core-pruned ids are dropped; others stay for later turns.
+    assert host_live_prune_images(mut images, r#"{"pruned_image_ids":["synth-1"]}"#)
+    assert images.len() == 1u64
+    assert images.contains("synth-2")
+    assert !images.contains("synth-1")
+    // Malformed pruning reports fail-closed instead of guessing.
+    assert !host_live_prune_images(mut images, r#"{"pruned_image_ids":"synth-2"}"#)
+    assert !host_live_prune_images(mut images, r#"{"pruned_image_ids":[7]}"#)
+    assert !host_live_prune_images(mut images, "{}")
+}
+
+test "live_shot_json_strips_image_bytes" {
+    let shot = host_live_shot_json(r#"{"width":1600,"height":900,"image_width":1600,"image_height":900,"mime":"image/jpeg","image_id":"id-1","data":"AAAA"}"#)
+    assert shot == .Some(r#"{"width":1600,"height":900,"image_width":1600,"image_height":900,"mime":"image/jpeg","image_id":"id-1"}"#)
+    // sha1 (screen identity) survives when the host supplied it.
+    let hashed = host_live_shot_json(r#"{"width":800,"height":600,"image_width":800,"image_height":600,"mime":"image/png","image_id":"id-2","sha1":"abc123","data":"AAAA"}"#)
+    assert hashed == .Some(r#"{"width":800,"height":600,"image_width":800,"image_height":600,"mime":"image/png","image_id":"id-2","sha1":"abc123"}"#)
+    // Any missing/zero core field fails closed; bytes alone never pass.
+    assert (host_live_shot_json(r#"{"width":1600}"#)) is .None
+    assert (host_live_shot_json(r#"{"width":0,"height":900,"image_width":1600,"image_height":900,"mime":"image/jpeg","image_id":"id-1","data":"AAAA"}"#)) is .None
+    assert (host_live_shot_json(r#"{"width":1600,"height":900,"image_width":1600,"image_height":900,"mime":"","image_id":"id-1","data":"AAAA"}"#)) is .None
+    assert (host_live_shot_json("not json")) is .None
+}
+
+test "live_consent_gate_needs_explicit_or_stored" {
+    // Loopback/local endpoint (no remote host): nothing to consent to.
+    assert host_live_consent_ok(.None, false, false)
+    // Remote host: neither stored consent nor an explicit host flag
+    // (operator --yes / control-center grant) means no network.
+    assert !host_live_consent_ok(.Some("api.deepseek.com"), false, false)
+    assert host_live_consent_ok(.Some("api.deepseek.com"), false, true)
+    assert host_live_consent_ok(.Some("api.deepseek.com"), true, false)
+}
+
+test "live_consent_gate_rejects_host_mismatch_and_missing_consent" {
+    assert !host_live_consent_ok(.Some("api.deepseek.com"), false, false)
+    assert !host_live_consent_ok(.Some("api.attacker.invalid"), false, false)
+    assert host_live_consent_ok(.Some("api.attacker.invalid"), false, true)
+}
+
+test "live_error_mapping_drops_payloads" {
+    let cancelled: bloody_stoop_providers.ProviderError = .Cancelled
+    assert host_live_map_error(move cancelled) == .Cancelled
+    let consent: bloody_stoop_providers.ProviderError = .ConsentRequired
+    assert host_live_map_error(move consent) == .Refused
+    let refused: bloody_stoop_providers.ProviderError = .Refused("synthetic-secret-detail")
+    assert host_live_map_error(move refused) == .Refused
+    let protocol: bloody_stoop_providers.ProviderError = .Protocol("synthetic-detail")
+    assert host_live_map_error(move protocol) == .Protocol
+    let network: bloody_stoop_providers.ProviderError = .Network("synthetic-detail")
+    assert host_live_map_error(move network) == .Unavailable
+    let busy: bloody_stoop_providers.ProviderError = .Busy(3.5)
+    assert host_live_map_error(move busy) == .Unavailable
+    let storage: bloody_stoop_providers.ProviderError = .Storage
+    assert host_live_map_error(move storage) == .Unavailable
+}
+
+test "live_outcome_mapping" {
+    assert host_live_plan_outcome(.Refresh) == .Refresh
+    let plan = std.json.Value.parse("{}")?
+    let interrupted: bloody_stoop_providers.Outcome = .Interrupted { plan: move plan }
+    assert host_live_plan_outcome(move interrupted) == .Steps("{}")
+    let plan2 = std.json.Value.parse(r#"{"status":"act"}"#)?
+    let reply = bloody_stoop_providers.Reply { text: "", calls: [], raw: .Null, tokens: .Null, ttft_ms: 0u64, total_ms: 0u64 }
+    let completed: bloody_stoop_providers.Outcome = .Completed { reply: move reply, plan: move plan2 }
+    assert host_live_plan_outcome(move completed) == .Steps(r#"{"status":"act"}"#)
+}
+
+test "live_missing_screenshot_fails_closed_in_from_prepared" {
+    let turn = std.json.Value.parse(r#"{"system":"synthetic system","turns":[{"role":"user","text":"look","image":{"mime":"image/png","image_id":"synth-1"}}]}"#)?
+    let images: Map<str, str> = Map.new()
+    // Referenced image_id without bytes in the map: protocol failure,
+    // never a silent text-only turn.
+    assert (try bloody_stoop_providers.from_prepared(turn, [], images)) is .Err(.Protocol(_))
+    images.insert("synth-1", "AAAA")
+    let req = bloody_stoop_providers.from_prepared(turn, [], images)?
+    assert req.turns.len() == 1u64
+    let first: view bloody_stoop_providers.Turn = req.turns[0u64]
+    match first {
+        .User { image, .. } => {
+            match image {
+                .Some(pic) => {
+                    assert pic.mime == "image/png"
+                    assert pic.data == "AAAA"
+                },
+                .None => assert false,
+            }
+        },
+        _ => assert false,
+    }
+}
+
+test "live_open_without_key_fails_closed" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc, std.sys.Clock.Test, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Dns.Memory, std.sys.Random.Live, std.sys.TlsRoots.Test, std.tasks.Tasks.Deterministic, bloody_stoop_providers.EarlyAction.Defer, HostModel.Live, http.DnsLookup, bloody_stoop_providers.Transport.Live, bloody_stoop_providers.ModelBackend.Live, bloody_stoop_providers.ModelProvider.Live } {
+        std.sys.Env.Test.set("HOME", "/home/user")
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/home/user/.config")
+        std.sys.Env.Test.set("XDG_STATE_HOME", "/home/user/.local/state")
+        let m = ModelConn.new()
+        m.provider_name = "deepseek"
+        let r = HostModel.open(mut m, "synthetic task", false)
+        assert r is .Err(_)
+        assert !m.started
+        host_consume_model(move m)
+    }
+}
+
+test "live_prepare_cancelled_before_any_run" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc, std.sys.Clock.Test, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Dns.Memory, std.sys.Random.Live, std.sys.TlsRoots.Test, std.tasks.Tasks.Deterministic, bloody_stoop_providers.EarlyAction.Defer, HostModel.Live, http.DnsLookup, bloody_stoop_providers.Transport.Live, bloody_stoop_providers.ModelBackend.Live, bloody_stoop_providers.ModelProvider.Live } {
+        let m = ModelConn.new()
+        let source = std.tasks.CancelSource.new()
+        defer source.close()
+        let old_source = std.mem.replace(mut m.live_source, .Some(source.share()))
+        if move old_source is .Some(leaked_source) { leaked_source.close() }
+        source.cancel()
+        let r = HostModel.prepare(mut m, r#"{"image_id":"synth-1","data":"AAAA"}"#, "[]")
+        assert r == .Err(.Cancelled)
+        host_consume_model(move m)
+    }
+}
+
+test "live_prepare_without_open_is_unavailable" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc, std.sys.Clock.Test, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Dns.Memory, std.sys.Random.Live, std.sys.TlsRoots.Test, std.tasks.Tasks.Deterministic, bloody_stoop_providers.EarlyAction.Defer, HostModel.Live, http.DnsLookup, bloody_stoop_providers.Transport.Live, bloody_stoop_providers.ModelBackend.Live, bloody_stoop_providers.ModelProvider.Live } {
+        let m = ModelConn.new()
+        let r = HostModel.prepare(mut m, r#"{"image_id":"synth-1","data":"AAAA"}"#, "[]")
+        assert r == .Err(.Unavailable)
+        assert HostModel.submit(mut m, "{}") == .Err(.Unavailable)
+        host_consume_model(move m)
+    }
+}

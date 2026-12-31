@@ -1,9 +1,21 @@
 namespace bloody_stoop_voice
 
-// Gate 8a read-only presence and SHA-256 verification for local GGUF STT & Silero VAD models.
-// Honestly reports "present, local STT engine pending Gate 8b" — never claims local inference works in 8a.
+// Read-only presence and SHA-256 verification for local GGUF STT & Silero
+// VAD models, plus Gate 8b verified loading. There is NO automatic
+// fallback to the oracle's stoop directories: the only candidate is
+// <models_dir>/<file> for a models_dir the caller explicitly chose
+// (passing the stoop dir explicitly is a deliberate read-only choice,
+// covered by the integration tests; it is never inferred). Loading is
+// fail-closed: size, SHA-256 and the inspect snapshot must verify
+// BEFORE the native load, and the snapshot is re-checked after it
+// (the shim loads with no_mmap, so a changed file can never SIGBUS a
+// live model; a change during load frees the model and fails).
+// Residual race, documented: an attacker who can rewrite the file and
+// restore its exact stamp (size/inode/nlink/mtime/ctime/link) inside
+// the verify-to-load window is outside this threat model.
 
-pub const LOCAL_STT_PENDING_NOTE: str = "present, local STT engine pending Gate 8b"
+pub const LOCAL_STT_PRESENT_NOTE: str = "present"
+pub const LOCAL_STT_VERIFIED_NOTE: str = "present, hash verified"
 
 pub struct LocalModelStatus {
     id: str,
@@ -36,11 +48,16 @@ pub fn inspect_local_model(models_dir: str, pin: ModelPin, verify_sha: bool = fa
     } else {
         state
     }
+    // Presence is reported truthfully: Installed means size/snapshot
+    // only (no engine claim), Verified additionally means the pinned
+    // SHA-256 matched with an unchanged snapshot. Engine readiness is
+    // a separate native probe (local_engine_ready in transcribe_ffi).
     let note = match final_state {
-        .Installed | .Verified => LOCAL_STT_PENDING_NOTE,
-        .Corrupted => "corrupted, local STT engine pending Gate 8b",
-        .Partial => "partial download, local STT engine pending Gate 8b",
-        .NotInstalled => "not installed, local STT engine pending Gate 8b",
+        .Installed => LOCAL_STT_PRESENT_NOTE,
+        .Verified => LOCAL_STT_VERIFIED_NOTE,
+        .Corrupted => "corrupted",
+        .Partial => "partial download",
+        .NotInstalled => "not installed",
     }
     LocalModelStatus {
         id: pin.id.clone(),
@@ -62,4 +79,37 @@ pub fn inspect_all_local_models(models_dir: str, verify_sha: bool = false) -> Ve
     }
     out.push(inspect_local_model(models_dir, vad_model_pin(), verify_sha))
     out
+}
+
+priv fn resolved_file_is_regular(path: str) -> bool needs { std.sys.Fs } {
+    match try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) {
+        .Ok(st) => st.kind == .File,
+        .Err(_) => false,
+    }
+}
+
+// Verified loading (catalog pin -> hash/snapshot pre-check -> open fd
+// -> shim single-pass catalog hash into a sealed memfd -> load) lives
+// in transcribe_ffi.blood next to the private fd loaders, so no
+// unverified path is reachable from here.
+
+pub fn simple_basename(file: str) -> bool {
+    !file.is_empty() && !file.contains("/") && !file.contains("..") && validate_model_path(file)
+}
+
+// The ONLY resolution: <models_dir>/<file> for an explicitly chosen
+// models_dir. No environment or stoop-directory fallback is inferred.
+pub fn resolve_local_model_path(models_dir: str, file: str) -> Option<str> needs { std.sys.Fs } {
+    if !simple_basename(file) {
+        return .None
+    }
+    let clean = match validate_abs_path(models_dir) {
+        .Some(c) => move c,
+        .None => return .None,
+    }
+    let path = "$clean/$file"
+    if resolved_file_is_regular(path) {
+        return .Some(move path)
+    }
+    .None
 }
