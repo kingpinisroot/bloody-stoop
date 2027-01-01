@@ -77,7 +77,7 @@ def type_text(text):
 def windows():
     return js("""return global.get_window_actors().map(a => { const w = a.meta_window, r = w.get_frame_rect();
       return {title: w.get_title(), cls: w.get_wm_class(), pid: w.get_pid(), x: r.x, y: r.y, w: r.width, h: r.height,
-              focus: w.has_focus(), type: w.window_type}; });""")
+              focus: w.has_focus(), type: w.window_type, away: w.minimized}; });""")
 
 
 def wait_window(match, timeout=15):
@@ -110,6 +110,8 @@ def settle_desktop():
     """Leave the startup overview; clicks must reach application windows."""
     wait_for(lambda: js("Main.overview.hide(); return !Main.overview.visible && !Main.overview.animationInProgress;"),
              15, "overview hidden")
+    # XWayland loses the first click of a pointer that did not exist before it. Real mice do.
+    click(1000, 600)
     time.sleep(0.5)
 
 

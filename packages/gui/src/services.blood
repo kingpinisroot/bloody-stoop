@@ -45,6 +45,12 @@ pub enum ServiceState {
 @derive(Eq, Show)
 pub enum HostEvent {
     Service { state: ServiceState, killed_by: str, generation: Option<u64> },
+    // Whether the floating orb with its stop is on the screen.
+    Orb { shown: bool },
+    // GNOME asks for reduced motion.
+    Motion { calm: bool },
+    // The window was put away so that it covers nothing during the task.
+    Aside,
     Phase { phase: Phase },
     Step { label: str, result: str },
     Said { text: str },
@@ -53,6 +59,7 @@ pub enum HostEvent {
     CancelDone { confirmed: bool },
     UnlockDone { confirmed: bool },
     SpeechDone { problem: str },
+    NotifyDone { shown: bool },
 }
 
 // Owned by AppState, passed to every call. `workers` belongs to the live layer.
@@ -83,6 +90,9 @@ pub service ModelBackend default ModelBackend.Stub {
     fn unlock(mut b: ModelState, generation: u64);
     fn speak(mut b: ModelState, req: SpeechStart) -> bool;
     fn hush(mut b: ModelState);
+    // Shows a window that stepped aside again. It gets the keyboard too.
+    fn come_back(mut b: ModelState);
+    fn notify(mut b: ModelState, title: str, text: str);
     fn close(mut b: ModelState);
     fn voices() -> DiscoverySnapshot;
     fn recipients() -> Vec<Recipient>;
@@ -98,6 +108,8 @@ pub layer ModelBackend.Stub: ModelBackend {
     fn unlock(mut _b: ModelState, _generation: u64) {}
     fn speak(mut _b: ModelState, _req: SpeechStart) -> bool { false }
     fn hush(mut _b: ModelState) {}
+    fn come_back(mut _b: ModelState) {}
+    fn notify(mut _b: ModelState, _title: str, _text: str) {}
     fn close(mut _b: ModelState) {}
     fn voices() -> DiscoverySnapshot { DiscoverySnapshot.empty() }
     fn recipients() -> Vec<Recipient> { [] }

@@ -64,6 +64,17 @@ pub fn card_style(pad: ui.Insets = ui.Insets.all(12.0)) -> ui.Style {
     }
 }
 
+pub fn result_style(tint: ui.Color) -> ui.Style {
+    ui.Style {
+        bg: .Some(ui.Color.over_srgb(color_surface(), tint, 0.10)),
+        border: .Some(ui.Color.over_srgb(color_surface(), tint, 0.55)),
+        border_w: 1.0,
+        color: .Some(color_text()),
+        radius: 14.0,
+        pad: ui.Insets { left: 12.0, top: 8.0, right: 8.0, bottom: 10.0 },
+    }
+}
+
 pub fn tab_pill_style(active: bool) -> ui.Style {
     ui.Style {
         bg: if active { .Some(color_hover()) } else { .Some(ui.Color.clear()) },

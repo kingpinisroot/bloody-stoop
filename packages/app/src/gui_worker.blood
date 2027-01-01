@@ -23,6 +23,7 @@ pub enum WorkerKind {
     Unlock(u64),
     Speak,
     Hush,
+    Notify,
 }
 
 pub fn parse_worker(args: [str]) -> Option<WorkerKind> {
@@ -39,6 +40,7 @@ pub fn parse_worker(args: [str]) -> Option<WorkerKind> {
         "cancel" => .Some(.Cancel),
         "speak" => .Some(.Speak),
         "hush" => .Some(.Hush),
+        "notify" => .Some(.Notify),
         _ => .None,
     }
 }
@@ -49,8 +51,15 @@ priv fn emit(line: str) -> bool needs { std.sys.Stdio } {
 }
 
 // The only layer that lets model text out, and only into the control center's pipe.
-pub layer HostProgress.Pipe: HostProgress needs { std.sys.Stdio, std.sys.Env } {
-    fn phase(p: TaskPhase) -> bool { emit("{\"ev\":\"phase\",\"id\":\"${p.id()}\"}") }
+// Before the first picture the window steps aside, but only while the floating
+// orb is there with its stop.
+pub layer HostProgress.Pipe(placed: std.sync.Atomic<bool>): HostProgress needs { std.sys.Stdio, std.sys.Env, DaemonRpc, HostSocket } {
+    fn phase(p: TaskPhase) -> bool {
+        if p == .Looking && !placed.swap(true, .AcqRel) && orb_shown(control_rpc("daemon.status")) && HostSocket.window_away(0, 1) == 1 {
+            let _ = emit("{\"ev\":\"aside\"}")
+        }
+        emit("{\"ev\":\"phase\",\"id\":\"${p.id()}\"}")
+    }
     fn step(label: str, result: str) {
         let secrets = collect_env_secrets()
         let _ = emit("{\"ev\":\"step\",\"label\":${escape_json(local_text(label, secrets.view_of()))},\"result\":${escape_json(result)}}")
@@ -108,7 +117,7 @@ priv fn job_end_line(job_json: str) -> str {
 }
 
 priv fn run_job_worker() -> u8
-    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, bloody_stoop.HardGuard, DaemonRpc, HostModel, RunLog, std.sys.Clock }
+    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, bloody_stoop.HardGuard, DaemonRpc, HostSocket, HostModel, RunLog, std.sys.Clock }
 {
     let .Some(raw) = read_request() else { return 1u8 }
     let .Ok(doc) = try std.json.Doc.parse(raw) else { return 1u8 }
@@ -120,7 +129,7 @@ priv fn run_job_worker() -> u8
         mgr.consent_for = .Some((text_field(c, "provider"), text_field(c, "host")))
     }
     // Instant key chords would hit the control center itself, so only scrolling runs at once.
-    let res = provide { HostProgress.Pipe } { mgr.run_task(req, .Scroll) }
+    let res = provide { HostProgress.Pipe(std.sync.Atomic.new(false)) } { mgr.run_task(req, .Scroll) }
     if emit(job_end_line(res.json)) { 0u8 } else { 1u8 }
 }
 
@@ -169,6 +178,21 @@ priv fn start_daemon() -> bool needs { std.sys.Process } {
 }
 
 // One status line for the window, from the daemon's own answer.
+pub fn orb_shown(status: Option<str>) -> bool {
+    let .Some(raw) = status else { return false }
+    let .Ok(doc) = try std.json.Doc.parse(raw) else { return false }
+    flag_field(doc.root(), "orb")
+}
+
+// GNOME's own "Reduce Animation". Without an answer the orb keeps still.
+priv fn wants_calm() -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("gsettings")
+    cmd.args = ["get", "org.gnome.desktop.interface", "enable-animations"]
+    let run: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    let .Some(out) = run else { return true }
+    out.stdout.trim() != "true"
+}
+
 pub fn watch_line(status: Option<str>) -> str {
     let off = "{\"ev\":\"daemon\",\"state\":\"unavailable\"}"
     let .Some(raw) = status else { return off }
@@ -192,6 +216,7 @@ priv fn run_watch_worker() -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys
     let quiet: u64 = 0
     let tries: u64 = 0
     let missing: u64 = 0
+    let calm = false
     loop {
         let status = control_rpc("daemon.status")
         let line = watch_line(status)
@@ -210,8 +235,10 @@ priv fn run_watch_worker() -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys
                 line
             }
         }
+        line.push("\n{\"ev\":\"orb\",\"shown\":${std.json.encode(orb_shown(status))}}")
         if line != last || quiet >= WATCH_BEAT {
-            if !emit(line) { return 0u8 }
+            if line != last { calm = wants_calm() }
+            if !emit("$line\n{\"ev\":\"motion\",\"calm\":${std.json.encode(calm)}}") { return 0u8 }
             last = move line
             quiet = 0
         } else {
@@ -244,8 +271,15 @@ priv fn run_speak_worker() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env,
     if ok { 0u8 } else { 1u8 }
 }
 
+priv fn run_notify_worker() -> u8 needs { std.sys.Stdio, std.sys.Env, DaemonRpc } {
+    let .Some(raw) = read_request() else { return 1u8 }
+    let .Ok(doc) = try std.json.Doc.parse(raw) else { return 1u8 }
+    let params = "{\"title\":${escape_json(text_field(doc.root(), "title"))},\"text\":${escape_json(text_field(doc.root(), "text"))}}"
+    result_worker(control_rpc("desktop.notify", params) is .Some(_))
+}
+
 pub fn run_worker(kind: WorkerKind) -> u8
-    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Process, bloody_stoop.HardGuard, DaemonRpc, HostModel, RunLog }
+    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Process, bloody_stoop.HardGuard, DaemonRpc, HostSocket, HostModel, RunLog }
 {
     match kind {
         .Watch => run_watch_worker(),
@@ -257,6 +291,7 @@ pub fn run_worker(kind: WorkerKind) -> u8
         .Cancel => result_worker(control_rpc("safety.cancel") is .Some(_)),
         .Unlock(generation) => result_worker(unlock_bound(generation)),
         .Speak => run_speak_worker(),
+        .Notify => run_notify_worker(),
         .Hush => {
             let cfg = bloody_stoop_voice.SpeakerConfig { system_bin: bloody_stoop_voice.discover_system_speaker() }
             provide { bloody_stoop_voice.SpeechRunner.Live } { bloody_stoop_voice.stop_system_speech(cfg) }

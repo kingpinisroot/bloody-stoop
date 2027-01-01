@@ -12,6 +12,8 @@ import subprocess
 import sys
 import time
 
+from gi.repository import GdkPixbuf
+
 sys.path.insert(0, str(Path(__file__).parent))
 from drive import *  # noqa: E402,F403
 from provider import Provider  # noqa: E402
@@ -75,11 +77,29 @@ class App:
         self.p = Launched() if NAME == "launcher" else subprocess.Popen([BIN / "bloody-stoop-app"], env=self.env)
         self.rect = wait_for(lambda: self.framed(), 15, "decorated window")
         wait_for(lambda: self.state() in ("idle", "killed"), 10, "daemon started by the app")
+        # On a busy computer the first picture takes seconds, and until then clicks hit nothing.
+        wait_for(self.painted, 15, "first picture of the window")
         time.sleep(0.5)
+
+    def painted(self):
+        shot(ROOT / "painted.png")
+        picture = GdkPixbuf.Pixbuf.new_from_file(str(ROOT / "painted.png"))
+        x, y = self.at(200, 660)
+        return picture.get_pixels()[y * picture.get_rowstride() + x * picture.get_n_channels()] > 40
 
     def framed(self):
         w = next((w for w in windows() if w["title"] == "bloody-stoop"), None)
         return w if w and w["h"] == 700 + BAR else None
+
+    def away(self):
+        return self.framed()["away"]
+
+    def bring_back(self):
+        """Like a click in the dock: the user wants to see the window during the task."""
+        js("const w = global.get_window_actors().map(a => a.meta_window).find(w => w.get_title() === 'bloody-stoop');"
+           "w.activate(global.get_current_time());")
+        wait_for(lambda: not self.away(), 5, "window back")
+        time.sleep(0.5)
 
     def at(self, x, y):
         w = self.framed()
@@ -164,14 +184,44 @@ def notification(button, timeout=15):
     click(b["x"], b["y"])
 
 
+def open_result(app):
+    """A click on the result's notification brings the window back."""
+    js("Main.panel.statusArea.dateMenu.menu.open();")
+    find = """
+      let out = null;
+      const walk = a => { if (!a.visible) return;
+        if (a.constructor.name.includes('NotificationMessage')) { const [x, y] = a.get_transformed_position(), [w, h] = a.get_transformed_size();
+          if (w > 0) out = {x: x + w / 2, y: y + h / 2, title: a.title ?? a.notification?.title, body: a.body ?? a.notification?.body}; }
+        a.get_children().forEach(walk); };
+      walk(Main.panel.statusArea.dateMenu.menu.actor ?? Main.uiGroup); return out;"""
+    n = wait_for(lambda: js(find), 5, "the result as a notification")
+    time.sleep(0.5)
+    n = js(find)
+    log(n)
+    picture("notification")
+    click(n["x"], n["y"])
+    wait_for(lambda: not app.away() and app.framed()["focus"], 5, "window opened by the notification")
+    time.sleep(0.5)
+    picture("result")
+
+
 def task(app, ed, pr):
-    pr.replies = [lambda _: ed.typing("hello stoop"), "I typed hello stoop."]
+    away = []
+
+    def typed(_):
+        away.append(app.away())
+        return ed.typing("hello stoop")
+
+    pr.replies = [typed, "I typed hello stoop."]
     app.submit("type hello stoop")
     accept_share()
     wait_for(lambda: ed.text(), 15, "text in the editor")
     wait_for(lambda: app.state() == "idle", 15, "session ended")
-    time.sleep(0.5)
+    time.sleep(1)
     picture("done")
+    # The window covers nothing, and the result takes no keys from the app in front.
+    assert away == [True] and app.away(), (away, app.framed())
+    open_result(app)
     assert ed.text() == "hello stoop", ed.text()
     assert len(pr.requests) == 2, len(pr.requests)
     # The task itself reached the model, not a phrase the app answers alone.
@@ -259,6 +309,7 @@ def stop(app, ed, pr):
     app.submit("type something")
     accept_share()
     wait_for(lambda: pr.requests, 15, "request at the provider")
+    app.bring_back()
     click(*ed.spot())
     time.sleep(0.3)
     assert wait_window("Test editor")["focus"]
@@ -288,6 +339,7 @@ def close(app, ed, pr):
     app.submit("type something")
     accept_share()
     wait_for(lambda: pr.requests, 15, "request at the provider")
+    app.bring_back()
     app.close()
     pr.release.set()
     wait_for(lambda: app.state() == "idle", 10, "session ended")
@@ -308,6 +360,7 @@ def lock(app, ed, pr):
     app.submit("type something")
     accept_share()
     wait_for(lambda: pr.requests, 15, "request at the provider")
+    app.bring_back()
     app.click(200, 100)
     wait_for(lambda: app.framed()["focus"], 5, "window focus")
     time.sleep(0.5)
@@ -430,11 +483,13 @@ def orb(app, ed, pr):
     wait_for(lambda: pr.requests, 15, "request at the provider")
     time.sleep(0.5)
     picture("thinking")
+    assert app.away()
     w = wait_for(orb_window, 5, "orb")
     click(w["x"] + 34 + 41, w["y"] + 34 + 52)  # its middle, then the stop
     wait_for(lambda: app.state() == "idle", 5, "the orb ends the task")
     time.sleep(2.5)
     picture("stopped")
+    open_result(app)
     pr.release.set()
     time.sleep(1)
     assert ed.text() == ""
@@ -480,7 +535,7 @@ def consent(app, ed, pr):
     wait_for(lambda: file.exists(), 10, "stored consent")
     assert [(r["provider"], r["host"]) for r in json.loads(file.read_text())["allowed"]] == [("custom", "one.example")]
     wait_for(lambda: app.state() == "idle", 30, "unreachable provider ends the task")
-    time.sleep(0.5)
+    open_result(app)
     picture("unreachable")
     assert ed.text() == ""
     app.click(345, 25)

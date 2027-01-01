@@ -11,6 +11,7 @@
 #include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
+#include <xcb/xcb.h>
 
 // Pin both directories and the socket inode. Linux resolves /proc/self/fd
 // to the opened socket, even if a pathname is swapped after verification.
@@ -90,4 +91,54 @@ int32_t bsa_prefer_x11(void) {
     unsetenv("WAYLAND_DISPLAY");
     unsetenv("WAYLAND_SOCKET");
     return 1;
+}
+
+static uint32_t atom(xcb_connection_t *c, const char *name) {
+    xcb_intern_atom_reply_t *r = xcb_intern_atom_reply(c, xcb_intern_atom(c, 0, strlen(name), name), NULL);
+    uint32_t a = r ? r->atom : 0;
+    free(r);
+    return a;
+}
+
+// First 32-bit items of a window property; returns how many were read.
+static int property(xcb_connection_t *c, xcb_window_t w, uint32_t name, uint32_t *out, int max) {
+    xcb_get_property_reply_t *r =
+        xcb_get_property_reply(c, xcb_get_property(c, 0, w, name, XCB_ATOM_ANY, 0, max), NULL);
+    int n = r && r->format == 32 ? xcb_get_property_value_length(r) / 4 : 0;
+    if (n > max) n = max;
+    if (n) memcpy(out, xcb_get_property_value(r), n * 4);
+    free(r);
+    return n;
+}
+
+// Iconifies the window of this process (pid 0: of the parent) or brings it back.
+// GNOME gives a window that comes back the keyboard too, so this is only for
+// moments that need the user. Returns 1 if the request was sent; putting away
+// first waits up to half a second until the window is off the screen.
+int32_t bsa_window_away(int32_t pid, int32_t away) {
+    enum { MAX_WINDOWS = 512, ICONIC = 3 };
+    xcb_connection_t *c = xcb_connect(NULL, NULL);
+    int32_t done = 0;
+    if (!pid) pid = getppid();
+    if (pid <= 0 || xcb_connection_has_error(c)) goto end;
+    xcb_window_t root = xcb_setup_roots_iterator(xcb_get_setup(c)).data->root, mine = 0;
+    uint32_t state = atom(c, "WM_STATE"), owner = atom(c, "_NET_WM_PID"), v, windows[MAX_WINDOWS];
+    int n = property(c, root, atom(c, "_NET_CLIENT_LIST"), windows, MAX_WINDOWS);
+    for (int i = 0; i < n && !mine; i++)
+        if (property(c, windows[i], owner, &v, 1) == 1 && v == (uint32_t)pid) mine = windows[i];
+    if (!mine) goto end;
+    enum { FROM_USER = 2 };
+    xcb_client_message_event_t e = {.response_type = XCB_CLIENT_MESSAGE, .format = 32, .window = mine,
+                                    .type = atom(c, away ? "WM_CHANGE_STATE" : "_NET_ACTIVE_WINDOW"),
+                                    .data.data32 = {away ? ICONIC : FROM_USER}};
+    xcb_send_event(c, 0, root, XCB_EVENT_MASK_SUBSTRUCTURE_REDIRECT | XCB_EVENT_MASK_SUBSTRUCTURE_NOTIFY, (char *)&e);
+    done = xcb_flush(c) > 0;
+    for (int i = 0; away && done && i < 20; i++) {
+        struct timespec wait = {.tv_nsec = 25000000};
+        nanosleep(&wait, NULL);
+        if (property(c, mine, state, &v, 1) == 1 && v == ICONIC) break;
+    }
+end:
+    xcb_disconnect(c);
+    return done;
 }

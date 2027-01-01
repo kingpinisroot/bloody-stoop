@@ -94,6 +94,8 @@ pub struct DaemonState {
     pub feature_capture: bool,
     pub feature_input: bool,
     pub last_notify_id: u32,
+    // No orb process is connected, even if the session still holds its remains.
+    pub orb_gone: bool = false,
 }
 
 pub fn daemon_state_new(home: str, folder: str) -> DaemonState {
@@ -149,7 +151,9 @@ pub fn build_status_json(d: DaemonState, state_override: Option<str>) -> str {
     let fc = if d.feature_capture { "true" } else { "false" }
     let fi = if d.feature_input { "true" } else { "false" }
     let kg = if d.kill.generation_exhausted { "null" } else { std.json.encode(KillLatch.kill_generation(d.kill)) }
-    "{\"protocol\":$PROTOCOL_VERSION,\"version\":\"$DAEMON_VERSION\",\"features\":{\"capture\":$fc,\"input\":$fi,\"atspi\":false,\"overlay\":false},\"state\":${json_quote_str(st)},\"killed_by\":$kb,\"kill_generation\":$kg}"
+    // Whether the floating orb with its stop is on the screen.
+    let orb = match d.session { .Some(s) => s.orb is .Some(_) && !d.orb_gone, .None => false }
+    "{\"protocol\":$PROTOCOL_VERSION,\"version\":\"$DAEMON_VERSION\",\"features\":{\"capture\":$fc,\"input\":$fi,\"atspi\":false,\"overlay\":false},\"state\":${json_quote_str(st)},\"killed_by\":$kb,\"kill_generation\":$kg,\"orb\":${std.json.encode(orb)}}"
 }
 
 priv fn check_unknown_keys(obj: std.json.DocNode, allowed: [str]) -> Option<str> {

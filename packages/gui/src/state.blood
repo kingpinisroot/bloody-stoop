@@ -9,6 +9,12 @@ pub const ORB_FRAME_MS: i64 = 16
 pub const POLL_MS: i64 = 100
 // The service ends an abandoned session after 5 s. Until then it is still ours.
 priv const OWN_SESSION_TAIL_NS: u64 = 7_000_000_000u64
+// A session that ended somewhere else (the stop of the orb, GNOME's own button)
+// ends the task too. The normal end arrives well within this time.
+priv const SESSION_GONE_NS: u64 = 1_500_000_000u64
+// The window only stays away while the orb with its stop is known to be there.
+priv const ORB_GONE_NS: u64 = 2_000_000_000u64
+priv const RESULT_CHARS: u64 = 240u64
 priv const PREVIOUS_FRESH_NS: u64 = 600_000_000_000u64
 pub const HARD_GUARD_LABEL: str = "Hard Guard: always on"
 priv const FALLBACK_GUARD_HOME: str = "/home/unknown"
@@ -59,6 +65,43 @@ pub struct TickerLine {
     text: str,
 }
 
+@derive(Copy, Eq, Show)
+pub enum Verdict {
+    Done,
+    // An answer without a single action: nothing was done on the desktop.
+    Answered,
+    Cancelled,
+    Stopped,
+    Failed,
+}
+
+pub fn Verdict.title(v: Verdict) -> str {
+    match v {
+        .Done => "Done",
+        .Answered => "Answered",
+        .Cancelled => "Cancelled",
+        .Stopped => "Stopped",
+        .Failed => "Failed",
+    }
+}
+
+pub fn Verdict.color(v: Verdict) -> ui.Color {
+    match v {
+        .Done => color_green(),
+        .Answered => color_text(),
+        .Cancelled | .Stopped => color_amber(),
+        .Failed => color_danger_text(),
+    }
+}
+
+// How the last task ended. Stays until the next one starts or the user closes it.
+pub struct RunResult {
+    verdict: Verdict,
+    text: str,
+    // Time and steps as the window saw them.
+    facts: str,
+}
+
 pub enum Msg {
     Poll,
     Tick { now_ns: u64 },
@@ -85,6 +128,8 @@ pub enum Msg {
     SpokenLanguagePick { lang: Language },
     ChooseVoice { ix: u64 },
     Preview { sample: Option<Sample> },
+    DismissResult,
+    Focused { on: bool },
     Quit,
 }
 
@@ -104,6 +149,16 @@ pub struct AppState {
     // The service is busy for somebody else: a terminal, MCP or voice.
     foreign_run: bool = false,
     own_until_ns: u64 = 0u64,
+    result: Option<RunResult> = .None,
+    run_from_ns: u64 = 0u64,
+    run_steps: u64 = 0u64,
+    run_failed: u64 = 0u64,
+    // This task's session was seen; since when it is gone again.
+    session_seen: bool = false,
+    session_gone_ns: u64 = 0u64,
+    aside: bool = false,
+    orb_gone_ns: u64 = 0u64,
+    focused: bool = true,
     cancelling: bool = false,
     // Set while the user decides whether screenshots may go to this host.
     consent_ask: Option<Recipient> = .None,
@@ -225,7 +280,12 @@ pub fn AppState.title(s: AppState) -> str {
     if s.killing { return "Stopping" }
     if s.cancelling { return "Cancelling" }
     if !s.is_down() && !s.run_active && s.service == .Starting { return "Starting" }
+    if s.mood() == .Idle && s.result is .Some(r) { return r.verdict.title() }
     s.mood().title()
+}
+
+pub fn AppState.tone(s: AppState) -> ui.Color {
+    if s.mood() == .Idle && s.result is .Some(r) { r.verdict.color() } else { s.mood().tone() }
 }
 
 pub fn AppState.hint(s: AppState) -> str {
@@ -326,15 +386,81 @@ priv fn start_run(mut s: AppState, consent: Option<Recipient>) needs { bloody_st
         s.run_active = true
         s.phase = .Starting
         s.said = ""
+        s.result = .None
+        s.run_from_ns = s.now_ns
+        s.run_steps = 0u64
+        s.run_failed = 0u64
+        s.session_seen = false
+        s.session_gone_ns = 0u64
     } else {
         s.push_line(.Failure, "Could not start the task")
     }
 }
 
+priv fn clipped(text: str, chars: u64) -> str {
+    let out = ""
+    let n: u64 = 0u64
+    for ch in text.chars() {
+        if n == chars { return "$out…" }
+        out.push_char(ch)
+        n += 1u64
+    }
+    out
+}
+
+priv fn counted(n: u64, what: str) -> str { if n == 1u64 { "1 $what" } else { "$n ${what}s" } }
+
+priv fn run_facts(s: AppState) -> str {
+    let secs = s.now_ns.saturating_sub(s.run_from_ns) / 1_000_000_000u64
+    let out = if secs >= 60u64 { "${secs / 60u64} min ${secs % 60u64} s" } else { "$secs s" }
+    if s.run_steps > 0u64 { out.push(" · ${counted(s.run_steps, "step")}") }
+    if s.run_failed > 0u64 { out.push(" · ${s.run_failed} failed") }
+    out
+}
+
+// The one place that says how a task ended.
+priv fn show_result(mut s: AppState, verdict: Verdict, text: str) {
+    s.result = .Some(RunResult { verdict, text: clipped(std.text.join(text.split_whitespace(), " "), RESULT_CHARS), facts: run_facts(s) })
+}
+
+// Nobody looks at this window: the same words as a notification. A click on it opens the window.
+priv fn notify_result(mut s: AppState) needs { ModelBackend } {
+    if s.focused && !s.aside { return }
+    if s.result is .Some(r) {
+        let title = "${r.verdict.title()}: ${clipped(s.task, 60u64)}"
+        let body = r.text.clone()
+        ModelBackend.notify(mut s.model_state, title, body)
+    }
+}
+
+priv fn doubt_result(mut s: AppState, text: str) {
+    if s.result is .Some(r) { s.result = .Some(RunResult { verdict: r.verdict, text: text.clone(), facts: r.facts.clone() }) }
+}
+
 // The own task is over, however it ended.
-priv fn end_run(mut s: AppState) {
+priv fn end_run(mut s: AppState) needs { ModelBackend } {
     if s.run_active { s.own_until_ns = std.u64.saturating_add(s.now_ns, OWN_SESSION_TAIL_NS) }
     s.run_active = false
+}
+
+// Only for moments that need this window. A result arrives as a notification
+// instead: a window that pops up would take the keys meant for another app.
+priv fn come_back(mut s: AppState) needs { ModelBackend } {
+    if s.aside { ModelBackend.come_back(mut s.model_state) }
+    s.aside = false
+}
+
+// Things that did not arrive in time.
+priv fn check_overdue(mut s: AppState) needs { ModelBackend } {
+    if s.run_active && s.session_gone_ns > 0u64 && s.now_ns - s.session_gone_ns >= SESSION_GONE_NS {
+        ModelBackend.cancel(mut s.model_state)
+        end_run(mut s)
+        let why = if s.service == .Offline { "The desktop service ended during the task." } else { "The desktop session was ended outside this window." }
+        s.push_line(.Stopped, why)
+        show_result(mut s, .Stopped, why)
+        notify_result(mut s)
+    }
+    if s.aside && s.run_active && s.orb_gone_ns > 0u64 && s.now_ns - s.orb_gone_ns >= ORB_GONE_NS { come_back(mut s) }
 }
 
 priv fn lock_seen(mut s: AppState, generation: Option<u64>) {
@@ -364,9 +490,13 @@ priv fn on_service(mut s: AppState, state: ServiceState, killed_by: str, generat
         lock_seen(mut s, generation)
         s.kill_confirmed = true
         if s.killed { return }
-        if s.run_active { ModelBackend.cancel(mut s.model_state) }
+        if s.run_active {
+            ModelBackend.cancel(mut s.model_state)
+            show_result(mut s, .Stopped, "The kill switch ended the task.")
+        }
         silence(mut s)
         end_run(mut s)
+        come_back(mut s)
         s.killed = true
         s.cancelling = false
         s.foreign_run = false
@@ -379,6 +509,13 @@ priv fn on_service(mut s: AppState, state: ServiceState, killed_by: str, generat
     if s.killed && !s.killing && s.lock_generation is .Some(_) && s.is_ready() { lift_lock(mut s) }
     s.foreign_run = state == .Busy && !s.run_active && !s.cancelling && !s.is_down() && s.now_ns >= s.own_until_ns
     if state == .Idle { s.own_until_ns = 0u64 }
+    if !s.run_active { return }
+    if state == .Busy {
+        s.session_seen = true
+        s.session_gone_ns = 0u64
+    } else if (state == .Idle || state == .Offline) && s.session_seen && s.session_gone_ns == 0u64 {
+        s.session_gone_ns = s.now_ns
+    }
 }
 
 priv fn on_ended(mut s: AppState, state: str, text: str, consent: Option<Recipient>) needs { ModelBackend } {
@@ -391,13 +528,18 @@ priv fn on_ended(mut s: AppState, state: str, text: str, consent: Option<Recipie
     let answer = if s.said.is_empty() { text.clone() } else { s.said.clone() }
     if state == "done" {
         s.push_line(.Answer, answer)
+        show_result(mut s, if s.run_steps > 0u64 { .Done } else { .Answered }, answer)
     } else if state == "cancelled" {
         s.push_line(.Stopped, "Cancelled")
+        show_result(mut s, .Cancelled, "You ended the task.")
     } else {
         // The host's own words always show: they say whether something ran.
-        s.push_line(.Failure, if !text.starts_with("No API key") { text.clone() } else if s.turbo { "$text Add one under Providers or turn Turbo off." } else { "$text Add one under Providers." })
+        let why = if !text.starts_with("No API key") { text.clone() } else if s.turbo { "$text Add one under Providers or turn Turbo off." } else { "$text Add one under Providers." }
+        s.push_line(.Failure, why)
         if !s.said.is_empty() { s.push_line(.Answer, s.said.clone()) }
+        show_result(mut s, if state == "stopped" || state == "killed" { .Stopped } else { .Failed }, "$why ${s.said}")
     }
+    notify_result(mut s)
     s.previous_task = s.task.clone()
     s.previous_outcome = answer.clone()
     s.previous_at_ns = s.now_ns
@@ -419,9 +561,19 @@ priv fn on_host_event(mut s: AppState, move ev: HostEvent) needs { ModelBackend 
         .Phase { phase } => if s.run_active { s.phase = phase },
         .Step { label, result } => {
             if s.run_active {
+                if result == "Done." { s.run_steps += 1u64 } else { s.run_failed += 1u64 }
                 if result == "Done." { s.push_line(.Step, label) } else { s.push_line(.Failure, "$label: $result") }
             }
         },
+        .Orb { shown } => if shown { s.orb_gone_ns = 0u64 } else if s.orb_gone_ns == 0u64 { s.orb_gone_ns = s.now_ns },
+        .Motion { calm } => s.orb.set_calm(calm),
+        .Aside => {
+            s.aside = true
+            s.orb_gone_ns = s.now_ns
+            // The task ended before this arrived.
+            if !s.run_active || s.is_down() { come_back(mut s) }
+        },
+        .NotifyDone { shown } => if !shown { come_back(mut s) },
         .Said { text } => if s.run_active { s.said = move text },
         .Ended { state, text, consent } => on_ended(mut s, state, text, consent),
         .KillDone { confirmed } => {
@@ -430,12 +582,14 @@ priv fn on_host_event(mut s: AppState, move ev: HostEvent) needs { ModelBackend 
                 s.kill_confirmed = confirmed
                 s.hold_from_ns = s.now_ns
                 s.push_line(.Stopped, if confirmed { "Stopped everything" } else { "Your task is over, but the desktop service did not confirm the stop" })
+                if !confirmed { doubt_result(mut s, "Your task is over, but the desktop service did not confirm the stop.") }
             }
         },
         .CancelDone { confirmed } => {
             if s.cancelling {
                 s.cancelling = false
                 s.push_line(.Stopped, if confirmed { "Cancelled" } else { "Your task is over, but the desktop service did not confirm it" })
+                if !confirmed { doubt_result(mut s, "Your task is over, but the desktop service did not confirm it.") }
             }
         },
         .UnlockDone { confirmed } => {
@@ -483,10 +637,12 @@ priv fn apply(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>)
                 cmds.focus(task_field())
             }
             for ev in move ModelBackend.poll(mut s.model_state) { on_host_event(mut s, move ev) }
+            check_overdue(mut s)
         },
         .Tick { now_ns } => {
             advance_clock(mut s, now_ns)
             for ev in move ModelBackend.poll(mut s.model_state) { on_host_event(mut s, move ev) }
+            check_overdue(mut s)
         },
         .OrbFrame { gen } => {
             if gen == s.orb_tick_gen && s.orb_tick_scheduled {
@@ -498,7 +654,9 @@ priv fn apply(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>)
             // Always reaches the service, even when the window is locked already.
             ModelBackend.kill(mut s.model_state)
             silence(mut s)
+            if s.run_active { show_result(mut s, .Stopped, "You stopped everything.") }
             end_run(mut s)
+            come_back(mut s)
             s.killing = true
             s.killed = true
             s.kill_confirmed = false
@@ -529,6 +687,7 @@ priv fn apply(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>)
                 s.push_line(.Stopped, "Not started")
             } else if (s.run_active || s.foreign_run) && !s.cancelling {
                 ModelBackend.cancel(mut s.model_state)
+                if s.run_active { show_result(mut s, .Cancelled, "You ended the task.") } else { s.result = .None }
                 end_run(mut s)
                 s.foreign_run = false
                 s.cancelling = true
@@ -687,6 +846,11 @@ priv fn apply(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>)
                 }
                 if ModelBackend.speak(mut s.model_state, req) { s.previewing = .Some(sm) }
             }
+        },
+        .DismissResult => s.result = .None,
+        .Focused { on } => {
+            s.focused = on
+            if on { s.aside = false }
         },
         .Quit => cmds.quit(),
     }

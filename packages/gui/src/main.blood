@@ -294,6 +294,7 @@ pub fn run_app() -> u8
         mut state,
         { _s, mut sh =>
             sh.window(ui.app.MAIN, "bloody-stoop", 400.0, 700.0)
+            sh.on_change { info => .Focused { on: info.focused } }
             sh.every("poll", std.time.millis(POLL_MS), .Poll)
         },
         { _id, s, mut v => draw(s, mut v) },

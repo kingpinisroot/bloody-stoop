@@ -25,6 +25,7 @@ priv fn worker_args(kind: WorkerKind) -> Vec<str> {
         .Unlock(n) => [WORKER_FLAG, "unlock", "$n"],
         .Speak => [WORKER_FLAG, "speak"],
         .Hush => [WORKER_FLAG, "hush"],
+        .Notify => [WORKER_FLAG, "notify"],
     }
 }
 
@@ -127,6 +128,8 @@ pub fn host_event(kind: WorkerKind, line: str) -> Option<bloody_stoop_gui.HostEv
     let ev = text_field(root, "ev")
     match kind {
         .Watch => {
+            if ev == "orb" { return .Some(.Orb { shown: flag_field(root, "shown") }) }
+            if ev == "motion" { return .Some(.Motion { calm: flag_field(root, "calm") }) }
             if ev != "daemon" { return .None }
             let gen: Option<u64> = match root.get("gen") { .Some(n) => n.as_u64(), .None => .None }
             .Some(.Service { state: service_named(text_field(root, "state")), killed_by: text_field(root, "by"), generation: gen })
@@ -137,6 +140,7 @@ pub fn host_event(kind: WorkerKind, line: str) -> Option<bloody_stoop_gui.HostEv
                 .None => .None,
             },
             "step" => .Some(.Step { label: text_field(root, "label"), result: text_field(root, "result") }),
+            "aside" => .Some(.Aside),
             "said" => .Some(.Said { text: text_field(root, "text") }),
             "end" => {
                 let ask: Option<bloody_stoop_gui.Recipient> = .None
@@ -157,13 +161,14 @@ priv fn result_event(kind: WorkerKind, ok: bool, text: str) -> Option<bloody_sto
         .Cancel => .Some(.CancelDone { confirmed: ok }),
         .Unlock(_) => .Some(.UnlockDone { confirmed: ok }),
         .Speak => .Some(.SpeechDone { problem: text.clone() }),
+        .Notify => .Some(.NotifyDone { shown: ok }),
         .Watch | .Job | .Hush => .None,
     }
 }
 
 priv fn is_final(ev: bloody_stoop_gui.HostEvent) -> bool {
     match ev {
-        .Service { .. } | .Phase { .. } | .Step { .. } | .Said { .. } => false,
+        .Service { .. } | .Orb { .. } | .Motion { .. } | .Aside | .Phase { .. } | .Step { .. } | .Said { .. } => false,
         _ => true,
     }
 }
@@ -245,7 +250,7 @@ priv fn speech_line(req: bloody_stoop_gui.SpeechStart) -> str {
 }
 
 pub layer GuiHostLive: bloody_stoop_gui.ModelBackend
-    needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.os.Libc, DaemonRpc }
+    needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.os.Libc, DaemonRpc, HostSocket }
 {
     fn open(mut b: bloody_stoop_gui.ModelState) {
         let _ = spawn_worker(mut b, .Watch, "")
@@ -309,6 +314,12 @@ pub layer GuiHostLive: bloody_stoop_gui.ModelBackend
     fn hush(mut b: bloody_stoop_gui.ModelState) {
         // The speech service keeps talking without its client, so it gets its own stop.
         if stop_workers(mut b, .Speak) { let _ = spawn_worker(mut b, .Hush, "") }
+    }
+
+    fn come_back(mut _b: bloody_stoop_gui.ModelState) { let _ = HostSocket.window_away(std.os.current_pid().to_i32(), 0) }
+
+    fn notify(mut b: bloody_stoop_gui.ModelState, title: str, text: str) {
+        let _ = spawn_worker(mut b, .Notify, "{\"title\":${escape_json(title)},\"text\":${escape_json(text)}}")
     }
 
     fn close(mut b: bloody_stoop_gui.ModelState) {

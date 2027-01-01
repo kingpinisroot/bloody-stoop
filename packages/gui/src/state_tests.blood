@@ -24,6 +24,8 @@ priv layer ModelBackend.Script: ModelBackend {
         true
     }
     fn hush(mut b: ModelState) { b.calls.push("hush") }
+    fn come_back(mut b: ModelState) { b.calls.push("come back") }
+    fn notify(mut b: ModelState, title: str, text: str) { b.calls.push("notify $title/$text") }
     fn close(mut b: ModelState) { b.calls.push("close") }
     fn voices() -> DiscoverySnapshot {
         let snap = DiscoverySnapshot.empty()
@@ -692,5 +694,182 @@ test "unsaved_provider_settings_stop_a_task_before_it_starts" {
         assert s.providers.provider == .DeepSeek
         send(mut s, .Submit)
         assert s.run_active
+    }
+}
+
+priv fn verdict(s: AppState) -> str {
+    match s.result { .Some(r) => "${r.verdict.title()}|${r.facts}|${r.text}", .None => "" }
+}
+
+test "the_result_says_how_the_task_ended_and_never_more" {
+    provide { bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, ModelBackend.Script, ConfigStore.Fs } {
+        let s = running("open calendar")
+        assert verdict(s) == ""
+        at(mut s, 3u64 * SEC, [.Step { label: "Click", result: "Done." }, .Step { label: "Type", result: "Done." }])
+        at(mut s, 42u64 * SEC, [.Said { text: "It is  open." }, ended("done", "fixed text")])
+        assert verdict(s) == "Done|41 s · 2 steps|It is open."
+        assert s.title() == "Done"
+        // It shows and is read out, on the control tab, until the user closes it.
+        let w = ui.Scene.open<Msg>(1024u64, 400.0, 700.0)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        assert scene_text(w).contains("41 s · 2 steps")
+        at(mut s, 500u64 * SEC, [idle()])
+        assert s.title() == "Done"
+        send(mut s, .DismissResult)
+        assert verdict(s) == "" && s.title() == "Ready"
+
+        // Words without a single action are an answer, not a finished task.
+        let talk = running("what is this")
+        at(mut talk, 62u64 * SEC, [.Said { text: "A desktop." }, ended("done", "x")])
+        assert verdict(talk) == "Answered|1 min 1 s|A desktop."
+        // The next task takes the old result away.
+        send(mut talk, .DraftChanged { text: "next" })
+        send(mut talk, .Submit)
+        assert talk.run_active && verdict(talk) == ""
+
+        let bad = running("open calendar")
+        at(mut bad, 2u64 * SEC, [.Step { label: "Click", result: "Done." }, .Step { label: "Type", result: "No such window." }, .Said { text: "All good" }, ended("error", "The input may have arrived.")])
+        assert verdict(bad) == "Failed|1 s · 1 step · 1 failed|The input may have arrived. All good"
+        let halted = running("open calendar")
+        at(mut halted, 2u64 * SEC, [.Said { text: "Which one?" }, ended("stopped", "The model asked a question.")])
+        assert verdict(halted) == "Stopped|1 s|The model asked a question. Which one?"
+        // A state this window does not know is a failure.
+        let odd = running("open calendar")
+        at(mut odd, 2u64 * SEC, [ended("finished", "?")])
+        assert verdict(odd).starts_with("Failed")
+    }
+}
+
+test "cancel_and_kill_win_over_a_late_success" {
+    provide { bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, ModelBackend.Script, ConfigStore.Fs } {
+        let s = running("open calendar")
+        send(mut s, .Cancel)
+        at(mut s, 2u64 * SEC, [ended("done", "I did it."), .CancelDone { confirmed: true }])
+        assert verdict(s) == "Cancelled|0 s|You ended the task."
+        let unsure = running("open calendar")
+        send(mut unsure, .Cancel)
+        at(mut unsure, 2u64 * SEC, [.CancelDone { confirmed: false }])
+        assert verdict(unsure).starts_with("Cancelled") && verdict(unsure).contains("did not confirm")
+
+        let k = running("open calendar")
+        send(mut k, .Kill)
+        at(mut k, 2u64 * SEC, [ended("done", "I did it."), .KillDone { confirmed: false }])
+        assert verdict(k).starts_with("Stopped") && verdict(k).contains("did not confirm")
+        assert k.title() == "Locked"
+        let hot = running("open calendar")
+        at(mut hot, 2u64 * SEC, [busy(), dead(.Some(1u64)), ended("done", "I did it.")])
+        assert verdict(hot).starts_with("Stopped") && verdict(hot).contains("kill switch")
+        // Nothing of the own ran: no result to show.
+        let quiet = AppState {}
+        at(mut quiet, SEC, [idle()])
+        send(mut quiet, .Kill)
+        at(mut quiet, 2u64 * SEC, [.KillDone { confirmed: true }])
+        assert verdict(quiet) == ""
+    }
+}
+
+test "a_session_that_ended_elsewhere_ends_the_task_here" {
+    provide { bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, ModelBackend.Script, ConfigStore.Fs } {
+        // The stop of the orb ends the session while the model still thinks.
+        let s = running("open calendar")
+        at(mut s, 2u64 * SEC, [idle(), .Phase { phase: .Sharing }])
+        at(mut s, 20u64 * SEC, [])
+        assert s.run_active
+        at(mut s, 21u64 * SEC, [busy(), .Phase { phase: .Thinking }])
+        at(mut s, 22u64 * SEC, [idle()])
+        assert s.run_active
+        at(mut s, 24u64 * SEC, [])
+        assert !s.run_active && called(s, "cancel") == 1u64
+        assert verdict(s).starts_with("Stopped") && verdict(s).contains("outside this window")
+        at(mut s, 25u64 * SEC, [ended("done", "I did it.")])
+        assert verdict(s).starts_with("Stopped")
+
+        // The normal end: the session closes a moment before the worker reports.
+        let fine = running("open calendar")
+        at(mut fine, 2u64 * SEC, [busy(), .Step { label: "Click", result: "Done." }])
+        at(mut fine, 3u64 * SEC, [idle()])
+        at(mut fine, 4u64 * SEC, [ended("done", "Open.")])
+        assert verdict(fine).starts_with("Done")
+        assert called(fine, "cancel") == 0u64
+    }
+}
+
+test "the_window_comes_back_when_it_is_needed_and_only_then" {
+    provide { bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, ModelBackend.Script, ConfigStore.Fs } {
+        let s = running("open calendar")
+        at(mut s, 2u64 * SEC, [busy(), .Aside, .Orb { shown: true }])
+        at(mut s, 30u64 * SEC, [.Orb { shown: true }])
+        assert s.aside && called(s, "come back") == 0u64
+        // A result takes no keys from the app in front: it arrives as a notification.
+        at(mut s, 31u64 * SEC, [.Step { label: "Click", result: "Done." }, .Orb { shown: false }, ended("done", "Open.")])
+        assert called(s, "notify Done: open calendar/Open.") == 1u64
+        at(mut s, 32u64 * SEC, [.NotifyDone { shown: true }, idle()])
+        at(mut s, 60u64 * SEC, [.Orb { shown: false }])
+        assert s.aside && called(s, "come back") == 0u64
+        send(mut s, .Focused { on: true })
+        assert !s.aside && verdict(s).starts_with("Done")
+
+        // No notification, no other sign: then the window itself.
+        let mute = running("open calendar")
+        at(mut mute, 2u64 * SEC, [busy(), .Aside, .Orb { shown: true }, ended("error", "x"), .NotifyDone { shown: false }])
+        assert !mute.aside && called(mute, "come back") == 1u64
+
+        // The orb died: the window with its own stop returns, the task goes on.
+        let lost = running("open calendar")
+        at(mut lost, 2u64 * SEC, [busy(), .Aside, .Orb { shown: true }])
+        at(mut lost, 3u64 * SEC, [.Orb { shown: false }])
+        assert lost.aside
+        at(mut lost, 5u64 * SEC, [.Orb { shown: false }])
+        assert !lost.aside && lost.run_active && called(lost, "come back") == 1u64
+        // It was never reported at all.
+        let never = running("open calendar")
+        at(mut never, 2u64 * SEC, [busy(), .Aside])
+        at(mut never, 5u64 * SEC, [])
+        assert !never.aside
+
+        // A lock can only be lifted here.
+        let hot = running("open calendar")
+        at(mut hot, 2u64 * SEC, [busy(), .Aside, .Orb { shown: true }, dead(.Some(1u64))])
+        assert !hot.aside && called(hot, "come back") == 1u64
+        let k = running("open calendar")
+        at(mut k, 2u64 * SEC, [busy(), .Aside, .Orb { shown: true }])
+        send(mut k, .Kill)
+        assert !k.aside && called(k, "come back") == 1u64
+        // The report comes after the end.
+        let late = running("open calendar")
+        send(mut late, .Cancel)
+        at(mut late, 2u64 * SEC, [.Aside])
+        assert !late.aside && called(late, "come back") == 1u64
+    }
+}
+
+test "a_result_nobody_looks_at_becomes_a_notification" {
+    provide { bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, ModelBackend.Script, ConfigStore.Fs } {
+        let bad = running("open calendar")
+        send(mut bad, .Focused { on: false })
+        at(mut bad, 2u64 * SEC, [ended("error", "No answer.")])
+        assert called(bad, "notify Failed: open calendar/No answer.") == 1u64
+        // The orb's stop, while the window is away.
+        let orb = running("open calendar")
+        at(mut orb, 2u64 * SEC, [busy(), .Aside, .Orb { shown: true }])
+        at(mut orb, 3u64 * SEC, [idle()])
+        at(mut orb, 5u64 * SEC, [])
+        assert called(orb, "notify Stopped: open calendar/The desktop session was ended outside this window.") == 1u64
+        let seen = running("open calendar")
+        at(mut seen, 2u64 * SEC, [ended("error", "No answer.")])
+        for c in seen.model_state.calls { assert !c.starts_with("notify") }
+    }
+}
+
+test "reduced_motion_keeps_the_orb_still" {
+    provide { bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, ModelBackend.Script, ConfigStore.Fs } {
+        let s = running("open calendar")
+        at(mut s, 2u64 * SEC, [.Motion { calm: false }, .Phase { phase: .Thinking }])
+        assert s.orb.is_moving()
+        at(mut s, 3u64 * SEC, [.Motion { calm: true }])
+        assert !s.orb.is_moving()
+        at(mut s, 4u64 * SEC, [.Phase { phase: .Asking }])
+        assert !s.orb.is_moving() && s.orb.mood == .Asking
     }
 }

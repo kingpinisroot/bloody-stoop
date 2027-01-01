@@ -5,7 +5,7 @@ namespace bloody_stoop_app
 test "gui_worker_arguments_are_exact" {
     let ok: Vec<str> = ["--gui-worker", "unlock", "7"]
     assert parse_worker(ok.view_of()) == .Some(.Unlock(7u64))
-    let kinds: Vec<WorkerKind> = [.Watch, .Job, .Kill, .Cancel, .Unlock(3u64), .Speak, .Hush]
+    let kinds: Vec<WorkerKind> = [.Watch, .Job, .Kill, .Cancel, .Unlock(3u64), .Speak, .Hush, .Notify]
     for k in kinds {
         let args = worker_args(k)
         assert parse_worker(args.view_of()) == .Some(k)
@@ -32,6 +32,21 @@ test "gui_watch_reports_only_known_daemon_states" {
     // The service of an older package takes no task, but its lock still shows.
     let old = watch_line(.Some(r#"{"state":"idle","kill_generation":0,"version":"0.1.0"}"#))
     assert host_event(.Watch, old) == .Some(.Service { state: .Outdated, killed_by: "", generation: .None })
+}
+
+test "gui_the_orb_counts_as_shown_only_when_the_service_says_so" {
+    assert orb_shown(.Some(r#"{"state":"active","orb":true}"#))
+    // An older service says nothing about it: then the window stays.
+    for raw in [r#"{"state":"active"}"#, r#"{"state":"active","orb":false}"#, r#"{"orb":"true"}"#, "broken"] {
+        assert !orb_shown(.Some(raw.clone()))
+    }
+    assert !orb_shown(.None)
+    assert host_event(.Watch, r#"{"ev":"orb","shown":true}"#) == .Some(.Orb { shown: true })
+    assert host_event(.Watch, r#"{"ev":"orb"}"#) == .Some(.Orb { shown: false })
+    assert host_event(.Watch, r#"{"ev":"motion","calm":true}"#) == .Some(.Motion { calm: true })
+    assert host_event(.Job, r#"{"ev":"aside"}"#) == .Some(.Aside)
+    assert host_event(.Job, r#"{"ev":"orb","shown":true}"#) is .None
+    assert host_event(.Watch, r#"{"ev":"aside"}"#) is .None
 }
 
 test "gui_job_result_reaches_the_window_unchanged" {
@@ -65,6 +80,7 @@ test "gui_events_fit_their_worker_or_are_dropped" {
 
 test "gui_a_lost_worker_is_never_a_success" {
     assert lost_event(.Kill) == .Some(.KillDone { confirmed: false })
+    assert lost_event(.Notify) == .Some(.NotifyDone { shown: false })
     assert lost_event(.Cancel) == .Some(.CancelDone { confirmed: false })
     assert lost_event(.Unlock(2u64)) == .Some(.UnlockDone { confirmed: false })
     assert lost_event(.Watch) == .Some(.Service { state: .Offline, killed_by: "", generation: .None })

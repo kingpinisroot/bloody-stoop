@@ -1455,6 +1455,32 @@ test "live_r3_orb_stop_cancels_drag_and_releases_without_kill" {
     }
 }
 
+test "live_status_reports_the_orb_only_while_it_lives" {
+    provide { DesktopShim, DesktopIO.Live, bloody_stoop.HardGuard.Strict } {
+        let orb_parent: i32 = -1
+        let orb_peer: i32 = -1
+        assert DesktopShim.unix_socketpair(1,mut orb_parent,mut orb_peer) == 0
+        let d = fresh_daemon()
+        let pool = ServerPump { listen_fd: -1, signal_fd: -1, next_id: 2, clients: [] }
+        pool = serve_round(mut d,move pool)
+        assert build_status_json(d, .None).contains("\"orb\":false")
+        let s = fixture_pointer_session()
+        s.last_request_ms = clock_ms()
+        s.orb = .Some(OrbSubprocess { stdin_w_fd: orb_parent, stdout_r_fd: DesktopShim.fd_dup_cloexec(orb_parent), pid: -1 })
+        d.session = .Some(move s)
+        pool = serve_round(mut d,move pool)
+        pool = serve_round(mut d,move pool)
+        assert build_status_json(d, .None).contains("\"orb\":true")
+        // The process is gone: its stop is gone too.
+        DesktopShim.fd_close(orb_peer)
+        pool = serve_round(mut d,move pool)
+        assert build_status_json(d, .None).contains("\"orb\":false")
+        pool = serve_round(mut d,move pool)
+        assert build_status_json(d, .None).contains("\"orb\":false")
+        let _ = cancel_session(mut d)
+    }
+}
+
 test "live_r3_received_request_prevents_premature_clientless_expiry" {
     provide { DesktopShim, DesktopIO.Live, bloody_stoop.HardGuard.Strict } {
         // Part 1: mid-turn queued request via pump_controls marks client B as session user.

@@ -4,7 +4,8 @@ namespace bloody_stoop_desktop
 // fail-closed Choice::check, Mutter DisplayConfig parser, and anchored secure restore tokens.
 
 pub const DAEMON_APP_ID: str = "io.github.kingpinisroot.bloody_stoopd"
-pub const UI_APP_ID: str = "io.github.kingpinisroot.bloody_stoop"
+// The installed desktop entry: a click on a notification opens its window.
+pub const UI_APP_ID: str = DAEMON_APP_ID
 
 // Portal bitflags (ETAPPE2_DESKTOP_TABLES.md §2.1 & §2.2)
 pub const SOURCE_MONITOR: u32 = 1u32

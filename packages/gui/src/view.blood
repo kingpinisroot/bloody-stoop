@@ -78,7 +78,7 @@ priv fn draw_control_tab(s: AppState, mut v: ui.View<Msg>) {
     }
 
     // 2. State block (mood title 20pt semibold + compact hint box).
-    let mood_st = v.style(text_style(20.0, true, m.tone(), .Center))
+    let mood_st = v.style(text_style(20.0, true, s.tone(), .Center))
     let hint_st = v.style(text_style(12.5, false, color_muted(), .Center))
     v.col("state-block", ui.Box { w: .Fill, h: .Hug, gap: 2.0, align: .Center }) { mut v =>
         v.text("mood-title", s.title(), mood_st)
@@ -142,6 +142,7 @@ priv fn draw_control_tab(s: AppState, mut v: ui.View<Msg>) {
     let body_muted_st = v.style(ui.Style { color: .Some(color_muted()), font: font_line(12.5, 19.0, false) })
 
     if s.consent_ask is .Some(r) { draw_consent_card(mut v, r) }
+    else if s.result is .Some(r) { draw_result_card(mut v, r) }
 
     v.scroll("ticker-scroll", ui.Box { w: .Fill, h: .Fill, style: ticker_card_st }) { mut v =>
         if s.ticker.is_empty() {
@@ -204,6 +205,27 @@ priv fn draw_control_tab(s: AppState, mut v: ui.View<Msg>) {
 }
 
 priv fn task_field() -> ui.Id { ui.key("root").child("tab-body").child("cmd-row").child("task-draft") }
+
+// How the task ended, in words and not only in colour. Screen readers hear it by itself.
+priv fn draw_result_card(mut v: ui.View<Msg>, r: RunResult) {
+    let tint = r.verdict.color()
+    let card_st = v.style(result_style(tint))
+    let title_st = v.style(text_style(14.0, true, tint))
+    let facts_st = v.style(text_style(11.5, false, color_muted()))
+    let body_st = v.style(ui.Style { color: .Some(color_text()), font: font_line(12.5, 18.0, false) })
+    let close_st = v.style(text_action_style(color_muted(), true))
+    v.col("result", ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: card_st }) { mut v =>
+        v.row("result-row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            v.text("result-title", r.verdict.title(), title_st)
+            v.text("result-facts", r.facts, facts_st)
+            v.spacer("result-sp", .Fill, .Fixed { pt: 1.0 })
+            v.button_box("result-close", "Close", .Hug, .Hug, close_st, .DismissResult)
+        }
+        v.text("result-body", r.text, body_st)
+    }
+    v.describe_live_polite()
+    v.spacer("gap-result", .Fixed { pt: 1.0 }, .Fixed { pt: 8.0 })
+}
 
 // What leaves the computer, where it goes and how long the answer is kept.
 priv fn draw_consent_card(mut v: ui.View<Msg>, r: Recipient) {

@@ -743,6 +743,7 @@ priv fn serve_round(mut d: DaemonState, move pool: ServerPump) -> ServerPump
     p.cancelled_before = kill_cancelled_before(d.kill)
     sync_pump_orb(d, mut p)
     poll_orb_stdout(mut p)
+    d.orb_gone = p.orb_fd < 0
 
     // Read session usage and observers before deciding whether the share is idle.
     let state = wait_state(d)
