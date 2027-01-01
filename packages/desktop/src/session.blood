@@ -5,7 +5,7 @@ namespace bloody_stoop_desktop
 // daemon.status ALWAYS hardcodes "atspi": false.
 
 pub const PROTOCOL_VERSION: u32 = 1u32
-pub const DAEMON_VERSION: str = "0.2.0"
+pub const DAEMON_VERSION: str = "0.2.1"
 
 // Idle timeouts (oracle session.rs:43-44)
 pub const IDLE_WITHOUT_CLIENT_MS: u64 = 5_000u64

@@ -66,7 +66,7 @@ class App:
         url = "https://one.example/v1" if NAME == "consent" else provider.url
         self.env = dict(os.environ, BLOODY_STOOP_PROVIDER="custom", BLOODY_STOOP_CUSTOM_URL=url,
                         BLOODY_STOOP_CUSTOM_MODEL="fake")
-        if NAME in ("setup", "keys", "look", "launcher", "outdated"):
+        if NAME in ("setup", "keys", "look", "launcher"):
             self.env = dict(os.environ)
         self.open()
         # The first X11 window of a session misses keys while XWayland adopts the virtual keyboard.
@@ -509,10 +509,12 @@ def launcher(app, ed, pr):
 
 def outdated(app, ed, pr):
     """The service of the previous package (OLD=dir) still runs after an update."""
+    # With a working provider only the old service can be the reason to refuse.
     app.submit("type something")
-    time.sleep(1)
+    for _ in range(20):
+        time.sleep(0.1)
+        assert not pr.requests and app.state() == "idle", app.state()
     picture("refused")
-    assert not pr.requests and app.state() == "idle"
     app.stop_everything()
     wait_for(lambda: app.state() == "killed", 5, "stop reaches the old service too")
 

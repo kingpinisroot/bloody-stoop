@@ -27,10 +27,10 @@ test "gui_watch_reports_only_known_daemon_states" {
     // An exhausted lock has no generation that could be lifted.
     let spent = watch_line(.Some(r#"{"state":"killed","killed_by":"cli","kill_generation":null}"#))
     assert host_event(.Watch, spent) == .Some(.Service { state: .Killed, killed_by: "cli", generation: .None })
-    let idle = watch_line(.Some(r#"{"state":"idle","kill_generation":0,"version":"0.2.0"}"#))
+    let idle = watch_line(.Some("{\"state\":\"idle\",\"kill_generation\":0,\"version\":\"$SERVICE_VERSION\"}"))
     assert host_event(.Watch, idle) == .Some(.Service { state: .Idle, killed_by: "", generation: .Some(0u64) })
     // The service of an older package takes no task, but its lock still shows.
-    let old = watch_line(.Some(r#"{"state":"idle","kill_generation":0,"version":"0.1.0"}"#))
+    let old = watch_line(.Some(r#"{"state":"idle","kill_generation":0,"version":"0.2.0"}"#))
     assert host_event(.Watch, old) == .Some(.Service { state: .Outdated, killed_by: "", generation: .None })
 }
 

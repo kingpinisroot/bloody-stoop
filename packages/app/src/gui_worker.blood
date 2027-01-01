@@ -6,8 +6,9 @@ namespace bloody_stoop_app
 // object per line to a private pipe. A task arrives on stdin, never in argv.
 
 pub const WORKER_FLAG: str = "--gui-worker"
-// DAEMON_VERSION of the desktop package this app ships with.
-priv const SERVICE_VERSION: str = "0.2.0"
+// DAEMON_VERSION of the desktop package this app ships with. Raise both with every change to the service:
+// after an update the old one keeps running until the user logs out, and only this tells.
+priv const SERVICE_VERSION: str = "0.2.1"
 priv const WORKER_LINE_MAX: u64 = 262_144u64
 priv const WATCH_EVERY_MS: i64 = 200
 priv const WATCH_BEAT: u64 = 5u64
