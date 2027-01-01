@@ -21,13 +21,13 @@ offline to see what it would do without moving your mouse.
 
 > **Experimental.** The control center runs real tasks. The whole path, from
 > GNOME's dialogs to typed text, passes in a private GNOME session with a
-> scripted local model. An external model on a real desktop still needs
-> verification.
+> scripted local model. One first multi-step task with DeepSeek worked on a real
+> desktop. Broader testing there is still open.
 
 [Quickstart](#quickstart) · [Desktop setup](#desktop-test-package) ·
 [Security](#security) · [Protocol](#ndjson-v1-stdio-protocol) · [Tests](#tests)
 
-<p align="center"><img src="assets/native-app.png" alt="Left: the native control center after typing “Hello, penguin!” into a text editor. Right: a GNOME notification asks to allow or deny a step" width="820"></p>
+<p align="center"><img src="assets/native-app.png" alt="Left: the native control center with a card that says Done, 4 seconds, 1 step. Right: a GNOME notification asks to allow or deny a step, with the floating orb in the corner" width="820"></p>
 <p align="center"><em>The native app in a private GNOME test session with a scripted model. Left: a finished task. Right: a step waiting for approval.</em></p>
 
 ## Which program do I run?

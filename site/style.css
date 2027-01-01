@@ -1,4 +1,4 @@
-/* The page is one descent: from the night blood at the top of the falcon picture, through the clouds, into daylight.
+/* The page is one descent: from the night blood at the top of the falcon picture, down with the drips, into the dark.
    Colors of the sky are sampled from sky.jpg, everything inside the control center from bloody-stoop's theme. */
 
 @font-face { font-family: "Cantarell"; src: url("fonts/cantarell.woff2") format("woff2"); font-weight: 100 800; font-display: swap; }
@@ -7,24 +7,26 @@
 
 :root {
   --night: #380503;
-  --sky: #601316;
-  --sky-low: #7d1627;
-  --day: #f8f1f2;
+  --sky: #5c0a10;
+  --sky-low: #6e0512;
+  --deep: #17040a;
   --white: #ffffff;
-  --ink: #350d16;
-  --ink-soft: #6a3e48;
-  --line: #e0c6ca;
-  --link: #9e1529;
+  --ink: #fbeaed;
+  --ink-soft: #d9a7b0;
+  --line: #5a1a26;
+  --link: #ff8a99;
+  --card: #2b0a12;
+  --wet: #a5141f;
   --ice: #ffd0d6;
   --on-sky: #f2d5da;
-  --old: #94777f;
-  --new: #b8182d;
+  --old: #8b5f69;
+  --new: #e02a3b;
 
   /* bloody-stoop control center theme */
-  --base: #170c10;
-  --surface: #231318;
-  --raised: #341c24;
-  --hover: #462530;
+  --base: #14070a;
+  --surface: #260c12;
+  --raised: #3b121c;
+  --hover: #551a28;
   --text: #f6eaed;
   --muted: #bca0a8;
   --accent: #ff667a;
@@ -40,7 +42,7 @@
 
 *, *::before, *::after { box-sizing: border-box; }
 html { scroll-behavior: smooth; scroll-padding-top: 76px; -webkit-text-size-adjust: 100%; }
-body { margin: 0; background: var(--day); color: var(--ink); font: 400 17px/1.6 var(--sans); overflow-x: clip; }
+body { margin: 0; background: var(--deep); color: var(--ink); font: 400 17px/1.6 var(--sans); overflow-x: clip; }
 [hidden] { display: none !important; }
 h1, h2, h3, h4, p, ul, ol, dl, dd, figure, pre { margin: 0; padding: 0; }
 ul, ol { list-style: none; }
@@ -55,15 +57,16 @@ button, input, select { font: inherit; color: inherit; }
 button { border: 0; background: none; padding: 0; cursor: pointer; }
 button:disabled { cursor: default; }
 :focus-visible { outline: 3px solid #ff667a; outline-offset: 3px; }
-.day :focus-visible { outline-color: var(--link); }
 .day :is(.guard, .code) :focus-visible { outline-color: var(--ice); }
 .wrap { width: min(1220px, 100% - 48px); margin-inline: auto; }
-.skip { position: absolute; left: 12px; top: -60px; z-index: 30; padding: 10px 16px; border-radius: 8px; background: var(--white); }
+.skip { position: absolute; left: 12px; top: -60px; z-index: 30; padding: 10px 16px; border-radius: 8px; background: var(--wet); color: #fff; }
 .skip:focus { top: 12px; }
 
 /* Navigation */
 .nav { position: fixed; inset: 0 0 auto; z-index: 20; display: flex; align-items: center; gap: 28px; padding: 13px max(24px, (100vw - 1220px) / 2); color: #fff; transition: background 0.2s; }
 .nav.solid { background: var(--night); }
+.nav::after { content: ""; position: absolute; inset: 100% 0 auto; height: 44px; background: url("assets/drips-nav.svg") 50% 0 repeat-x; opacity: 0; transition: opacity 0.2s; pointer-events: none; }
+.nav.solid::after { opacity: 1; }
 .nav a { color: inherit; text-decoration: none; }
 .brand { display: flex; align-items: center; gap: 10px; font: 800 1.25rem/1 var(--display); }
 .nav nav { display: flex; gap: 4px; margin-left: auto; font-size: 0.94rem; }
@@ -74,8 +77,8 @@ button:disabled { cursor: default; }
 
 .button { display: inline-block; padding: 13px 22px; border-radius: 10px; background: var(--ice); color: var(--night); font-weight: 650; text-decoration: none; white-space: nowrap; }
 .button:hover { background: #fff; }
-.button.small { padding: 9px 16px; background: var(--ink); color: #fff; font-size: 0.94rem; min-width: 178px; }
-.button.small:hover { background: var(--link); }
+.button.small { padding: 9px 16px; background: var(--wet); color: #fff; font-size: 0.94rem; min-width: 178px; }
+.button.small:hover { background: var(--danger); }
 
 /* The top. The falcon looks at the command, then dives into the demo as you scroll (page.js). The picture is in two parts:
    sky.jpg stays with the hero, falcon.webp is a cutout that flies in front of the page and behind the words. */
@@ -243,7 +246,8 @@ h1 span { display: block; color: var(--ice); }
 .card { border-radius: 14px; background: var(--surface); }
 .voice { margin-top: 12px; padding: 12px; display: grid; gap: 12px; }
 .voice > div { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
-.voice select { width: 126px; padding: 5px 6px; border: 0; border-radius: 8px; background: var(--raised); }
+.voice select { width: 126px; padding: 5px 6px; border: 0; border-radius: 8px; background: var(--raised) url("data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 width=%2710%27 height=%276%27%3E%3Cpath d=%27M1 1l4 4 4-4%27 fill=%27none%27 stroke=%27%23cfa3ac%27 stroke-width=%271.6%27/%3E%3C/svg%3E") calc(100% - 9px) 50% no-repeat; appearance: none; }
+.voice option { background: var(--raised); color: var(--text); }
 .voice .badge { margin-right: auto; }
 .langs { display: flex; gap: 2px; }
 .langs button { padding: 5px 8px; border-radius: 7px; color: var(--muted); font-size: 12px; font-weight: 600; }
@@ -268,7 +272,12 @@ h1 span { display: block; color: var(--ice); }
 .command #pause { background: var(--raised); color: var(--text); }
 #pause::before { content: ""; width: 12px; height: 13px; border: solid currentColor; border-width: 0 4px; }
 #pause.play::before { width: 0; height: 0; border-width: 7px 0 7px 12px; border-color: transparent transparent transparent currentColor; }
-.kill { flex: none; margin: 12px 20px 20px; height: 44px; border-radius: 14px; background: var(--danger); color: #fff; font-size: 15px; font-weight: 600; display: flex; align-items: center; justify-content: center; gap: 10px; }
+.kill { position: relative; flex: none; margin: 12px 20px 20px; height: 44px; border-radius: 14px; background: linear-gradient(var(--danger), var(--wet)); color: #fff; font-size: 15px; font-weight: 600; display: flex; align-items: center; justify-content: center; gap: 10px; }
+.kill::after { content: ""; position: absolute; inset: calc(100% - 1px) 14px auto; height: 15px; background: url("assets/drips-stop.svg") 0 0 no-repeat; pointer-events: none; }
+.kill.down::after { display: none; }
+.cc { position: relative; }
+.cc::before { content: ""; position: absolute; inset: 0 0 auto; height: 44px; border-radius: 16px 16px 0 0; background: url("assets/drips-top.svg") 0 0 no-repeat; pointer-events: none; }
+.cc-head { position: relative; }
 .kill:hover { background: #d92333; }
 .kill i { width: 9px; height: 9px; border-radius: 2px; background: currentColor; }
 .kill.down i { width: 18px; height: 18px; border-radius: 0; mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect x='4' y='11' width='16' height='10' rx='2.5'/%3E%3Cpath d='M7.5 11V7.5a4.5 4.5 0 0 1 9 0V11' fill='none' stroke='%23000' stroke-width='2'/%3E%3C/svg%3E"); }
@@ -288,15 +297,16 @@ h1 span { display: block; color: var(--ice); }
 .save .bad { color: var(--danger-text); }
 .save button { padding: 9px 22px; border-radius: 10px; background: var(--accent); color: var(--base); font-size: 14px; font-weight: 600; }
 
-/* Through the clouds */
-.clouds { height: 300px; margin-bottom: -60px; background:
-  radial-gradient(38% 34% at 16% 78%, rgb(248 241 242 / 0.95), transparent),
-  radial-gradient(46% 30% at 72% 70%, rgb(248 241 242 / 0.9), transparent),
-  radial-gradient(30% 22% at 46% 46%, rgb(248 241 242 / 0.55), transparent),
-  radial-gradient(26% 16% at 88% 34%, rgb(248 241 242 / 0.4), transparent),
-  linear-gradient(var(--sky-low), #a85a68 34%, #e3c3c9 66%, var(--day)); }
+/* What the demo stands in runs over into the dark below. */
+.pour { position: relative; height: 210px; margin-bottom: -40px; background: url("assets/drips-pour.svg") 50% 0 repeat-x; pointer-events: none; }
+.pour i { display: none; }
+@media (prefers-reduced-motion: no-preference) {
+  .pour { overflow: clip; overflow-clip-margin: 120px; }
+  .pour i { display: block; position: absolute; top: 150px; left: calc(50% + var(--x)); width: 9px; height: 13px; border-radius: 50% 50% 50% 50% / 68% 68% 32% 32%; background: radial-gradient(circle at 34% 66%, #ffb3b9 0 1.2px, transparent 1.8px), #c9182a; opacity: 0; animation: fall 9s var(--wait) cubic-bezier(0.6, 0, 0.9, 0.5) infinite; }
+}
+@keyframes fall { 0%, 78% { transform: translateY(-14px) scaleY(0.6); opacity: 0; } 84% { transform: none; opacity: 1; } 97% { opacity: 0.9; } 100% { transform: translateY(150px) scaleY(1.25); opacity: 0; } }
 
-/* Daylight */
+/* The dark */
 .day { padding: 64px 0; }
 .day + .day { padding-top: 76px; }
 .day p { max-width: 43rem; }
@@ -310,14 +320,14 @@ h1 span { display: block; color: var(--ice); }
 .narrow { margin-top: 12px; }
 .plain li { padding: 11px 0; border-top: 1px solid var(--line); }
 .plain { margin-top: 16px; }
-kbd { padding: 1px 7px; border-radius: 5px; background: #fff; box-shadow: 0 0 0 1px var(--line), 0 2px 0 var(--line); font-size: 0.8em; }
+kbd { padding: 1px 7px; border-radius: 5px; background: var(--card); box-shadow: 0 0 0 1px var(--line), 0 2px 0 var(--line); font-size: 0.8em; }
 .scroll { overflow-x: auto; }
 table { border-collapse: collapse; }
 .scroll table { width: 100%; font-size: 0.95rem; line-height: 1.4; }
 .scroll th, .scroll td { padding: 11px 16px 11px 0; border-top: 1px solid var(--line); text-align: left; vertical-align: top; }
 .scroll thead th { border: 0; font-size: 0.88rem; color: var(--ink-soft); }
 .scroll tbody th { font-weight: 400; }
-.leaves { padding: 28px 30px 30px; border-radius: 18px; background: #fdebd0; color: #4a2f0b; }
+.leaves { padding: 28px 30px 30px; border: 1px solid #7a4a18; border-radius: 18px; background: #2c1608; color: #ffe2bd; }
 
 .guard { margin-top: 32px; padding: 26px; border-radius: 18px; background: var(--night); color: #fff; }
 .tries { display: flex; flex-wrap: wrap; gap: 8px; }
@@ -339,33 +349,33 @@ table { border-collapse: collapse; }
 
 .talk { display: grid; grid-template-columns: 1fr 1fr; gap: 56px; margin-top: 32px; align-items: stretch; }
 .phrases { display: grid; gap: 6px; align-content: start; }
-.phrases button { padding: 13px 18px; border-radius: 12px; text-align: left; font-size: 1.08rem; background: #fff; }
-.phrases button:hover { background: #f6dde2; }
-.phrases [aria-pressed=true] { background: var(--ink); color: #fff; }
-.phrases [aria-pressed=true]:hover { background: var(--ink); }
-.ear { display: grid; align-content: center; justify-items: center; min-height: 330px; padding: 20px 28px 28px; border-radius: 18px; background: linear-gradient(#c98a95, #f3d9de); text-align: center; }
-.ear canvas { width: min(260px, 100%); min-width: 0; height: 230px; }
+.phrases button { padding: 13px 18px; border-radius: 12px; text-align: left; font-size: 1.08rem; background: var(--card); }
+.phrases button:hover { background: var(--hover); }
+.phrases [aria-pressed=true] { background: var(--wet); color: #fff; }
+.phrases [aria-pressed=true]:hover { background: var(--wet); }
+.ear { display: grid; align-content: center; justify-items: center; min-height: 330px; padding: 20px 28px 28px; border-radius: 18px; background: radial-gradient(80% 70% at 50% 30%, #5c0a14, #2b0a12); text-align: center; }
+.ear canvas { width: min(260px, 100%); min-width: 0; height: 250px; }
 .ear p { min-height: 100px; }
 .ear strong { display: block; font: 800 1.4rem/1.3 var(--display); }
 .day .badge { padding: 3px 9px; font-size: 0.82rem; }
-.day .badge.green { background: #cdeedd; color: #0e5a35; }
-.day .badge.amber { background: #fbe2b9; color: #6b4206; }
+.day .badge.green { background: #12382a; color: #a5e8c4; }
+.day .badge.amber { background: #43290a; color: #ffcf87; }
 
 .parts { display: grid; grid-template-columns: 1fr auto 1fr auto 1fr auto 1fr; align-items: center; margin-top: 36px; }
-.parts article { align-self: stretch; padding: 22px; border-radius: 16px; background: #fff; }
+.parts article { align-self: stretch; padding: 22px; border-radius: 16px; background: var(--card); }
 .parts h3 { font-size: 1.3rem; }
 .parts h3 code { font-size: 1em; letter-spacing: -0.03em; }
 .parts .made { margin: 4px 0 12px; font-size: 0.86rem; color: var(--ink-soft); }
 .parts p { font-size: 0.95rem; line-height: 1.5; }
-.parts .gnome { background: var(--ink); color: #fff; }
-.parts .gnome .made { color: #e5b8c0; }
+.parts .gnome { background: var(--wet); color: #fff; }
+.parts .gnome .made { color: #ffdadf; }
 .link { position: relative; width: 82px; height: 2px; background: var(--ink); }
 .link::after { content: ""; position: absolute; right: 0; top: -4px; border: 5px solid transparent; border-left: 8px solid var(--ink); border-right: 0; }
 .link b { position: absolute; left: 0; right: 4px; bottom: 6px; text-align: center; font: 400 0.76rem/1 var(--mono); }
 .parts .direct { grid-column: 1 / 6; justify-self: center; width: calc(100% - 25%); max-width: none; height: 34px; margin-top: 14px; border: 2px dashed var(--danger); border-top: 0; border-radius: 0 0 14px 14px; text-align: center; }
-.direct span { position: relative; top: 19px; padding: 0 12px; background: var(--day); }
+.direct span { position: relative; top: 19px; padding: 0 12px; background: var(--deep); }
 
-.race { margin-top: 32px; padding: 26px 28px; border-radius: 18px; background: #fff; }
+.race { margin-top: 32px; padding: 26px 28px; border-radius: 18px; background: var(--card); }
 .race-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px 24px; }
 .legend { display: flex; gap: 22px; font-size: 0.94rem; }
 .legend li::before { content: ""; display: inline-block; width: 12px; height: 12px; margin-right: 8px; border-radius: 3px; background: var(--old); }
@@ -396,8 +406,8 @@ table { border-collapse: collapse; }
 
 .tabs { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 32px; }
 .tabs button { padding: 10px 18px; border-radius: 10px; font-weight: 600; font-size: 0.98rem; }
-.tabs button:hover { background: #f6dde2; }
-.tabs [aria-selected=true], .tabs [aria-selected=true]:hover { background: var(--ink); color: #fff; }
+.tabs button:hover { background: var(--hover); }
+.tabs [aria-selected=true], .tabs [aria-selected=true]:hover { background: var(--wet); color: #fff; }
 .way { margin-top: 14px; }
 .way p { margin: 14px 0; font-size: 0.98rem; }
 .code { position: relative; container-type: inline-size; border-radius: 14px; background: var(--night); color: #f9e3e8; }

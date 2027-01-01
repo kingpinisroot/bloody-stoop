@@ -43,14 +43,14 @@
     <p class="lead">A GNOME Wayland agent written in <strong>Blood</strong>. A model suggests where to click and what to type. The core checks the plan before the desktop daemon acts.</p>
     <code class="ask"><i>$</i> bloody-stoop-app <b>status --json</b></code>
     <div class="go"><a class="button" href="#demo" id="watch">Try the demo</a><a class="button quiet" href="#install">Get started</a></div>
-    <p class="facts">Experimental. The native control center completes tasks in a private GNOME session with a scripted model. A real desktop with an external provider still needs testing.</p>
+    <p class="facts">Experimental. The native control center passes its tests in a private GNOME session with a scripted model. One first multi-step task with DeepSeek worked on a real desktop. That is a start, not proof.</p>
   </div>
 </section>
 
 <section class="demo" id="demo">
   <div class="wrap">
     <h2>Give it a task</h2>
-    <p class="intro">Pick a task or hold the crimson orb to simulate speaking. Switch to Full Access to see which questions disappear. This demo uses scripted replies and never touches your desktop or microphone.</p>
+    <p class="intro">Pick a task or hold the bleeding orb to simulate speaking. Switch to Full Access to see which questions disappear. This demo uses scripted replies and never touches your desktop or microphone.</p>
 
     <div class="tasks" id="tasks" role="group" aria-label="Tasks"></div>
 
@@ -178,21 +178,21 @@
     <p class="fine">The browser uses a JavaScript version of the planner’s approval rules. The native control center is a separate program with slightly different controls. It talks to the real daemon.</p>
 
     <h3 class="gap">The native window</h3>
-    <p class="narrow">Both pictures come from a private GNOME test session with a scripted model.</p>
+    <p class="narrow">While a task runs, the window steps aside and only the orb stays. At the end a GNOME notification says how it went: done, answered without a step, canceled, stopped or failed. A click on it opens the window. Both pictures come from a private GNOME test session with a scripted model.</p>
     <div class="two shots">
       <figure>
-        <img src="assets/native-task.webp" width="918" height="760" loading="lazy" alt="The control center lists a finished task. The text editor beside it contains “Hello, penguin!”.">
-        <figcaption>A finished task. The text landed in the editor once.</figcaption>
+        <img src="assets/native-task.webp" width="918" height="760" loading="lazy" alt="The control center after a task. A green card says Done, 4 seconds, 1 step, and “I typed hello stoop.”">
+        <figcaption>A finished task. The card stays until you close it or start the next one.</figcaption>
       </figure>
       <figure>
-        <img src="assets/native-approval.webp" width="918" height="760" loading="lazy" alt="A GNOME notification asks “Allow the agent to do this?” with the buttons Allow and Deny. The control center shows Confirm.">
-        <figcaption>A step marked as critical waits for your answer in GNOME.</figcaption>
+        <img src="assets/native-approval.webp" width="918" height="760" loading="lazy" alt="A GNOME notification asks “Allow the agent to do this?” with the buttons Allow and Deny. The floating orb shows a question mark and a stop button.">
+        <figcaption>A step marked as critical waits for your answer. The orb can stop it at any time.</figcaption>
       </figure>
     </div>
   </div>
 </section>
 
-<div class="clouds" aria-hidden="true"></div>
+<div class="pour" aria-hidden="true"><i style="--x: -470px; --wait: 0s"></i><i style="--x: 40px; --wait: 3.5s"></i><i style="--x: 390px; --wait: 6.5s"></i></div>
 
 <section class="day" id="safety">
   <div class="wrap">
@@ -334,7 +334,7 @@
 <section class="day" id="measured">
   <div class="wrap">
     <h2>What the tests cover</h2>
-    <p class="intro">The real window, daemon and GNOME dialogs passed task, denial and emergency stop scenarios in a private headless session with a scripted model. Another 17 socket tests passed with a simulated server. An external provider on a real desktop remains unverified.</p>
+    <p class="intro">The real window, daemon and GNOME dialogs passed task, denial and emergency stop scenarios in a private headless session with a scripted model. Another 17 socket tests passed with a simulated server. On a real desktop with an external provider there has been one first run, without measurements.</p>
 
     <h3 class="gap">Earlier model response times</h3>
     <p class="narrow">The core harness sent recorded screenshots to DeepSeek and mocked every desktop action. The bars show model response times including network delays. They exclude desktop latency.</p>

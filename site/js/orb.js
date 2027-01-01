@@ -10,6 +10,19 @@
     thinking: [[230, 86, 118], [122, 16, 38]], acting: [[255, 128, 148], [176, 24, 52]], asking: [[245, 180, 84], [168, 102, 30]],
     paused: [[188, 160, 168], [120, 32, 48]], locked: [[255, 110, 115], DANGER],
   };
+  // The floating cloud, with the colors of packages/desktop/shim/orb.c.
+  const CLOUD = {
+    idle: [[245, 61, 77], [102, 3, 13]], listening: [[255, 112, 122], [158, 8, 23]], speaking: [[255, 112, 122], [158, 8, 23]],
+    thinking: [[219, 41, 64], [84, 3, 15]], acting: [[255, 84, 97], [133, 5, 18]], asking: [[255, 194, 92], [158, 77, 10]],
+    paused: [[168, 122, 130], [84, 20, 31]], locked: [[189, 26, 33], [51, 0, 5]],
+  };
+  const NIGHT = [26, 5, 9], CREAM = [255, 237, 240];
+  // Where blood runs: from x, y, this long and this wide.
+  const RUNS = {
+    cloud: [[-19, 25, 20, 3.6], [-7, 31, 33, 4.4], [6, 31, 12, 2.8], [17, 26, 25, 3.8]],
+    pill: [[-38, 69, 10, 3.2], [-22, 69, 7, 2.4], [8, 69, 11, 3.4]],
+    round: [[-25, 36.6, 12, 4.4], [-9, 43.1, 21, 5.6], [10, 42.9, 9, 3.8], [24, 37.2, 16, 4.8]],
+  };
   const GLOW = { idle: 0.45, paused: 0.45, locked: 0.6 };
   const ICONS = { idle: "mic", listening: "mic", thinking: "dots", acting: "pointer", asking: "question", paused: "pause", speaking: "wave", locked: "lock" };
   const ACTIVITY = { listening: "Listening", acting: "Working", thinking: "Thinking", speaking: "Speaking", asking: "Confirm", paused: "Paused" };
@@ -110,8 +123,9 @@
     }
 
     #cloud(g) {
-      const ink = [53, 13, 22], pulse = this.is_waving ? 1.4 * Math.sin(this.time * 3) + 3 * this.voice : 0;
-      // Six rounded lobes, with a soft glass rim around the crimson core.
+      const pulse = this.is_waving ? 1.4 * Math.sin(this.time * 3) + 3 * this.voice : 0;
+      const [top, bottom] = CLOUD[this.mood], label = ACTIVITY[this.mood];
+      // Six rounded lobes, with a soft glass rim around the blood inside.
       const cloud = (radius, y = 0) => {
         g.beginPath();
         for (let i = 0; i < 96; i++) {
@@ -121,40 +135,58 @@
         g.closePath();
       };
       const radius = 32 + pulse;
-      g.fillStyle = rgba(ink, 0.025);
+      g.fillStyle = rgba(NIGHT, 0.045);
       for (let i = 0; i < 10; i++) { cloud(radius + i, 3); g.fill(); }
-      const [top, bottom] = this.mood === "locked" ? ["rgb(255,196,196)", "rgb(196,24,42)"] : ["rgb(255,212,218)", "rgb(208,68,92)"];
+      if (!label) {
+        bleed(g, RUNS.cloud, bottom);
+        g.beginPath();
+        g.moveTo(-7, 68.1);
+        g.bezierCurveTo(-6.2, 70.6, -4.2, 72.3, -4.2, 74);
+        g.arc(-7, 74, 2.8, 0, Math.PI);
+        g.bezierCurveTo(-9.8, 72.3, -7.8, 70.6, -7, 68.1);
+        g.fillStyle = rgba(wet(bottom), 1);
+        g.fill();
+      }
       const body = g.createLinearGradient(-7, -30, 7, 30);
-      body.addColorStop(0, top);
-      body.addColorStop(1, bottom);
+      body.addColorStop(0, rgba(top, 1));
+      body.addColorStop(1, rgba(bottom, 1));
       cloud(radius);
       g.fillStyle = body;
       g.fill();
+      g.save();
+      g.clip();
       for (let i = 0; i < 10; i++) {
         cloud(radius - i * 0.53);
-        [g.strokeStyle, g.lineWidth] = [`rgba(255,255,255,${0.085 - i * 0.007})`, 2 + i];
+        [g.strokeStyle, g.lineWidth] = [`rgba(255,255,255,${0.07 - i * 0.006})`, 2 + i];
         g.stroke();
       }
+      const shine = g.createRadialGradient(-11, -16, 1, -11, -16, 20);
+      shine.addColorStop(0, "rgba(255,255,255,0.42)");
+      shine.addColorStop(1, "rgba(255,255,255,0)");
+      g.fillStyle = shine;
+      g.fillRect(-40, -40, 80, 80);
+      g.restore();
       cloud(radius);
-      [g.strokeStyle, g.lineWidth] = ["rgba(255,255,255,0.9)", 1.5];
+      [g.strokeStyle, g.lineWidth] = [rgba(CREAM, 0.85), 1.5];
       g.stroke();
-      icon(g, ["idle", "listening"].includes(this.mood) ? "pointer" : ICONS[this.mood], 25, rgba(ink, 1), this.time);
+      const sign = ["idle", "listening"].includes(this.mood) ? "pointer" : ICONS[this.mood];
+      icon(g, sign, 25, this.mood === "asking" ? rgba(NIGHT, 1) : "#fff", this.time);
 
-      const label = ACTIVITY[this.mood];
       if (!label) return;
-      const pill = (y) => { g.beginPath(); g.roundRect(-59, 52 + y - 18, 118, 36, 18); };
-      g.fillStyle = rgba(ink, 0.035);
-      for (let i = 1; i < 7; i++) { pill(i); g.fill(); }
+      const pill = (grow) => { g.beginPath(); g.roundRect(-59 - grow, 34 - grow, 118 + 2 * grow, 36 + 2 * grow, 18 + grow); };
+      g.fillStyle = rgba(NIGHT, 0.06);
+      for (let i = 1; i < 7; i++) { pill(i * 0.8); g.fill(); }
+      bleed(g, RUNS.pill, [102, 5, 15]);
       pill(0);
-      [g.fillStyle, g.strokeStyle, g.lineWidth] = ["#fff", rgba(ink, 0.12), 1];
+      [g.fillStyle, g.strokeStyle, g.lineWidth] = ["rgb(43,10,15)", "rgb(199,26,43)", 1.4];
       g.fill();
       g.stroke();
-      [g.fillStyle, g.font, g.textAlign, g.textBaseline] = [rgba(ink, 1), '14px "Adwaita Sans", sans-serif', "center", "middle"];
+      [g.fillStyle, g.font, g.textAlign, g.textBaseline] = [rgba(CREAM, 1), '14px "Adwaita Sans", sans-serif', "center", "middle"];
       g.fillText(label, -14, 53);
-      g.fillStyle = "rgb(42,10,16)";
+      g.fillStyle = "rgb(219,26,38)";
       g.beginPath(); g.arc(41, 52, 13, 0, TAU); g.fill();
       g.fillStyle = "#fff";
-      g.beginPath(); g.roundRect(36, 47, 10, 10, 2.5); g.fill();
+      g.fillRect(36.5, 47.5, 9, 9);
     }
 
     #round(g) {
@@ -189,6 +221,7 @@
           g.fill();
         }
       }
+      bleed(g, RUNS.round, dark);
       const body = g.createLinearGradient(-RADIUS * 0.7, -RADIUS * 0.8, RADIUS * 0.7, RADIUS * 0.8);
       body.addColorStop(0, rgba(light, 1));
       body.addColorStop(1, rgba(dark, 1));
@@ -206,6 +239,34 @@
         }
       }
       icon(g, ICONS[mood], 34, "rgba(255,255,255,0.96)", time);
+    }
+  }
+
+  const wet = ([r, g, b]) => [Math.min(r * 1.45, 255), g * 1.2, b * 1.2];
+
+  /** Runs that thin out below an edge and end in a heavy drop. They never move. */
+  function bleed(g, runs, dark) {
+    for (const [x, y, length, width] of runs) {
+      const r = width * 0.78, neck = width * 0.42, end = y + length - r;
+      const flow = g.createLinearGradient(0, y, 0, y + length);
+      flow.addColorStop(0, rgba(dark, 1));
+      flow.addColorStop(1, rgba(wet(dark), 1));
+      g.beginPath();
+      g.moveTo(x - width * 1.7, y - 1);
+      g.bezierCurveTo(x - width * 0.8, y, x - neck, y + width * 0.5, x - neck, y + width * 1.5);
+      g.bezierCurveTo(x - neck, end - r * 1.5, x - r, end - r, x - r, end);
+      g.arc(x, end, r, Math.PI, 0, true);
+      g.bezierCurveTo(x + r, end - r, x + neck, end - r * 1.5, x + neck, y + width * 1.5);
+      g.bezierCurveTo(x + neck, y + width * 0.5, x + width * 0.8, y, x + width * 1.7, y - 1);
+      g.closePath();
+      g.fillStyle = flow;
+      g.fill();
+      [g.strokeStyle, g.lineWidth] = [rgba(NIGHT, 0.35), 0.6];
+      g.stroke();
+      g.beginPath();
+      g.arc(x - r * 0.3, end - width * 0.1, r * 0.28, 0, TAU);
+      g.fillStyle = "rgba(255,255,255,0.55)";
+      g.fill();
     }
   }
 
