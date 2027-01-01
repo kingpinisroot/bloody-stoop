@@ -64,7 +64,7 @@ class App:
         url = "https://one.example/v1" if NAME == "consent" else provider.url
         self.env = dict(os.environ, BLOODY_STOOP_PROVIDER="custom", BLOODY_STOOP_CUSTOM_URL=url,
                         BLOODY_STOOP_CUSTOM_MODEL="fake")
-        if NAME in ("setup", "look", "launcher", "outdated"):
+        if NAME in ("setup", "keys", "look", "launcher", "outdated"):
             self.env = dict(os.environ)
         self.open()
         # The first X11 window of a session misses keys while XWayland adopts the virtual keyboard.
@@ -357,6 +357,46 @@ def setup(app, ed, pr):
     task(app, ed, pr)
 
 
+FAKE_KEY = "fake-key-abc123"
+
+
+def keys(app, ed, pr):
+    """A typed key is the saved key, and the next task finds it without a restart."""
+    app.submit("type something")
+    time.sleep(2)
+    picture("no-key")
+    assert app.state() == "idle" and not (CONFIG / "consent.json").exists()
+    app.click(345, 25)
+    time.sleep(0.4)
+    app.click(200, 190)
+    time.sleep(0.2)
+    type_text(FAKE_KEY)
+    time.sleep(0.4)
+    picture("typed")
+    app.click(173, 25)
+    app.submit("type something")
+    time.sleep(2)
+    picture("typed-not-saved")
+    assert app.state() == "idle" and not pr.requests
+    app.click(345, 25)
+    time.sleep(0.4)
+    app.click(342, 604)
+    wait_for(lambda: (CONFIG / ".env").exists(), 5, "saved settings")
+    time.sleep(0.4)
+    picture("saved")
+    saved = dict(x.split("=", 1) for x in (CONFIG / ".env").read_text().splitlines())
+    log("saved", saved)
+    assert saved["DEEPSEEK_API_KEY"] == FAKE_KEY
+    app.click(173, 25)
+    time.sleep(0.4)
+    app.click(150, 605)
+    press("enter")
+    time.sleep(2)
+    picture("asks-consent")
+    # The key was found: now the window asks for this host. Nothing is sent to it.
+    assert not (CONFIG / "consent.json").exists()
+
+
 APP_ID = "io.github.kingpinisroot.bloody_stoopd.desktop"
 
 
@@ -443,7 +483,7 @@ log("open")
 picture("open")
 try:
     {"task": task, "deny": deny, "noshare": noshare, "stop": stop, "close": close, "lock": lock,
-     "setup": setup, "consent": consent, "look": look, "launcher": launcher, "outdated": outdated, "wait": wait, "instant": instant}[NAME](window, editor, provider)
+     "setup": setup, "keys": keys, "consent": consent, "look": look, "launcher": launcher, "outdated": outdated, "wait": wait, "instant": instant}[NAME](window, editor, provider)
 except BaseException:
     picture("failed")
     raise

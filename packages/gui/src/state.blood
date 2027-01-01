@@ -78,6 +78,7 @@ pub enum Msg {
     ProviderFieldChange { field: NonSecretField, text: str },
     ProviderSecretChange { field: Field, value: Typed },
     SaveProvider,
+    DiscardProvider,
     ClearKey { field: Field },
     Revoke { ix: u64 },
     SelectEngine { engine: Engine },
@@ -167,6 +168,9 @@ pub fn apply_stored_config(mut f: ProvidersForm, move cfg: StoredConfig) {
     f.key_url = cfg.key_url
     f.key_model = cfg.key_model
     f.key_custom = cfg.key_custom
+    f.saved_provider = cfg.provider
+    f.saved_url = cfg.custom_url.trim().clone()
+    f.saved_model = cfg.custom_model.trim().clone()
     f.typed_url = move cfg.custom_url
     f.typed_model = move cfg.custom_model
 }
@@ -391,7 +395,7 @@ priv fn on_ended(mut s: AppState, state: str, text: str, consent: Option<Recipie
         s.push_line(.Stopped, "Cancelled")
     } else {
         // The host's own words always show: they say whether something ran.
-        s.push_line(.Failure, if text.starts_with("No API key") { "$text Add one under Providers." } else { text.clone() })
+        s.push_line(.Failure, if !text.starts_with("No API key") { text.clone() } else if s.turbo { "$text Add one under Providers or turn Turbo off." } else { "$text Add one under Providers." })
         if !s.said.is_empty() { s.push_line(.Answer, s.said.clone()) }
     }
     s.previous_task = s.task.clone()
@@ -541,6 +545,10 @@ priv fn apply(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>)
         .Submit => {
             let task = s.draft.trim()
             if s.is_locked() || task.is_empty() { return }
+            if s.providers.is_unsaved() {
+                s.push_line(.Failure, "Not started: your provider settings are not saved yet. Press Save or Discard under Providers")
+                return
+            }
             s.consent_ask = .None
             s.task = move task
             if s.is_ready() {
@@ -574,6 +582,7 @@ priv fn apply(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>)
         },
         .ProviderFieldChange { field, text } => {
             if !s.is_locked() {
+                s.providers.feedback = .None
                 match field {
                     .Url => s.providers.typed_url = move text,
                     .Model => s.providers.typed_model = move text,
@@ -582,6 +591,7 @@ priv fn apply(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>)
         },
         .ProviderSecretChange { field, value } => {
             if !s.is_locked() {
+                s.providers.feedback = .None
                 match field {
                     .DeepSeek => s.providers.typed_deepseek = move value,
                     .Gemini => s.providers.typed_gemini = move value,
@@ -618,6 +628,7 @@ priv fn apply(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>)
                 s.providers.feedback = .Some(.Ok { text: move res.feedback })
             }
         },
+        .DiscardProvider => if !s.is_locked() { discard_provider(mut s.providers) },
         .ClearKey { field } => {
             if s.is_locked() {
                 return

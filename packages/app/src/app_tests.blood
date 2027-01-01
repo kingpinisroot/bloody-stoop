@@ -952,3 +952,34 @@ test "gate8b_session_start_failure_is_not_a_connect_failure" {
         }
     }
 }
+
+test "a_missing_key_says_whose_it_is_and_a_locked_file_is_not_a_missing_key" {
+    provide { std.sys.Process.Test, bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, DaemonRpc.Unconnected, HostModel.Unavailable, HostProgress.Silent, std.sys.Clock.Test } {
+        let root = "/tmp/bloody-stoop-app-key-${std.perf.now_ns()}"
+        std.sys.Fs.make_dir_all(root)?
+        defer { let _ = std.sys.Fs.remove_tree(root) catch { std.sys.IoError { .. } => {} } }
+        std.sys.Fs.create_dir_mode("$root/bloody-stoop", 448u32)?
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", root)
+        let m = JobManager.new(false, "/home/user")
+        let none = m.run_task(TaskRequest { task: "Read this screen" }, .All)
+        assert none.json.contains("No API key configured for DeepSeek.")
+        // Turbo always runs on Gemini, whatever the saved provider is.
+        std.sys.Env.Test.set("DEEPSEEK_API_KEY", "test-key")
+        let turbo = m.run_task(TaskRequest { task: "Read this screen", turbo: true }, .All)
+        assert turbo.json.contains("No API key configured for Gemini, which Turbo runs on.")
+        std.sys.Env.Test.unset("DEEPSEEK_API_KEY")
+
+        // The key is found as soon as the file holds it: same process, no restart.
+        let text = std.bytes.Bytes.new()
+        text.push_str("DEEPSEEK_API_KEY=test-key\n")
+        app_test_write_file("$root/bloody-stoop/.env", text.view_of())?
+        let found = m.run_task(TaskRequest { task: "Read this screen" }, .All)
+        assert found.json.contains("consent_required")
+
+        std.sys.Fs.remove("$root/bloody-stoop/.env")?
+        std.sys.Fs.create_dir_mode("$root/bloody-stoop/.env", 448u32)?
+        let locked = m.run_task(TaskRequest { task: "Read this screen" }, .All)
+        assert locked.json.contains("cannot be read")
+        assert !locked.json.contains("No API key")
+    }
+}

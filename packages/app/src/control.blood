@@ -30,16 +30,18 @@ priv fn is_secret_env_name(name: str) -> bool {
     up.contains("KEY") || up.contains("TOKEN") || up.contains("SECRET") || up.contains("PASSWORD")
 }
 
-priv fn read_bloody_env_keys() -> Vec<(str, str)> needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+// The saved settings, read fresh for every task. `.None`: there is a file, but it is
+// not a private regular one or cannot be read. A missing file is an empty list.
+priv fn read_saved_env() -> Option<Vec<(str, str)>> needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
     let dir = match try bloody_stoop_voice.bloody_stoop_config_dir() {
         .Ok(d) => move d,
-        .Err(_) => return [],
+        .Err(_) => return .None,
     }
     let dfd_opt = match try bloody_stoop_voice.open_anchored_dir_ro(dir) {
         .Ok(opt) => move opt,
-        .Err(_) => return [],
+        .Err(_) => return .None,
     }
-    let .Some(dfd) = move dfd_opt else { return [] }
+    let .Some(dfd) = move dfd_opt else { return .Some([]) }
     let env_b = std.bytes.Bytes.new()
     env_b.push_str(".env")
     let flags = std.os.O_RDONLY | std.os.o_nofollow() | std.os.O_CLOEXEC
@@ -47,7 +49,7 @@ priv fn read_bloody_env_keys() -> Vec<(str, str)> needs { std.sys.Env, std.sys.F
     dfd.close_quiet()
     let fd = match move open_res {
         .Ok(f) => move f,
-        .Err(_) => return [],
+        .Err(std.os.Errno { code }) => return if code == std.os.ENOENT { .Some([]) } else { .None },
     }
     let st_res = try std.sys.Fs.stat_fd(fd)
     let ok_stat = match st_res {
@@ -56,16 +58,16 @@ priv fn read_bloody_env_keys() -> Vec<(str, str)> needs { std.sys.Env, std.sys.F
     }
     if !ok_stat {
         std.os.close_quiet(move fd)
-        return []
+        return .None
     }
     let raw_res = try std.sys.Fs.read_regular_bounded_fd(fd, 1_048_576u64)
     std.os.close_quiet(move fd)
     let raw = match move raw_res {
         .Ok(b) => move b,
-        .Err(_) => return [],
+        .Err(_) => return .None,
     }
     let text = raw.to_str() catch {
-        std.Malformed { .. } => return [],
+        std.Malformed { .. } => return .None,
     }
     let out: Vec<(str, str)> = []
     for line in text.lines() {
@@ -84,7 +86,19 @@ priv fn read_bloody_env_keys() -> Vec<(str, str)> needs { std.sys.Env, std.sys.F
             out.push((move k, move stored))
         }
     }
-    out
+    .Some(move out)
+}
+
+priv fn read_bloody_env_keys() -> Vec<(str, str)> needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    read_saved_env() ?? []
+}
+
+priv fn missing_key_text(provider: str, turbo: bool) -> str needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    if read_saved_env() is .None {
+        return "The saved settings cannot be read. ~/.config/bloody-stoop/.env must be a regular file that only you can read (chmod 600)."
+    }
+    let name = if provider == "deepseek" { "DeepSeek" } else if provider == "gemini" { "Gemini" } else { provider.clone() }
+    "No API key configured for $name${if turbo { ", which Turbo runs on" } else { "" }}."
 }
 
 priv fn env_or_saved_present(saved: [(str, str)], name: str) -> bool needs { std.sys.Env } {

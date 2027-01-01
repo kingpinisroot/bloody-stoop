@@ -114,9 +114,14 @@ pub fn KeyStatus.is_present(k: KeyStatus) -> bool {
 }
 
 // Secret text input wrapper: std.Show ALWAYS prints "Typed(…)" — never the secret value.
+// The field on screen holds one dot per character plus the caret, so an edit there says
+// exactly which characters of the key stay and what came in between.
 pub struct Typed {
     priv raw: str = "",
+    priv dots: ui.TextField = ui.TextField {},
 }
+
+priv const DOT: str = "•"
 
 impl std.Show for Typed {
     fn show(_x: Typed, mut s: str) {
@@ -124,12 +129,31 @@ impl std.Show for Typed {
     }
 }
 
+priv fn dots_for(s: str) -> str {
+    let out = ""
+    for _ in s.chars() { out.push(DOT) }
+    out
+}
+
+// The first `skip` characters are left out, then `take` characters follow.
+priv fn char_span(s: str, skip: u64, take: u64) -> str {
+    let out = ""
+    let i: u64 = 0u64
+    for c in s.chars() {
+        if i >= skip && i - skip < take { out.push_char(c) }
+        i += 1u64
+    }
+    out
+}
+
 pub fn Typed.empty() -> Typed {
-    Typed { raw: "" }
+    Typed {}
 }
 
 pub fn Typed.from_raw(move s: str) -> Typed {
-    Typed { raw: move s }
+    let dots = ui.TextField {}
+    dots.set(dots_for(s))
+    Typed { raw: move s, dots: move dots }
 }
 
 pub fn Typed.is_empty(t: Typed) -> bool {
@@ -140,15 +164,25 @@ pub fn Typed.trimmed(t: Typed) -> str {
     t.raw.trim().clone()
 }
 
-pub fn Typed.masked_display(t: Typed) -> str {
-    let n = t.raw.len()
-    if n == 0u64 { return "" }
-    let capped = if n > 24u64 { 24u64 } else { n }
-    let out = ""
-    for _ in 0u64..capped {
-        out.push("•")
-    }
-    out
+// The secret after one edit in the field. Its undo history stays empty: it would
+// bring typed characters back in the clear.
+pub fn Typed.edited(t: Typed, change: ui.FieldChange) -> Typed {
+    let f = t.dots.clone()
+    let action = f.apply_change(change)
+    if !(action is .Changed) { return Typed { raw: t.raw.clone(), dots: move f } }
+    let caret = f.selection.caret
+    let had = dots_for(t.raw).len() / DOT.len()
+    let after = (f.value.len() - caret) / DOT.len()
+    let room = std.u64.saturating_sub(had, after)
+    let before: u64 = 0u64
+    while before < room && f.value[before * DOT.len()..caret].starts_with(DOT) { before += 1u64 }
+    let raw = char_span(t.raw, 0u64, before)
+    raw.push(f.value[before * DOT.len()..caret])
+    let place = dots_for(raw).len()
+    raw.push(char_span(t.raw, had - after, after))
+    f.set(dots_for(raw))
+    f.select(place, place)
+    Typed { raw: move raw, dots: move f }
 }
 
 pub enum FormFeedback {
@@ -169,6 +203,23 @@ pub struct ProvidersForm {
     typed_model: str = "",
     typed_custom_key: Typed = Typed {},
     feedback: Option<FormFeedback> = .None,
+    saved_provider: Provider = .DeepSeek,
+    saved_url: str = "",
+    saved_model: str = "",
+}
+
+// What is on screen is not what the next task would run with.
+pub fn ProvidersForm.is_unsaved(f: ProvidersForm) -> bool {
+    f.provider != f.saved_provider || f.typed_url.trim() != f.saved_url || f.typed_model.trim() != f.saved_model
+        || !f.typed_deepseek.is_empty() || !f.typed_gemini.is_empty() || !f.typed_custom_key.is_empty()
+}
+
+priv fn discard_provider(mut f: ProvidersForm) {
+    f.provider = f.saved_provider
+    f.typed_url = f.saved_url.clone()
+    f.typed_model = f.saved_model.clone()
+    f.clear_typed_secrets()
+    f.feedback = .None
 }
 
 // Defense-in-depth: unconditionally redact any authority userinfo (even without a scheme)

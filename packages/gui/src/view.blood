@@ -238,7 +238,11 @@ priv fn provider_footer_text(s: AppState) -> (view str, ui.Color) from { s } {
     match s.providers.feedback {
         .Some(.Ok { text }) => (text, color_green()),
         .Some(.Err { text }) => (text, color_danger_text()),
-        .None => ("Stored in ~/.config/bloody-stoop/.env, only for you", color_muted()),
+        .None => if s.providers.is_unsaved() {
+            ("Not saved yet. Tasks wait until you press Save", color_amber())
+        } else {
+            ("Stored in ~/.config/bloody-stoop/.env, only for you", color_muted())
+        },
     }
 }
 
@@ -261,12 +265,12 @@ priv fn draw_key_card(s: AppState, mut v: ui.View<Msg>, key: str, title: str, fi
                 v.button_box("clear", "Clear", .Hug, .Hug, clear_st, .ClearKey { field: field })
             }
         }
-        v.field(
+        v.text_field(
             "secret",
             placeholder,
-            typed.masked_display(),
+            typed.dots,
             ui.FieldSpec { w: .Fill, h: .Fixed { pt: 34.0 }, style: fld_st },
-            { move text => .ProviderSecretChange { field: field, value: Typed.from_raw(move text) } },
+            { move change => .ProviderSecretChange { field: field, value: typed.edited(change) } },
         )
         v.on_key(.Enter, ui.Mods {}, .SaveProvider)
     }
@@ -350,12 +354,12 @@ priv fn draw_providers_tab(s: AppState, mut v: ui.View<Msg>) {
                     }
                 }
                 let ck_ph = if s.providers.key_custom == .Saved { "Saved. Type to replace it" } else { "API key" }
-                v.field(
+                v.text_field(
                     "custom-key",
                     ck_ph,
-                    s.providers.typed_custom_key.masked_display(),
+                    s.providers.typed_custom_key.dots,
                     ui.FieldSpec { w: .Fill, h: .Fixed { pt: 34.0 }, style: fld_st },
-                    { move text => .ProviderSecretChange { field: .Key, value: Typed.from_raw(move text) } },
+                    { move change => .ProviderSecretChange { field: .Key, value: s.providers.typed_custom_key.edited(change) } },
                 )
                 v.on_key(.Enter, ui.Mods {}, .SaveProvider)
                 v.text(
@@ -372,6 +376,9 @@ priv fn draw_providers_tab(s: AppState, mut v: ui.View<Msg>) {
     v.row("prov-footer", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Center, pad: ui.Insets { top: 8.0 } }) { mut v =>
         v.col("prov-status-box", ui.Box { w: .Fill, h: .Fixed { pt: 32.0 }, justify: .Center }) { mut v =>
             v.text("prov-status", foot_txt, foot_st)
+        }
+        if s.providers.is_unsaved() && !locked {
+            v.button_box("prov-discard", "Discard", .Hug, .Hug, clear_st, .DiscardProvider)
         }
         v.button_box("prov-save", "Save", .Hug, .Hug, save_st, .SaveProvider)
     }

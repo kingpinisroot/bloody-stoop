@@ -501,7 +501,7 @@ pub fn JobManager.run_task(mut m: JobManager, req: TaskRequest, scope: bloody_st
             task: move clean_task,
             access: req.access.clone(),
             provider: wanted_name.clone(),
-            error: .Some("No API key configured for $wanted_name."),
+            error: .Some(missing_key_text(wanted_name, req.turbo && req.provider is .None)),
         }
         let out = j.to_json()
         m.last = .Some(move j)

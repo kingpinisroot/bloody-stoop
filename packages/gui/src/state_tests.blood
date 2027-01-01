@@ -664,3 +664,33 @@ test "window_switch_and_hard_guard_alignment" {
         }
     }
 }
+
+// Typed settings that are not saved never silently run with the old ones.
+test "unsaved_provider_settings_stop_a_task_before_it_starts" {
+    provide { bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, ModelBackend.Script, ConfigStore.Fs } {
+        let root = mk_temp_root("unsaved")?
+        defer { let _ = rm_temp_root(root) }
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", root)
+        let s = AppState {}
+        at(mut s, SEC, [idle()])
+        send(mut s, .ProviderSecretChange { field: .DeepSeek, value: Typed.from_raw("fake-key") })
+        send(mut s, .DraftChanged { text: "open calendar" })
+        send(mut s, .Submit)
+        assert !s.run_active && s.draft == "open calendar"
+        assert last_line(s).contains("not saved yet")
+        send(mut s, .SaveProvider)
+        send(mut s, .Submit)
+        assert s.run_active
+        at(mut s, 2u64 * SEC, [ended("done", "ok")])
+
+        // A provider that is only picked is not the one that gets the screenshots.
+        send(mut s, .SelectProvider { provider: .Gemini })
+        send(mut s, .DraftChanged { text: "open calendar" })
+        send(mut s, .Submit)
+        assert !s.run_active && last_line(s).contains("not saved yet")
+        send(mut s, .DiscardProvider)
+        assert s.providers.provider == .DeepSeek
+        send(mut s, .Submit)
+        assert s.run_active
+    }
+}

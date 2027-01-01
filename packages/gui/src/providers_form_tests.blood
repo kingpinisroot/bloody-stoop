@@ -606,3 +606,34 @@ test "r2_03_dirfd_anchored_read_and_write_invariants" {
         assert load_sym is .Err(.InsecurePath)
     }
 }
+
+priv fn edit(t: Typed, op: ui.FieldOperation, from: u64, to: u64, text: str) -> Typed {
+    let at = t.dots.clone()
+    at.select(from * DOT.len(), to * DOT.len())
+    t.edited(ui.FieldChange { operation: op, selection: at.selection, text: text.clone() })
+}
+
+test "secret_field_keeps_every_typed_character" {
+    let t = Typed.empty()
+    let key = "sk-0123456789-0123456789-abcdef"
+    for i in 0u64..key.len() { t = edit(t, .Type, i, i, key[i..i + 1u64]) }
+    assert t.trimmed() == key
+    assert t.dots.value == dots_for(key)
+
+    // Backspace at the end, Delete in the middle, a paste over a selection.
+    t = edit(Typed.from_raw("abcdef"), .Backspace, 6u64, 6u64, "")
+    assert t.trimmed() == "abcde"
+    t = edit(t, .ForwardDelete, 1u64, 1u64, "")
+    assert t.trimmed() == "acde"
+    t = edit(t, .Type, 1u64, 1u64, "b")
+    assert t.trimmed() == "abcde"
+    assert t.dots.selection.caret == 2u64 * DOT.len()
+    t = edit(t, .Paste, 1u64, 4u64, "XYZ")
+    assert t.trimmed() == "aXYZe"
+    // No step back to characters in the clear, and no dot ever becomes part of the key.
+    t = edit(t, .Undo, 4u64, 4u64, "")
+    assert t.trimmed() == "aXYZe"
+    assert t.dots.value == dots_for("aXYZe")
+    t = edit(t, .Backspace, 0u64, 5u64, "")
+    assert t.is_empty() && t.dots.value.is_empty()
+}
