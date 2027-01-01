@@ -38,10 +38,16 @@ class Launched:
     """The installed app, started like a user does: Super, type, Enter."""
 
     def __init__(self):
-        js("Main.overview.show();")
-        time.sleep(1)
-        type_text("bloody")
-        time.sleep(1.5)
+        # Enter starts whatever search shows first, and right after login GNOME may miss the first keys.
+        found = "return Main.overview._overview._controls._searchController._searchResults._defaultResult?.app?.get_id() ?? null;"
+        for _ in range(4):
+            js("Main.overview.show();")
+            time.sleep(1)
+            type_text("bloody")
+            time.sleep(1.5)
+            if js(found) == APP_ID: break
+            js("Main.overview.hide();")
+            time.sleep(1)
         picture("search")
         press("enter")
         self.pid = wait_window("bloody-stoop")["pid"]
@@ -199,8 +205,21 @@ def open_result(app):
     n = js(find)
     log(n)
     picture("notification")
+    js("""global._seen = []; const note = (what, w) => global._seen.push([Date.now() % 1e6, what, w?.title ?? null, global.get_current_time()]);
+      for (const k of ['minimize', 'unminimize']) global.window_manager.connect(k, (_, a) => note(k, a.meta_window));
+      global.display.connect('notify::focus-window', () => note('focus', global.display.focus_window));
+      for (const x of Main.messageTray.getSources()) { note(`source ${x.app?.get_id()} state ${x.app?.state} pid ${x.pid}`);
+        for (const y of x.notifications) { y.connect('activated', () => note('activated')); y.connect('destroy', (_, r) => note('destroyed ' + r)); } }""")
     click(n["x"], n["y"])
-    wait_for(lambda: not app.away() and app.framed()["focus"], 5, "window opened by the notification")
+    try:
+        wait_for(lambda: not app.away() and app.framed()["focus"], 5, "window opened by the notification")
+    except TimeoutError:
+        log(windows(), js(f"""const a = imports.gi.Shell.AppSystem.get_default().lookup_app('{APP_ID}');
+          return {{state: a?.state, known: a?.get_windows().length, menu: Main.panel.statusArea.dateMenu.menu.isOpen,
+            left: Main.messageTray.getSources().map(x => x.notifications.map(y => y.title)),
+            wants: global.get_window_actors().map(x => x.meta_window).map(x => [x.title, x.demands_attention, x.get_user_time()]),
+            seen: global._seen}};"""))
+        raise
     time.sleep(0.5)
     picture("result")
 
@@ -501,6 +520,7 @@ APP_ID = "io.github.kingpinisroot.bloody_stoopd.desktop"
 def launcher(app, ed, pr):
     """Installed package only: BIN=/usr/bin. GNOME knows the window and names the app in its dialog."""
     assert app.framed()["focus"], "a freshly started app gets the keyboard"
+    log("editor after the start:", repr(ed.text()))
     known = js("""const s = imports.gi.Shell; return global.get_window_actors().map(a => a.meta_window)
       .filter(w => w.get_title() === 'bloody-stoop').map(w => s.WindowTracker.get_default().get_window_app(w).get_id());""")
     assert known == [APP_ID], known
