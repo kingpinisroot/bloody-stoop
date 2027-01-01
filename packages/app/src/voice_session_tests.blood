@@ -872,3 +872,26 @@ test "voice_session_micfailed_tail_is_guarded" {
         assert terminal_end(.MicFailed, .Faulted, true) == .MicFailed
     }
 }
+
+test "voice_check_is_an_option_of_voice_only" {
+    assert parse_cli(["voice", "--check"])?.check
+    assert parse_cli(["voice", "--check"])?.kind == .Voice
+    assert !parse_cli(["voice"])?.check
+    assert (try parse_cli(["--check", "open the calculator"])) is .Err(_)
+    assert (try parse_cli(["doctor", "--check"])) is .Err(_)
+    assert (try parse_cli(["mcp", "--check"])) is .Err(_)
+}
+
+test "voice_check_names_missing_and_cut_off_files" {
+    provide { std.sys.SystemFs, std.os.Libc } {
+        let dir = "/tmp/bloody-stoop-vcheck-${std.perf.now_ns()}"
+        std.sys.Fs.make_dir_all(dir)?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        std.sys.Fs.write("$dir/silero-vad-v6.2-F32.gguf", std.bytes.of_str("short"))?
+        let (text, complete) = speech_files_report(dir)
+        assert !complete
+        assert text.contains(dir)
+        assert text.contains("parakeet-ultra-Q8_0.gguf: missing, 740 MB")
+        assert text.contains("silero-vad-v6.2-F32.gguf: damaged or cut off, 1 MB needed")
+    }
+}

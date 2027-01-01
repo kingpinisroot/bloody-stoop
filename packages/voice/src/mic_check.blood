@@ -1,0 +1,70 @@
+namespace bloody_stoop_voice
+
+// A short look at the microphone before anybody relies on it. It keeps numbers, never the sound.
+
+pub const MIC_CHECK_SECONDS: u64 = 3
+// Below a 2000th of full scale there is nothing but a muted input.
+priv const MIC_SILENT_PEAK: f32 = 0.0005
+priv const MIC_QUIET_PEAK: f32 = 0.02
+priv const MIC_CLIPPED_AT: f32 = 0.99
+
+@derive(Copy, Eq, Show)
+pub enum MicVerdict {
+    Good,
+    Quiet,
+    Silent,
+    // So loud that the sound is cut off.
+    Clipped,
+    NoAudio,
+    // The recorder did not start, or ended too early.
+    Stopped,
+}
+
+@derive(Copy)
+pub struct MicLevel {
+    samples: u64 = 0,
+    clipped: u64 = 0,
+    peak: f32 = 0.0,
+}
+
+pub fn MicLevel.add(mut l: MicLevel, frame: [f32]) {
+    for s in frame {
+        // Not a number compares as neither louder nor quieter and is not sound.
+        let size = std.f32.abs(s)
+        l.samples += 1
+        if size > l.peak { l.peak = std.f32.min(size, 1.0) }
+        if size >= MIC_CLIPPED_AT { l.clipped += 1 }
+    }
+}
+
+pub fn MicLevel.verdict(l: MicLevel) -> MicVerdict {
+    if l.samples == 0 { return .NoAudio }
+    if l.peak < MIC_SILENT_PEAK { return .Silent }
+    if l.peak < MIC_QUIET_PEAK { return .Quiet }
+    if l.clipped * 200 > l.samples { return .Clipped }
+    .Good
+}
+
+pub fn MicLevel.percent(l: MicLevel) -> u64 { std.f32.round(l.peak * 100.0).to_u64() }
+
+// Records `seconds`, and gives up when no data comes for `patience_ns`.
+pub fn check_microphone(program: str = "pw-record", seconds: u64 = MIC_CHECK_SECONDS, patience_ns: u64 = MIC_DEAF_NS) -> (MicVerdict, MicLevel)
+    needs { std.sys.Process }
+{
+    let level = MicLevel {}
+    let mic = match try MicStream.open(program) {
+        .Ok(m) => move m,
+        .Err(_) => return (.Stopped, move level),
+    }
+    let wanted = seconds * MIC_RATE.to_u64()
+    let ended: Option<MicVerdict> = .None
+    while level.samples < wanted && ended is .None {
+        match mic.read_frame(patience_ns) {
+            .Frame { samples } => level.add(samples),
+            .Deaf => { ended = .Some(.NoAudio) },
+            .Eof | .Failed { .. } => { ended = .Some(.Stopped) },
+        }
+    }
+    MicStream.stop(move mic)
+    (ended ?? level.verdict(), move level)
+}

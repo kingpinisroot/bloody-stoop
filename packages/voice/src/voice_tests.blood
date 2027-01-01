@@ -2608,3 +2608,58 @@ priv fn str_utf8_8b(s: str) -> std.bytes.Bytes {
     b.push_str(s)
     b
 }
+
+// A recorder that writes this many zero bytes and ends.
+priv fn fake_recorder(body: str) -> str needs { std.sys.Fs } {
+    let path = "/tmp/bst-mic-${std.perf.now_ns()}"
+    let .Ok(f) = try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path.clone()), .ReadWriteCreateNew, 448u32) else { assert false; return path }
+    let wrote = try std.sys.Fs.write_at(f, 0, str_utf8_8b("#!/bin/sh\n$body\n").view_of())
+    std.sys.Fs.close_quiet(move f)
+    assert wrote is .Ok(_)
+    path
+}
+
+// A frame of `value` with every so many samples as loud as `loud`.
+priv fn heard(value: f32, loud: f32, every: u64) -> MicVerdict {
+    let l = MicLevel {}
+    let frame: Vec<f32> = []
+    for i in 0u64..MIC_FRAME_SAMPLES { frame.push(if i % every == 0 { loud } else { value }) }
+    l.add(frame)
+    l.verdict()
+}
+
+test "a_microphone_check_names_what_is_wrong" {
+    assert heard(0.0, 0.0, 1) == .Silent
+    assert heard(0.0001, -0.0002, 2) == .Silent
+    assert heard(0.001, -0.01, 2) == .Quiet
+    assert heard(0.01, -0.4, 50) == .Good
+    // One sharp click is fine, a cut off voice is not.
+    assert heard(0.01, 1.0, 512) == .Good
+    assert heard(0.3, -1.0, 10) == .Clipped
+    assert MicLevel {}.verdict() == .NoAudio
+    let l = MicLevel {}
+    l.add([std.f32.from_bits(0x7fc00000), 0.42, -0.1])
+    assert l.percent() == 42 && l.samples == 3
+}
+
+test "a_microphone_check_always_ends" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs } {
+        let (none, _) = check_microphone("/nonexistent/pw-record", 1)
+        assert none == .Stopped
+        // Ends early, fails, never sends, or has a second of silence ready.
+        for (body, wanted) in [("exit 0", MicVerdict.Stopped), ("exit 1", .Stopped), ("exec sleep 20", .NoAudio), ("exec head -c 80000 /dev/zero", .Silent)] {
+            let path = fake_recorder(body)
+            let t = std.perf.now_ns()
+            let got = MicVerdict.Stopped
+            // "Text file busy", see mic_recorder_pipe_holds_seconds_of_audio.
+            for _ in 0u64..50 {
+                let (verdict, _) = check_microphone(path, 1, 300_000_000)
+                got = verdict
+                if got == wanted { break }
+            }
+            assert got == wanted
+            assert std.perf.now_ns() - t < 5_000_000_000
+            let _ = try std.sys.Fs.remove_tree(path)
+        }
+    }
+}

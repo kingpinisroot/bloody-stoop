@@ -68,6 +68,8 @@ aufgehoben, frühestens nach 1,5 Sekunden.
   `silero-vad-v6.2-F32.gguf`, Piper-Stimmen als `.onnx` und `.onnx.json`),
   Piper selbst nach `~/.local/share/bloody-stoop/piper`. Links auf vorhandene
   Dateien reichen. Ohne Piper liest `spd-say` vor.
+- `bloody-stoop-app voice --check` zeigt, was fehlt, und hört drei Sekunden zu,
+  ob vom Mikrofon etwas ankommt. Dabei wird nichts gespeichert oder gesendet.
 
 ## Prüfen
 

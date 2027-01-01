@@ -2,6 +2,12 @@ namespace bloody_stoop_gui
 
 // Tests #14, #15, #16 from ETAPPE2_GUI_BLUEPRINT.md §5.3.
 
+priv fn typed(move s: str) -> Typed {
+    let dots = ui.TextField {}
+    dots.set(dots_for(s))
+    Typed { raw: move s, dots: move dots }
+}
+
 priv fn mk_temp_root(tag: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
     let dir = "/tmp/bloody-stoop-gui-test-$tag-${std.perf.now_ns()}"
     std.sys.Fs.make_dir_all(dir)?
@@ -88,7 +94,7 @@ test "provider_save_validation_order_and_messages" {
         }
 
         // 6. Save DeepSeek key, then save with empty secret -> keeps saved key
-        on(mut s, .ProviderSecretChange { field: .DeepSeek, value: Typed.from_raw("sk-test-secret-01") }, mut cmds)
+        on(mut s, .ProviderSecretChange { field: .DeepSeek, value: typed("sk-test-secret-01") }, mut cmds)
         on(mut s, .SaveProvider, mut cmds)
         assert s.providers.key_deepseek == .Saved
         assert s.providers.typed_deepseek.is_empty()
@@ -112,7 +118,7 @@ test "provider_save_validation_order_and_messages" {
 
         // 8. Inherited env key reported on Clear
         std.sys.Env.Test.set("GEMINI_API_KEY", "env-inherited-val")
-        on(mut s, .ProviderSecretChange { field: .Gemini, value: Typed.from_raw("file-override-val") }, mut cmds)
+        on(mut s, .ProviderSecretChange { field: .Gemini, value: typed("file-override-val") }, mut cmds)
         on(mut s, .SaveProvider, mut cmds)
         assert s.providers.key_gemini == .Saved
         on(mut s, .ClearKey { field: .Gemini }, mut cmds)
@@ -132,7 +138,7 @@ priv layer ConfigStore.AlwaysFail: ConfigStore {
 
 test "saved_key_never_in_state_debug_or_feedback" {
     let secret = "sk-ultra-secret-do-not-leak-999"
-    let t = Typed.from_raw(secret.clone())
+    let t = typed(secret.clone())
     let shown = ""
     std.Show.show(t, mut shown)
     assert shown == "Typed(…)"
@@ -144,7 +150,7 @@ test "saved_key_never_in_state_debug_or_feedback" {
         let cmds = ui.Cmds.new<Msg>()
         on(mut s, .ProviderFieldChange { field: .Url, text: "http://localhost:11434/v1" }, mut cmds)
         on(mut s, .ProviderFieldChange { field: .Model, text: "llama3" }, mut cmds)
-        on(mut s, .ProviderSecretChange { field: .DeepSeek, value: Typed.from_raw(secret.clone()) }, mut cmds)
+        on(mut s, .ProviderSecretChange { field: .DeepSeek, value: typed(secret.clone()) }, mut cmds)
 
         let dbg_before = ""
         std.Show.show(s.providers, mut dbg_before)
@@ -170,7 +176,7 @@ test "saved_key_never_in_state_debug_or_feedback" {
         let cmds = ui.Cmds.new<Msg>()
         on(mut s, .ProviderFieldChange { field: .Url, text: "http://localhost:11434/v1" }, mut cmds)
         on(mut s, .ProviderFieldChange { field: .Model, text: "llama3" }, mut cmds)
-        on(mut s, .ProviderSecretChange { field: .DeepSeek, value: Typed.from_raw(secret.clone()) }, mut cmds)
+        on(mut s, .ProviderSecretChange { field: .DeepSeek, value: typed(secret.clone()) }, mut cmds)
         on(mut s, .SaveProvider, mut cmds)
         assert s.providers.typed_deepseek.is_empty()
         assert s.providers.typed_url == "http://localhost:11434/v1"
@@ -199,7 +205,7 @@ priv fn make_sample_save_req(model: str, deepseek_key: str) -> SaveRequest {
         provider: .Custom,
         url: "http://localhost:11434/v1",
         model: model.clone(),
-        deepseek_key: Typed.from_raw(deepseek_key.clone()),
+        deepseek_key: typed(deepseek_key.clone()),
         gemini_key: Typed.empty(),
         custom_key: Typed.empty(),
     }
@@ -621,7 +627,7 @@ test "secret_field_keeps_every_typed_character" {
     assert t.dots.value == dots_for(key)
 
     // Backspace at the end, Delete in the middle, a paste over a selection.
-    t = edit(Typed.from_raw("abcdef"), .Backspace, 6u64, 6u64, "")
+    t = edit(typed("abcdef"), .Backspace, 6u64, 6u64, "")
     assert t.trimmed() == "abcde"
     t = edit(t, .ForwardDelete, 1u64, 1u64, "")
     assert t.trimmed() == "acde"

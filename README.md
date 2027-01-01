@@ -149,11 +149,20 @@ portal access.
   window and the daemon. Lift it in the window or with
   `bloody-stoop-app unlock`. A failed request leaves the state uncertain.
   `bloody-stoop kill` does nothing: that program is the core.
+- **The result.** The window steps aside while a task runs. A notification
+  then says Done, Answered, Cancelled, Stopped or Failed. Click it to open the
+  window. Done means the model reported success after at least one step that
+  ran, so check what matters to you.
+- **Timings.** `bloody-stoop-app timings` shows where the last tasks spent
+  their time. The log stays on this computer and holds numbers only, no task,
+  text, host or picture. `BLOODY_STOOP_TIMINGS=0` turns it off.
 - **Voice.** The window reads replies aloud but does not listen. Speak to
   `bloody-stoop-app voice` instead and start with the name: “Stoop, scroll
-  down”. It recognises speech locally and needs `pw-record` plus models you
-  place in `~/.local/share/bloody-stoop/models` yourself. See the
-  [package guide](packaging/deb/README.md).
+  down”. It recognises speech locally and needs `pw-record` plus
+  `parakeet-ultra-Q8_0.gguf` and `silero-vad-v6.2-F32.gguf` in
+  `~/.local/share/bloody-stoop/models`. Links to existing files work.
+  `bloody-stoop-app voice --check` lists what is missing and listens for three
+  seconds to tell you whether sound arrives. It saves and sends nothing.
 
 ## NDJSON v1 stdio protocol
 

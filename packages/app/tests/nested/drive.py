@@ -55,6 +55,14 @@ def click(x, y):
     time.sleep(0.15)
 
 
+def scroll_down(x, y, notches):
+    move(x, y)
+    for _ in range(notches):
+        js(SETUP + "global._drv.p.notify_discrete_scroll(now(), C.ScrollDirection.DOWN, C.ScrollSource.WHEEL);")
+        time.sleep(0.05)
+    time.sleep(0.4)
+
+
 def key(sym, down):
     js(SETUP + f"global._drv.k.notify_keyval(now(), {sym}, C.KeyState.{'PRESSED' if down else 'RELEASED'});")
 

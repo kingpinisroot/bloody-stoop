@@ -1,0 +1,48 @@
+namespace bloody_stoop_app
+
+// "bloody-stoop-app voice --check": are the speech files there, and does sound arrive from the microphone?
+// Starts no task, asks no daemon, keeps and sends no sound.
+
+// What `voice` needs, each with its state, and whether all of it is there.
+// By size only: `voice` itself checks the contents before it opens the microphone.
+pub fn speech_files_report(models_dir: str) -> (str, bool) needs { std.sys.Fs, std.os.Libc } {
+    let text = "Speech files in $models_dir:"
+    let complete = true
+    for id in ["parakeet", "vad"] {
+        let Some(pin) = bloody_stoop_voice.catalog_pin(id) else { continue }
+        let size = std.num.max(pin.bytes / 1_000_000, 1)
+        let found = bloody_stoop_voice.inspect_local_model(models_dir, pin)
+        let state = match found.state {
+            .Installed | .Verified => "present",
+            .NotInstalled => "missing, $size MB",
+            .Partial => "only partly downloaded, $size MB needed",
+            .Corrupted => "damaged or cut off, $size MB needed",
+        }
+        complete = complete && (found.state == .Installed || found.state == .Verified)
+        text.push("\n  ${pin.file}: $state")
+    }
+    (move text, complete)
+}
+
+pub fn microphone_report(verdict: bloody_stoop_voice.MicVerdict, level: bloody_stoop_voice.MicLevel) -> str {
+    let loudest = "Loudest sound: ${level.percent()} %."
+    match verdict {
+        .Good => "Microphone: sound arrives. $loudest",
+        .Quiet => "Microphone: very quiet. $loudest Turn the input up in Settings, Sound.",
+        .Silent => "Microphone: only silence. It may be muted, or another input is chosen in Settings, Sound.",
+        .Clipped => "Microphone: so loud that it is cut off. Turn the input down in Settings, Sound.",
+        .NoAudio => "Microphone: no sound data. Check in Settings, Sound that an input is connected.",
+        .Stopped => "Microphone: the recorder pw-record did not start, or stopped early. It needs PipeWire and the package pipewire-bin.",
+    }
+}
+
+pub fn run_voice_check(models_dir: str, recorder: str = "pw-record") -> u8
+    needs { std.sys.Stdio, std.sys.Fs, std.os.Libc, std.sys.Process }
+{
+    let (files, complete) = speech_files_report(models_dir)
+    write_line(files)
+    write_line("Listening for ${bloody_stoop_voice.MIC_CHECK_SECONDS} seconds. Say something. Nothing is saved or sent.")
+    let (verdict, level) = bloody_stoop_voice.check_microphone(recorder)
+    write_line(microphone_report(verdict, level))
+    if complete && verdict == .Good { 0 } else { 1 }
+}

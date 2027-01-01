@@ -3,6 +3,10 @@ namespace bloody_stoop_gui
 // Six pinned Piper voices and strictly READ-ONLY local model/runtime discovery.
 // Never writes, creates, or mutates anything under ~/.local/share/stoop/.
 
+// Sizes of the two files speech recognition needs, as pinned in the voice package.
+priv const PARAKEET_BYTES: u64 = 740_363_168
+priv const SILERO_BYTES: u64 = 1_241_056
+
 @derive(Copy, Eq, Show)
 pub enum Engine {
     Piper,
@@ -143,11 +147,17 @@ pub fn voice_lang(ix: u64) -> Language {
     if ix < 3u64 { .De } else { .En }
 }
 
-pub fn voice_status_label(ix: u64, installed: bool) -> str {
-    match ix {
-        0u64 | 1u64 | 3u64 | 4u64 | 5u64 => if installed { "Installed, 63 MB" } else { "Not installed, 63 MB" },
-        _ => if installed { "Installed, 20 MB" } else { "Not installed, 20 MB" },
+pub fn ModelEntry.state_label(e: ModelEntry) -> str {
+    if e.installed { "Installed" } else if e.cut_off { "Incomplete" } else { "Not installed" }
+}
+
+// The window does not listen itself yet. What to do next, in one sentence.
+pub fn listening_hint(d: DiscoverySnapshot) -> str {
+    for e in d.speech_models {
+        if !e.installed { return "To speak tasks, add the missing files. The README says where they go." }
     }
+    if d.speech_models.is_empty() { return "" }
+    "To speak tasks, run in a terminal: bloody-stoop-app voice. Add --check to test the microphone first."
 }
 
 priv fn default_voice_for(lang: Language) -> u64 {
@@ -211,6 +221,8 @@ pub struct ModelEntry {
     section: str,
     installed: bool,
     linked: bool,
+    // There, but not as long as it has to be: a copy or download that stopped.
+    cut_off: bool = false,
     bytes: u64,
     missing_bytes: u64,
 }
@@ -322,10 +334,10 @@ priv fn probe_file_ro(path: str) -> FileProbe needs { std.sys.Fs } {
         let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch {
             std.sys.IoError { .. } => return FileProbe { exists: false, linked: true, len: 0u64 },
         }
-        return FileProbe { exists: st.kind == .File, linked: true, len: st.len }
+        return FileProbe { exists: st.kind == .File, linked: true, len: if st.kind == .File { st.len } else { 0 } }
     }
     let hard_linked = lst.nlink > 1u64
-    FileProbe { exists: lst.kind == .File, linked: parent_linked || hard_linked, len: lst.len }
+    FileProbe { exists: lst.kind == .File, linked: parent_linked || hard_linked, len: if lst.kind == .File { lst.len } else { 0 } }
 }
 
 pub fn discover_local_models_in(models: str, piper_bin: str) -> DiscoverySnapshot needs { std.sys.Fs } {
@@ -339,10 +351,11 @@ pub fn discover_local_models_in(models: str, piper_bin: str) -> DiscoverySnapsho
         id: "parakeet-ultra-Q8_0.gguf",
         name: "Parakeet speech model",
         section: "Speech recognition",
-        installed: parakeet.exists,
+        installed: parakeet.len == PARAKEET_BYTES,
         linked: parakeet.linked,
-        bytes: parakeet.len,
-        missing_bytes: if parakeet.exists { 0u64 } else { 1u64 },
+        cut_off: parakeet.exists && parakeet.len != PARAKEET_BYTES,
+        bytes: PARAKEET_BYTES,
+        missing_bytes: if parakeet.len == PARAKEET_BYTES { 0u64 } else { PARAKEET_BYTES },
     })
 
     let vad = probe_file_ro("$models_dir/silero-vad-v6.2-F32.gguf")
@@ -350,18 +363,19 @@ pub fn discover_local_models_in(models: str, piper_bin: str) -> DiscoverySnapsho
         id: "silero-vad-v6.2-F32.gguf",
         name: "Silero voice detector",
         section: "Speech recognition",
-        installed: vad.exists,
+        installed: vad.len == SILERO_BYTES,
         linked: vad.linked,
-        bytes: vad.len,
-        missing_bytes: if vad.exists { 0u64 } else { 1u64 },
+        cut_off: vad.exists && vad.len != SILERO_BYTES,
+        bytes: SILERO_BYTES,
+        missing_bytes: if vad.len == SILERO_BYTES { 0u64 } else { SILERO_BYTES },
     })
 
     let voices: Vec<ModelEntry> = []
     for v in voice_catalog() {
         let onnx = probe_file_ro("$models_dir/${v.id}.onnx")
         let cfg = probe_file_ro("$models_dir/${v.id}.onnx.json")
-        let miss: u64 = (if onnx.exists { 0u64 } else { v.model_bytes }) +
-            (if cfg.exists { 0u64 } else { v.config_bytes })
+        let miss: u64 = (if onnx.len == v.model_bytes { 0u64 } else { v.model_bytes }) +
+            (if cfg.len == v.config_bytes { 0u64 } else { v.config_bytes })
         let sec = if v.lang == .De { "German voices" } else { "English voices" }
         voices.push(ModelEntry {
             id: v.id.clone(),
@@ -369,6 +383,7 @@ pub fn discover_local_models_in(models: str, piper_bin: str) -> DiscoverySnapsho
             section: sec,
             installed: miss == 0u64,
             linked: onnx.linked || cfg.linked,
+            cut_off: (onnx.exists && onnx.len != v.model_bytes) || (cfg.exists && cfg.len != v.config_bytes),
             bytes: v.total_bytes(),
             missing_bytes: miss,
         })

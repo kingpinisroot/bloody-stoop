@@ -81,6 +81,16 @@ try:
     wait_for(lambda: played.exists() and played.stat().st_size > 20_000, 15, "sound from Piper")
     print(f"voice: preview played {played.stat().st_size} bytes", flush=True)
 
+    # The self-test tells a muted microphone from speech and starts nothing.
+    speech = str(say("Stoop, scroll down.", "en_US-amy-medium", "check"))
+    for source, wanted, code in ((speech, "sound arrives", 0), ("/dev/zero", "only silence", 1)):
+        tool("pw-record", f"sys.stdout.buffer.write(open({source!r}, 'rb').read(400_000)); sys.stdout.buffer.flush(); time.sleep(9)\n")
+        t = time.monotonic()
+        p = subprocess.run([BIN / "bloody-stoop-app", "voice", "--check"], env=env, capture_output=True, text=True, timeout=20)
+        print(f"voice --check {time.monotonic() - t:.1f} s: {p.stdout.strip()}", flush=True)
+        assert p.returncode == code and wanted in p.stdout and p.stdout.count(": present") == 2, p
+    assert "busy" not in state(), state()
+
     # A spoken command goes through the same dialogs and ends in the same daemon.
     for text, voice in (("Stoop, scroll down.", "en_US-amy-medium"), ("Stoop, scrolle nach unten.", "de_DE-kerstin-low")):
         t = time.monotonic()

@@ -1,14 +1,15 @@
 namespace bloody_stoop_app
 
 priv fn log_text(path: str) -> str needs { std.sys.Fs } {
-    std.sys.Fs.read_text(path) catch { _ => "" }
+    let read: Option<str> = try std.sys.Fs.read_text(path)
+    read ?? ""
 }
 
 test "timings_are_private_bounded_and_hold_no_content" {
     provide { std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, std.sys.Clock.Test, RunLog.File } {
         let root = "/tmp/bloody-stoop-runlog-${std.perf.now_ns()}"
         std.sys.Fs.make_dir_all(root)?
-        defer { let _ = std.sys.Fs.remove_tree(root) catch { std.sys.IoError { .. } => {} } }
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
         std.sys.Env.Test.set("XDG_STATE_HOME", root)
         let file = "$root/bloody-stoop/runs.jsonl"
 

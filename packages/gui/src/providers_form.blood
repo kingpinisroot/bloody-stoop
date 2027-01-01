@@ -150,12 +150,6 @@ pub fn Typed.empty() -> Typed {
     Typed {}
 }
 
-pub fn Typed.from_raw(move s: str) -> Typed {
-    let dots = ui.TextField {}
-    dots.set(dots_for(s))
-    Typed { raw: move s, dots: move dots }
-}
-
 pub fn Typed.is_empty(t: Typed) -> bool {
     t.raw.trim().is_empty()
 }

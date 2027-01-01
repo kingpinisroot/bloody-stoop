@@ -65,7 +65,6 @@ priv fn draw_header(s: AppState, mut v: ui.View<Msg>) {
 
 priv fn draw_control_tab(s: AppState, mut v: ui.View<Msg>) {
     let locked = s.is_locked()
-    let m = s.mood()
     let orb_snap = s.orb
 
     // 1. Crimson Canvas Orb (two stacked canvases so glow + body + icon never exceed CTX_TRIS 128; NEVER wrapped in *_rev).
@@ -459,11 +458,10 @@ priv fn draw_voice_section(s: AppState, mut v: ui.View<Msg>, key: str, title: st
         } else {
             for i in 0u64..voice_count() {
                 if voice_lang(i) != lang { continue }
-                let installed = match s.discovery.voices.get_view(i) {
-                    .Some(e) => e.installed,
-                    .None => false,
+                let (installed, status_txt) = match s.discovery.voices.get_view(i) {
+                    .Some(e) => (e.installed, "${e.state_label()}, ${voice_mb(e.bytes)} MB"),
+                    .None => (false, "Not installed"),
                 }
-                let status_txt = voice_status_label(i, installed)
                 let is_chosen = chosen_ix == i
                 let row_st = v.style(voice_row_style(is_chosen, !locked))
                 let is_prev = match s.previewing {
@@ -505,15 +503,18 @@ priv fn draw_management_page(s: AppState, mut v: ui.View<Msg>) {
         v.text("ms-hdr", "Speech recognition", sec_st)
         for i in 0u64..s.discovery.speech_models.len() {
             if s.discovery.speech_models.get_view(i) is .Some(e) {
-                let st_txt = if e.installed { "Installed" } else { "Not installed" }
                 v.row_ix(i, ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
                     v.text("n", e.name, sec_st)
                     if e.linked { v.text("lnk", "Linked", link_st) }
                     v.spacer("s", .Fill, .Fixed { pt: 1.0 })
-                    v.text("st", st_txt, if e.installed { inst_st } else { miss_st })
+                    v.text("st", e.state_label(), if e.installed { inst_st } else { miss_st })
                 }
             }
         }
+    }
+
+    v.col("mgmt-listen", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+        v.text("listen-hint", listening_hint(s.discovery), miss_st)
     }
 
     v.col("mgmt-piper", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: card_st }) { mut v =>

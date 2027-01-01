@@ -41,6 +41,15 @@ test "voice_catalog_defaults_and_unknown_id_fallback" {
     assert sample_text(.System { lang: .En }).contains("your system")
 }
 
+// A file of this length that takes no room on the disk.
+priv fn put_sized(path: str, len: u64) needs { std.sys.Fs } {
+    let .Ok(f) = try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNew, 384u32) else { assert false; return }
+    let last: [u8; 1] = [1]
+    let wrote = try std.sys.Fs.write_at(f, len - 1, last)
+    std.sys.Fs.close_quiet(move f)
+    assert wrote is .Ok(_)
+}
+
 test "local_model_discovery_readonly_status" {
     provide { std.sys.SystemFs } {
         let root = "/tmp/bloody-stoop-gui-disc-${std.perf.now_ns()}"
@@ -57,11 +66,11 @@ test "local_model_discovery_readonly_status" {
 
         // Populate Kerstin (linked .onnx + regular .onnx.json), Amy (regular), and piper runtime
         let dummy: Vec<u8> = [1u8, 2u8, 3u8]
-        std.sys.Fs.write(shared_target, dummy)?
+        put_sized(shared_target, 63_104_526)
         std.sys.Fs.symlink(shared_target, "$models/de_DE-kerstin-low.onnx")?
-        std.sys.Fs.write("$models/de_DE-kerstin-low.onnx.json", dummy)?
-        std.sys.Fs.write("$models/en_US-amy-medium.onnx", dummy)?
-        std.sys.Fs.write("$models/en_US-amy-medium.onnx.json", dummy)?
+        put_sized("$models/de_DE-kerstin-low.onnx.json", 4_158)
+        put_sized("$models/en_US-amy-medium.onnx", 63_201_294)
+        put_sized("$models/en_US-amy-medium.onnx.json", 4_882)
         std.sys.Fs.write("$models/parakeet-ultra-Q8_0.gguf", dummy)?
         std.sys.Fs.write(piper_bin, dummy)?
 
@@ -97,20 +106,19 @@ test "g5_11_hardlinked_and_parent_symlinked_assets_marked_linked" {
         std.sys.Fs.make_dir_all(piper_dir)?
         defer { let _ = rm_temp_root(root) }
 
-        let dummy: Vec<u8> = [1u8, 2u8, 3u8]
         // 1. Hard-linked Amy voice (nlink == 2)
         let external_amy = "$root/external-amy.onnx"
-        std.sys.Fs.write(external_amy, dummy)?
+        put_sized(external_amy, 63_201_294)
         std.sys.Fs.link_os(std.path.OsPath.from_str(external_amy), std.path.OsPath.from_str("$models/en_US-amy-medium.onnx"))?
-        std.sys.Fs.write("$models/en_US-amy-medium.onnx.json", dummy)?
+        put_sized("$models/en_US-amy-medium.onnx.json", 4_882)
 
         let snap = discover_local_models_in(models, piper_bin)
         assert snap.voices[3u64].installed
         assert snap.voices[3u64].linked
 
         // 2. Parent-directory symlink containing regular Eva voice files
-        std.sys.Fs.write("$models/de_DE-eva_k-x_low.onnx", dummy)?
-        std.sys.Fs.write("$models/de_DE-eva_k-x_low.onnx.json", dummy)?
+        put_sized("$models/de_DE-eva_k-x_low.onnx", 20_628_813)
+        put_sized("$models/de_DE-eva_k-x_low.onnx.json", 4_158)
         let sym_models = "$root/models-symlink"
         std.sys.Fs.symlink(models, sym_models)?
 
@@ -147,4 +155,34 @@ test "r2_04_relative_and_invalid_home_fail_closed" {
             assert v.linked
         }
     }
+}
+
+// A copy or download that stopped halfway is there, but nothing can use it.
+test "a_cut_off_file_does_not_count_as_installed" {
+    provide { std.sys.SystemFs } {
+        let models = "/tmp/bloody-stoop-gui-cut-${std.perf.now_ns()}"
+        std.sys.Fs.make_dir_all(models)?
+        defer { let _ = rm_temp_root(models) }
+        put_sized("$models/parakeet-ultra-Q8_0.gguf", 3_000_000)
+        put_sized("$models/silero-vad-v6.2-F32.gguf", 1_241_056)
+        put_sized("$models/en_US-amy-medium.onnx", 63_201_293)
+        put_sized("$models/en_US-amy-medium.onnx.json", 4_882)
+
+        let snap = discover_local_models_in(models, "")
+        assert !snap.speech_models[0].installed
+        assert snap.speech_models[1].installed
+        assert !snap.voices[3].installed
+        assert snap.voices[3].missing_bytes == 63_201_294
+    }
+}
+
+test "the_voice_tab_says_what_is_left_to_do_before_speaking" {
+    let d = DiscoverySnapshot.empty()
+    assert listening_hint(d) == ""
+    let entry = ModelEntry { id: "vad", name: "Silero", section: "", installed: false, linked: false, cut_off: true, bytes: 9, missing_bytes: 9 }
+    assert entry.state_label() == "Incomplete"
+    d.speech_models = [move entry]
+    assert listening_hint(d).contains("README")
+    d.speech_models[0].installed = true
+    assert listening_hint(d).contains("bloody-stoop-app voice")
 }

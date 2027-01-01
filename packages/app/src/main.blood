@@ -109,6 +109,7 @@ pub fn run_cli_args(args: [str]) -> u8
                     return 1u8
                 },
             }
+            if cmd.check { return run_voice_check(models_dir) }
             let home = std.sys.Env.var_non_empty("HOME") ?? "/home/user"
             let mgr = JobManager.new(cmd.yes, home)
             match run_voice_session_live(mut mgr, models_dir, "parakeet", "pw-record", 0u64, "safe") {
@@ -118,6 +119,8 @@ pub fn run_cli_args(args: [str]) -> u8
                 },
                 .Err(e) => {
                     std.sys.Stdio.eprintln("bloody-stoop voice: ${e.message()}")
+                    let (files, complete) = speech_files_report(models_dir)
+                    if !complete { std.sys.Stdio.eprintln(files) }
                     1u8
                 },
             }
