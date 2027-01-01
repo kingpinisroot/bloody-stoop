@@ -1,8 +1,8 @@
 namespace bloody_stoop_desktop
 
 // Blood-red X11 floating orb + click marker host and subprocess mode (`bloody-stoop-desktop orb`).
-// Zero dependency on packages/gui or wgpu_native: pure CPU RGBA orb + XPutImage using the
-// site/style.css crimson palette and verbatim floating.rs / marker.rs constants.
+// No dependency on packages/gui or a graphics card: shim/orb.c draws the cloud with cairo,
+// places and sizes are those of floating.rs / marker.rs.
 
 // Floating orb geometry & interaction constants (ETAPPE2_DESKTOP_TABLES.md §5.4)
 pub const ORB_SIZE: u32 = 164u32
@@ -29,16 +29,7 @@ pub const MARKER_GAP: f64 = 16.0
 pub const MARKER_DOTS: u32 = 24u32
 pub const MARKER_COLOR_RGB: u32 = 0xB05CF0u32
 
-// Crimson palette sampled verbatim from site/style.css
 pub const CRIMSON_BASE_RGB: u32 = 0x170C10u32
-pub const CRIMSON_NIGHT_RGB: u32 = 0x380503u32
-pub const CRIMSON_SKY_RGB: u32 = 0x601316u32
-pub const CRIMSON_LINK_RGB: u32 = 0x9E1529u32
-pub const CRIMSON_DANGER_RGB: u32 = 0xC91F2Au32
-pub const CRIMSON_ACCENT_RGB: u32 = 0xFF667Au32
-pub const CRIMSON_ICE_RGB: u32 = 0xFFD0D6u32
-pub const CRIMSON_AMBER_RGB: u32 = 0xF5B454u32
-pub const CRIMSON_GREEN_RGB: u32 = 0x7FD8A8u32
 
 pub const ORB_MAX_LINE: u64 = 1_048_576u64
 
@@ -227,68 +218,19 @@ pub fn marker_is_too_late(now_ms: u64, target: MarkerTarget) -> bool {
     sat_add_u64(now_ms, dur) > target.until_ms
 }
 
-// Mood palette color in crimson blood-red theme (matching site/style.css).
-pub fn orb_mood_color_rgb(mood: str) -> u32 {
-    if mood == "locked" { return CRIMSON_DANGER_RGB }
-    if mood == "asking" { return CRIMSON_AMBER_RGB }
-    if mood == "acting" || mood == "thinking" { return CRIMSON_ACCENT_RGB }
-    if mood == "listening" || mood == "speaking" { return CRIMSON_ICE_RGB }
-    if mood == "idle" { return CRIMSON_LINK_RGB }
-    if mood == "paused" { return CRIMSON_SKY_RGB }
-    CRIMSON_NIGHT_RGB
-}
-
-// Renders a blood-red floating orb into an RGBA8 buffer of size (size x size) for XPutImage.
-pub fn render_orb_rgba(size: u32, mood: str, show_stop: bool) -> Vec<u8> {
-    render_orb_level(size,mood,show_stop,0.0)
-}
-
-priv fn render_orb_level(size: u32, mood: str, show_stop: bool, level: f64) -> Vec<u8> {
-    let n = size.to_u64() * size.to_u64() * 4u64
-    let buf = alloc_zero_vec(n)
-    let rgb = orb_mood_color_rgb(mood)
-    let core_r = ((rgb >> 16u32) & 0xffu32).to_f64()
-    let core_g = ((rgb >> 8u32) & 0xffu32).to_f64()
-    let core_b = (rgb & 0xffu32).to_f64()
-    let cx = size.to_f64() * 0.5
-    let cy = size.to_f64() * 0.5
-    let outer = 34.0
-    let glow = 54.0 + 20.0*level
-
-    for y in 0u32..size {
-        for x in 0u32..size {
-            let dx = (x.to_f64() + 0.5) - cx
-            let dy = (y.to_f64() + 0.5) - cy
-            let d = std.f64.hypot(dx, dy)
-            let idx = (y.to_u64() * size.to_u64() + x.to_u64()) * 4u64
-            if d <= outer {
-                let shade = 1.0 - (d / outer) * 0.45
-                buf[idx + 0u64] = std.f64.round(core_r * shade).to_u8()
-                buf[idx + 1u64] = std.f64.round(core_g * shade).to_u8()
-                buf[idx + 2u64] = std.f64.round(core_b * shade).to_u8()
-                buf[idx + 3u64] = 242u8
-            } else if d <= glow {
-                let t = 1.0 - (d - outer) / (glow - outer)
-                let a = std.f64.round(t * t * 110.0).to_u8()
-                buf[idx + 0u64] = std.f64.round(core_r).to_u8()
-                buf[idx + 1u64] = std.f64.round(core_g).to_u8()
-                buf[idx + 2u64] = std.f64.round(core_b).to_u8()
-                buf[idx + 3u64] = a
-            }
-            if show_stop {
-                let sdx = (x.to_f64() + 0.5) - (cx + ORB_STOP_X.to_f64())
-                let sdy = (y.to_f64() + 0.5) - (cy + ORB_STOP_Y.to_f64())
-                let sd = std.f64.hypot(sdx, sdy)
-                if sd <= ORB_STOP_RADIUS.to_f64() {
-                    buf[idx + 0u64] = 0xC9u8
-                    buf[idx + 1u64] = 0x1Fu8
-                    buf[idx + 2u64] = 0x2Au8
-                    buf[idx + 3u64] = 250u8
-                }
-            }
-        }
+// The moods in the order of shim/orb.c, which draws them.
+pub fn orb_mood_id(mood: str) -> i32 {
+    match mood {
+        "idle" => 1,
+        "listening" => 2,
+        "thinking" => 3,
+        "acting" => 4,
+        "asking" => 5,
+        "paused" => 6,
+        "speaking" => 7,
+        "locked" => 8,
+        _ => 0,
     }
-    buf
 }
 
 // Newline-JSON protocol formatting (ETAPPE2_DESKTOP_TABLES.md §5.1–§5.3).
@@ -513,6 +455,7 @@ pub fn stop_orb_host(mut proc: OrbSubprocess) needs { DesktopShim } {
 
 pub service OrbHostIO {
     fn x11_label(handle: u64, win: u64, x: i32, y: i32, w: i32, h: i32, caption: bool, text: [u8]);
+    fn orb_render(size: u32, mood: i32, level: f64, mut out: [u8]) -> i32;
     fn read_line(fd: i32, mut carry: Vec<u8>) -> Option<str> fails { RpcLineError };
     fn x11_connect() -> u64;
     fn x11_disconnect(handle: u64);
@@ -557,6 +500,9 @@ pub service OrbHostIO {
 pub layer OrbHostIO.Live: OrbHostIO needs { DesktopShim } {
     fn x11_label(handle: u64, win: u64, x: i32, y: i32, w: i32, h: i32, caption: bool, text: [u8]) {
         DesktopShim.x11_label(handle,win,x,y,w,h,if caption { 1 } else { 0 },text)
+    }
+    fn orb_render(size: u32, mood: i32, level: f64, mut out: [u8]) -> i32 {
+        DesktopShim.orb_render(size,mood,level,mut out)
     }
     fn read_line(fd: i32, mut carry: Vec<u8>) -> Option<str> fails { RpcLineError } {
         read_bounded_fd_line(fd,mut carry)?
@@ -717,10 +663,10 @@ priv fn orb_paint(x11: u64, win: u64, look: OrbLook, rgba: [u8], area: Option<Sh
     OrbHostIO.x11_flush(x11)
 }
 
-priv fn orb_canvas(look: OrbLook) -> Vec<u8> {
-    let stop = orb_mood_active(look.mood)
-    let orb = if look.still || look.level == 0.0 { render_orb_rgba(ORB_SIZE,look.mood,stop) }
-        else { render_orb_level(ORB_SIZE,look.mood,stop,look.level) }
+priv fn orb_canvas(look: OrbLook) -> Vec<u8> needs { OrbHostIO } {
+    let orb = alloc_zero_vec(ORB_SIZE.to_u64()*ORB_SIZE.to_u64()*4)
+    let level = if look.still { 0.0 } else { look.level }
+    let _ = OrbHostIO.orb_render(ORB_SIZE,orb_mood_id(look.mood),level,mut orb.slice_mut(0,orb.len()))
     let canvas = alloc_zero_vec(ORB_WIDTH.to_u64()*ORB_HEIGHT.to_u64()*4)
     for row in 0u64..ORB_SIZE.to_u64() {
         let from = row*ORB_SIZE.to_u64()*4

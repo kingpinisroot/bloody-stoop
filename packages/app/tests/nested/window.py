@@ -2,7 +2,7 @@
 dialogs, with a scripted local provider. Run inside session.sh:
 
     session.sh python3 window.py SCENARIO     (task, deny, noshare, stop, close, lock, setup, consent, look,
-                                               launcher, outdated, wait, instant)
+                                               launcher, outdated, wait, instant, keys, timing, orb)
 
 BIN names the directory with the three programs. SHOTS=dir keeps screenshots."""
 import json
@@ -416,6 +416,30 @@ def timing(app, ed, pr):
         assert rows[0]["picture"] == [1600, 900], rows[0]["picture"]
 
 
+def orb_window():
+    """The floating orb is an override-redirect window without a title."""
+    return next((w for w in windows() if w["w"] < 200 and w["h"] < 200 and not w["title"]), None)
+
+
+def orb(app, ed, pr):
+    """The floating orb shows what happens and its stop is there for the whole task, also while the model thinks."""
+    pr.replies = [lambda _: ed.typing("too late")]
+    pr.release.clear()
+    app.submit("type something")
+    accept_share()
+    wait_for(lambda: pr.requests, 15, "request at the provider")
+    time.sleep(0.5)
+    picture("thinking")
+    w = wait_for(orb_window, 5, "orb")
+    click(w["x"] + 34 + 41, w["y"] + 34 + 52)  # its middle, then the stop
+    wait_for(lambda: app.state() == "idle", 5, "the orb ends the task")
+    time.sleep(2.5)
+    picture("stopped")
+    pr.release.set()
+    time.sleep(1)
+    assert ed.text() == ""
+
+
 APP_ID = "io.github.kingpinisroot.bloody_stoopd.desktop"
 
 
@@ -502,7 +526,7 @@ log("open")
 picture("open")
 try:
     {"task": task, "deny": deny, "noshare": noshare, "stop": stop, "close": close, "lock": lock,
-     "setup": setup, "keys": keys, "timing": timing, "consent": consent, "look": look, "launcher": launcher, "outdated": outdated, "wait": wait, "instant": instant}[NAME](window, editor, provider)
+     "setup": setup, "keys": keys, "timing": timing, "consent": consent, "look": look, "launcher": launcher, "outdated": outdated, "orb": orb, "wait": wait, "instant": instant}[NAME](window, editor, provider)
 except BaseException:
     picture("failed")
     raise

@@ -1133,7 +1133,8 @@ test "live_click_ack_does_not_extend_an_existing_hold" {
         assert target.id == 1 && !target.has_to
         let .Some(look2) = read_bounded_fd_line(b,mut carry)? else { assert false }
         let (lk2, lm2, _) = parse_orb_stdin_line(look2)
-        assert lk2 == "look" && lm2 == "idle"
+        // Between two inputs the model thinks: the stop stays where it was.
+        assert lk2 == "look" && lm2 == "thinking"
         let .Some(active) = d.session else { assert false }
         assert active.orb is .Some(_) && active.marker_deadline == 0
         assert active.holding.entries.len() == 1 && active.holding.deadline_ms == deadline
@@ -1357,7 +1358,7 @@ priv fn verify_r3_orb_start(f: FakeDesktop, dir: str, orb_peer: i32)
         let carry: Vec<u8> = []
         let .Some(msg) = read_bounded_fd_line(orb_peer,mut carry)? else { assert false }
         let (kind,mood,_) = parse_orb_stdin_line(msg)
-        assert kind == "look" && mood == "idle" && msg.contains("\"still\":false")
+        assert kind == "look" && mood == "thinking"
         assert stop_session(mut d) == 0
     }
 }

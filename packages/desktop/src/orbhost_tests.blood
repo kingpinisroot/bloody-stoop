@@ -68,14 +68,7 @@ test "orb_monitor_match_tolerates_2px_per_edge" {
     assert (match_x11_monitor(mons.view_of(), zero)) is .None
 }
 
-test "orb_mood_palette_is_blood_red" {
-    assert orb_mood_color_rgb("locked") == CRIMSON_DANGER_RGB
-    assert orb_mood_color_rgb("asking") == CRIMSON_AMBER_RGB
-    assert orb_mood_color_rgb("acting") == CRIMSON_ACCENT_RGB
-    assert orb_mood_color_rgb("thinking") == CRIMSON_ACCENT_RGB
-    assert orb_mood_color_rgb("idle") == CRIMSON_LINK_RGB
-    assert orb_mood_color_rgb("paused") == CRIMSON_SKY_RGB
-    assert orb_mood_color_rgb("whatever") == CRIMSON_NIGHT_RGB
+test "orb_window_has_room_on_both_sides" {
     // Orb window geometry constants (oracle floating.rs parity).
     assert ORB_WIDTH == ORB_SIZE + 2u32 * ORB_TEXT_ROOM
     assert ORB_HEIGHT == 304u32
@@ -101,29 +94,34 @@ test "orb_protocol_encodes_and_parses_lines" {
     assert k4 == "ignore"
 }
 
-test "orb_rgba_renders_mood_tinted_square" {
-    let px = render_orb_rgba(16u32, "locked", true)
-    assert px.len() == 16u64 * 16u64 * 4u64
-    // Center pixel carries the mood color (0xC91F2A) with core alpha 242.
-    let ci = (8u64 * 16u64 + 8u64) * 4u64
-    assert px[ci + 3u64] == 242u8
-    assert px[ci] >= 197u8
-    assert px[ci] <= 201u8
-    assert px[ci + 1u64] >= 29u8
-    assert px[ci + 1u64] <= 31u8
-    assert px[ci + 2u64] >= 40u8
-    assert px[ci + 2u64] <= 42u8
-    // Different moods tint differently.
-    let idle = render_orb_rgba(16u32, "idle", false)
-    assert idle.len() == px.len()
-    let same = true
-    for i in 0u64..px.len() {
-        if px[i] != idle[i] {
-            same = false
-            break
+test "orb_shows_every_mood_and_the_stop_where_it_is_clicked" {
+    provide { DesktopShim } {
+        let n = ORB_SIZE.to_u64()
+        let half = (n/2).to_i32()
+        let seen: Vec<Vec<u8>> = []
+        for mood in ["offline","idle","listening","thinking","acting","asking","paused","speaking","locked"] {
+            let px = alloc_zero_vec(n*n*4)
+            assert DesktopShim.orb_render(ORB_SIZE,orb_mood_id(mood),0.0,mut px.slice_mut(0,px.len())) == 0
+            // Opaque body beside the icon, nothing in the corners, where clicks go to the window below.
+            assert px[((half-16).to_u64()*n+(half-16).to_u64())*4+3] == 255u8
+            assert px[3u64] == 0u8 && px[n*n*4-1] == 0u8
+            // The red stop disc and its white square, exactly in the area orb_hit_area_rects reports.
+            let stop = ((half+ORB_STOP_Y.to_i32()).to_u64()*n+(half+ORB_STOP_X.to_i32()).to_u64())*4
+            let edge = stop-9*4
+            if orb_mood_active(mood) {
+                assert px[stop] == 255u8 && px[stop+1] == 255u8 && px[stop+2] == 255u8 && px[stop+3] == 255u8
+                assert px[edge] > 200u8 && px[edge+1] < 60u8 && px[edge+2] < 60u8 && px[edge+3] == 255u8
+            } else {
+                assert px[stop+3] == 0u8
+            }
+            for other in seen { assert !std.bytes.eq(other.view_of(),px.view_of()) }
+            seen.push(move px)
         }
+        let small = alloc_zero_vec(8)
+        assert DesktopShim.orb_render(ORB_SIZE,1,0.0,mut small.slice_mut(0,8)) < 0
+        let full = alloc_zero_vec(n*n*4)
+        assert DesktopShim.orb_render(ORB_SIZE,9,0.0,mut full.slice_mut(0,full.len())) < 0
     }
-    assert !same
 }
 
 priv struct OrbFixture {
@@ -181,6 +179,7 @@ priv layer MockOrb(f: OrbFixture): OrbHostIO {
     fn x11_set_cursor_hand(handle: u64, win: u64) {}
     fn x11_put_rgba(handle: u64, win: u64, w: u32, h: u32, rgba: [u8]) -> i32 { 0 }
     fn x11_label(handle: u64, win: u64, x: i32, y: i32, w: i32, h: i32, caption: bool, text: [u8]) {}
+    fn orb_render(size: u32, mood: i32, level: f64, mut out: [u8]) -> i32 { 0 }
     fn x11_next_event(handle: u64, timeout_ms: i32, mut kind_out: i32, mut win_out: u64, mut detail_out: i32,
         mut root_x_out: i32, mut root_y_out: i32, mut ev_x_out: i32, mut ev_y_out: i32) -> i32 {
         let n = f.events.load(.Acquire)

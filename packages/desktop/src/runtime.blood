@@ -273,7 +273,8 @@ pub fn daemon_dispatch(mut d: DaemonState, client_id: u64, method: str, params_j
                 return .Err(rpc_error(RPC_ERR_KILLED, reason))
             }
             if (method.starts_with("input.") || method == "safety.confirm") && interrupted() is .None {
-                send_orb_look(s, "idle", false, "")
+                // The model takes over again. The stop belongs on screen for the whole session.
+                send_orb_look(s, "thinking", true, "")
             }
             d.session = .Some(move s)
         },
@@ -426,7 +427,7 @@ priv fn start_session(mut d: DaemonState, capture: bool, input: bool, choice: So
     }
     if capture && input && !s.window {
         s.orb = spawn_orb_host("/proc/self/exe")
-        send_orb_look(s, "idle", false, "")
+        send_orb_look(s, "thinking", true, "")
     }
     if portal_ended(s) {
         return reject_startup(mut d,mut s,rpc_error(RPC_ERR_KILLED,GNOME_ENDED))

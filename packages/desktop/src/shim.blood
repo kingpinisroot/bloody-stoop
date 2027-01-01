@@ -230,6 +230,7 @@ pub extern service DesktopShim {
     fn x11_flush(handle: u64) = "bs_x11_flush"
     fn x11_set_cursor_hand(handle: u64, win: u64) = "bs_x11_set_cursor_hand"
     fn x11_put_rgba(handle: u64, win: u64, w: u32, h: u32, rgba: [u8]) -> i32 = "bs_x11_put_rgba"
+    fn orb_render(size: u32, mood: i32, level: f64, mut out: [u8]) -> i32 = "bs_orb_render"
     fn x11_label(handle: u64, win: u64, x: i32, y: i32, w: i32, h: i32, caption: i32, text: [u8]) = "bs_x11_label"
     fn x11_next_event(
         handle: u64,
