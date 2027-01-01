@@ -12,7 +12,7 @@ source /etc/os-release
     { echo "Requires Ubuntu 26.04 amd64" >&2; exit 1; }
 blood --version | grep -F 'blood 0.0.26 (#9278c48e,'
 toolchain=$(dirname "$(realpath "$(command -v blood)")")
-version=0.2.0~blood+local.20261231.1
+version=0.2.0~blood+local.20270101.1
 id=io.github.kingpinisroot.bloody_stoopd
 vendor=packages/voice/vendor
 grep -Fx 'mode: generic-baseline' "$vendor/PROVENANCE.txt"

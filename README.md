@@ -104,7 +104,7 @@ Read the [package guide](packaging/deb/README.md) for prerequisites,
 installation and removal. To rebuild locally, run `packaging/deb/build.sh`
 from the repository root. It takes the build lock, checks the extracted
 package and writes
-`target/bloody-stoop_0.2.0~blood+local.20261231.1_amd64.deb`
+`target/bloody-stoop_0.2.0~blood+local.20270101.1_amd64.deb`
 without installing it. No models, credentials or configuration are bundled.
 
 After installation, open **bloody-stoop** from the app menu.
@@ -241,11 +241,11 @@ packages/app/tests/nested/session.sh python3 packages/app/tests/nested/window.py
 
 | Scope | Recorded result and limits |
 | --- | --- |
-| Workspace | A full run passed 780 tests and skipped 3 voice integrations. Those 3 passed separately with the real speech models. Lint exited successfully with advice. |
+| Workspace | A full run passed 799 tests and skipped 3 voice integrations. Those 3 passed separately with the real speech models. Lint exited successfully with advice. |
 | Host | 17/17 [socket tests](packages/app/tests/host_socket.py) passed against a synthetic server, and 3/3 [lock tests](packages/app/tests/daemon_lock.py) against the real daemon. |
-| Control center | [Scenarios](packages/app/tests/nested/window.py) in a private headless GNOME session passed with the real window, daemon and GNOME dialogs: task, timed wait, instant command, denial, missing permission, emergency stop, closing mid-task, restart, setup and consent. The model was a scripted local server. |
-| Package | Upgrade from 0.1.0, removal, fresh install and start from the app menu passed in a disposable copy of the system. |
-| Voice | Synthetic German and English speech ran a command through the real recognition models. No microphone was used. |
+| Control center | [Scenarios](packages/app/tests/nested/window.py) in a private headless GNOME session passed with the real window, daemon and GNOME dialogs: task, timed wait, instant command, denial, missing permission, emergency stop, closing mid-task, restart, setup, consent, changing keys, the result notification and the stop at the orb. The model was a scripted local server. |
+| Package | Upgrade, removal, fresh install and start from the app menu passed in a disposable copy of the system. |
+| Voice | Synthetic German and English speech ran a command through the real recognition models, and the microphone check told speech from silence. No microphone was used. |
 | Core vs [stoop](https://github.com/kingpinisroot/stoop) at `b74bb2e` | [823 replays](harness/replay_results.json) produced 813 identical and 10 stricter results. No looser decisions in 800,000 fuzz sequences across 4,257,359 operations. |
 | Earlier [DeepSeek streaming checks](harness/smoke_results.json) | 25/25 runs passed with recorded screenshots and mock input. These measured model replies through the core, leaving the live desktop path untested. |
 
