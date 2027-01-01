@@ -137,7 +137,7 @@ priv layer HostProgress.GoneAtAct: HostProgress {
 }
 
 test "gui_a_closed_window_stops_before_capture_and_before_input" {
-    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, FakeDaemonRpcOk, FakeHostModel, HostProgress.GoneAtLook, std.sys.Clock.Test } {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, FakeDaemonRpcOk, FakeHostModel, HostProgress.GoneAtLook, RunLog.Silent, std.sys.Clock.Test } {
         std.sys.Env.Test.set("XDG_RUNTIME_DIR", "/run/user/1000")
         let mgr = JobManager.new(true, "/home/user")
         let conn = DaemonConn.new()
@@ -151,7 +151,7 @@ test "gui_a_closed_window_stops_before_capture_and_before_input" {
         host_consume_model(move model)
         DaemonRpc.close(move conn)
     }
-    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, FakeDaemonRpcOk, FakeHostModel, HostProgress.GoneAtAct, std.sys.Clock.Test } {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, FakeDaemonRpcOk, FakeHostModel, HostProgress.GoneAtAct, RunLog.Silent, std.sys.Clock.Test } {
         std.sys.Env.Test.set("XDG_RUNTIME_DIR", "/run/user/1000")
         let mgr = JobManager.new(true, "/home/user")
         let conn = DaemonConn.new()
@@ -176,7 +176,7 @@ priv layer HostProgress.GoneWhileWaiting(asked: std.sync.Atomic<u64>): HostProgr
 }
 
 test "gui_a_window_closed_during_a_wait_gets_no_further_input" {
-    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, FakeDaemonRpcOk, FakeHostModel, HostProgress.GoneWhileWaiting(std.sync.Atomic.new(0u64)) } {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, FakeDaemonRpcOk, FakeHostModel, HostProgress.GoneWhileWaiting(std.sync.Atomic.new(0u64)), RunLog.Silent } {
         std.sys.Env.Test.set("XDG_RUNTIME_DIR", "/run/user/1000")
         let mgr = JobManager.new(true, "/home/user")
         let conn = DaemonConn.new()
@@ -191,7 +191,7 @@ test "gui_a_window_closed_during_a_wait_gets_no_further_input" {
 }
 
 test "gui_consent_covers_only_the_agreed_provider_and_host" {
-    provide { bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.os.Libc, FakeDaemonRpcOk, FakeHostModel, HostProgress.Silent, std.sys.Clock.Test } {
+    provide { bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.os.Libc, FakeDaemonRpcOk, FakeHostModel, HostProgress.Silent, RunLog.Silent, std.sys.Clock.Test } {
         std.sys.Env.Test.set("XDG_RUNTIME_DIR", "/run/user/1000")
         std.sys.Env.Test.set("BLOODY_STOOP_PROVIDER", "custom")
         std.sys.Env.Test.set("BLOODY_STOOP_CUSTOM_URL", "https://one.example/v1")

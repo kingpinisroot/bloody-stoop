@@ -54,7 +54,7 @@ priv fn drain_outbound_texts(mut session: mcp.Session) -> Vec<str> {
 }
 
 test "mcp_six_tools_no_unlock" {
-    provide { std.sys.Process.Test, bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, DaemonRpc.Unconnected, HostModel.Unavailable, HostProgress.Silent, std.sys.Clock.Test } {
+    provide { std.sys.Process.Test, bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, DaemonRpc.Unconnected, HostModel.Unavailable, HostProgress.Silent, RunLog.Silent, std.sys.Clock.Test } {
         let session = new_mcp_session()?
         let mgr = JobManager.new(false, "/home/user")
 
@@ -149,7 +149,7 @@ priv fn app_test_write_file(path: str, bytes: [u8]) needs { std.sys.Fs } fails {
 }
 
 test "gate8b_missing_or_malformed_consent_fails_closed" {
-    provide { std.sys.Process.Test, bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, DaemonRpc.Unconnected, HostModel.Unavailable, HostProgress.Silent, std.sys.Clock.Test } {
+    provide { std.sys.Process.Test, bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, DaemonRpc.Unconnected, HostModel.Unavailable, HostProgress.Silent, RunLog.Silent, std.sys.Clock.Test } {
         let root = "/tmp/bloody-stoop-app-g8b-deny-${std.perf.now_ns()}"
         std.sys.Fs.make_dir_all(root)?
         let cfg = "$root/bloody-stoop"
@@ -183,7 +183,7 @@ test "gate8b_missing_or_malformed_consent_fails_closed" {
 }
 
 test "gate8b_stored_screenshot_consent_is_used" {
-    provide { std.sys.Process.Test, bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, DaemonRpc.Unconnected, HostModel.Unavailable, HostProgress.Silent, std.sys.Clock.Test } {
+    provide { std.sys.Process.Test, bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, DaemonRpc.Unconnected, HostModel.Unavailable, HostProgress.Silent, RunLog.Silent, std.sys.Clock.Test } {
         let root = "/tmp/bloody-stoop-app-g8b-${std.perf.now_ns()}"
         std.sys.Fs.make_dir_all(root)?
         let cfg = "$root/bloody-stoop"
@@ -266,7 +266,7 @@ pub layer Gate8bStoredConsentModel: HostModel {
 }
 
 test "gate8b_stored_consent_is_not_forwarded_as_explicit_yes" {
-    provide { std.sys.Process.Test, bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, FakeDaemonRpcOk, Gate8bStoredConsentModel, HostProgress.Silent, std.sys.Clock.Test } {
+    provide { std.sys.Process.Test, bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, FakeDaemonRpcOk, Gate8bStoredConsentModel, HostProgress.Silent, RunLog.Silent, std.sys.Clock.Test } {
         let root = "/tmp/bloody-stoop-app-g8b-forward-${std.perf.now_ns()}"
         std.sys.Fs.make_dir_all(root)?
         let cfg = "$root/bloody-stoop"
@@ -305,7 +305,7 @@ pub layer Gate8bExplicitYesModel: HostModel {
 }
 
 test "gate8b_actual_yes_is_forwarded_to_live_provider" {
-    provide { std.sys.Process.Test, bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, FakeDaemonRpcOk, Gate8bExplicitYesModel, HostProgress.Silent, std.sys.Clock.Test } {
+    provide { std.sys.Process.Test, bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, FakeDaemonRpcOk, Gate8bExplicitYesModel, HostProgress.Silent, RunLog.Silent, std.sys.Clock.Test } {
         let root = "/tmp/bloody-stoop-app-g8b-deepseek-${std.perf.now_ns()}"
         std.sys.Fs.make_dir_all(root)?
         let cfg = "$root/bloody-stoop"
@@ -322,7 +322,7 @@ test "gate8b_actual_yes_is_forwarded_to_live_provider" {
 }
 
 test "gate8b_revoked_consent_and_wrong_host_fail_closed" {
-    provide { std.sys.Process.Test, bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, DaemonRpc.Unconnected, HostModel.Unavailable, HostProgress.Silent, std.sys.Clock.Test } {
+    provide { std.sys.Process.Test, bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, DaemonRpc.Unconnected, HostModel.Unavailable, HostProgress.Silent, RunLog.Silent, std.sys.Clock.Test } {
         let root = "/tmp/bloody-stoop-app-g8b-revoke-${std.perf.now_ns()}"
         std.sys.Fs.make_dir_all(root)?
         let cfg = "$root/bloody-stoop"
@@ -456,7 +456,7 @@ priv layer Gate8bHostReplayDaemon: DaemonRpc needs { std.sys.Fs } {
 }
 
 test "gate8b_revoked_after_job_precheck_no_live_approval_or_task_start" {
-    provide { std.sys.Process.Test, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, std.sys.Clock.Test, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Dns.Memory, std.sys.Random.Live, std.sys.TlsRoots.Test, std.tasks.Tasks.Deterministic, bloody_stoop_providers.EarlyAction.Defer, HostModel.Live, http.DnsLookup, bloody_stoop_providers.Transport.Live, bloody_stoop_providers.ModelProvider.Live, Gate8bLiveBackend("blocked"), Gate8bRejectDaemon(true), HostProgress.Silent } {
+    provide { std.sys.Process.Test, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, std.sys.Clock.Test, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Dns.Memory, std.sys.Random.Live, std.sys.TlsRoots.Test, std.tasks.Tasks.Deterministic, bloody_stoop_providers.EarlyAction.Defer, HostModel.Live, http.DnsLookup, bloody_stoop_providers.Transport.Live, bloody_stoop_providers.ModelProvider.Live, Gate8bLiveBackend("blocked"), Gate8bRejectDaemon(true), HostProgress.Silent, RunLog.Silent } {
         let root = "/tmp/bloody-stoop-app-g8b-live-revoke-${std.perf.now_ns()}"
         std.sys.Fs.make_dir_all(root)?
         let cfg = "$root/bloody-stoop"
@@ -502,7 +502,7 @@ test "gate8b_revoked_after_job_precheck_no_live_approval_or_task_start" {
 }
 
 test "gate8b_custom_local_to_remote_switch_no_live_approval_or_task_start" {
-    provide { std.sys.Process.Test, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, std.sys.Clock.Test, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Dns.Memory, std.sys.Random.Live, std.sys.TlsRoots.Test, std.tasks.Tasks.Deterministic, bloody_stoop_providers.EarlyAction.Defer, HostModel.Live, http.DnsLookup, bloody_stoop_providers.Transport.Live, bloody_stoop_providers.ModelProvider.Live, Gate8bLiveBackend("blocked"), Gate8bRejectDaemon(true), HostProgress.Silent } {
+    provide { std.sys.Process.Test, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, std.sys.Clock.Test, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Dns.Memory, std.sys.Random.Live, std.sys.TlsRoots.Test, std.tasks.Tasks.Deterministic, bloody_stoop_providers.EarlyAction.Defer, HostModel.Live, http.DnsLookup, bloody_stoop_providers.Transport.Live, bloody_stoop_providers.ModelProvider.Live, Gate8bLiveBackend("blocked"), Gate8bRejectDaemon(true), HostProgress.Silent, RunLog.Silent } {
         let root = "/tmp/bloody-stoop-app-g8b-live-switch-${std.perf.now_ns()}"
         std.sys.Fs.make_dir_all(root)?
         std.sys.Env.Test.set("XDG_CONFIG_HOME", root)
@@ -554,7 +554,7 @@ test "gate8b_custom_local_to_remote_switch_no_live_approval_or_task_start" {
 }
 
 test "gate8b_live_stored_consent_skips_explicit_approval" {
-    provide { std.sys.Process.Test, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, std.sys.Clock.Test, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Dns.Memory, std.sys.Random.Live, std.sys.TlsRoots.Test, std.tasks.Tasks.Deterministic, bloody_stoop_providers.EarlyAction.Defer, HostModel.Live, http.DnsLookup, bloody_stoop_providers.Transport.Live, bloody_stoop_providers.ModelProvider.Live, Gate8bLiveBackend("stored"), HostProgress.Silent } {
+    provide { std.sys.Process.Test, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, std.sys.Clock.Test, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Dns.Memory, std.sys.Random.Live, std.sys.TlsRoots.Test, std.tasks.Tasks.Deterministic, bloody_stoop_providers.EarlyAction.Defer, HostModel.Live, http.DnsLookup, bloody_stoop_providers.Transport.Live, bloody_stoop_providers.ModelProvider.Live, Gate8bLiveBackend("stored"), HostProgress.Silent, RunLog.Silent } {
         let root = "/tmp/bloody-stoop-app-g8b-live-stored-${std.perf.now_ns()}"
         std.sys.Fs.make_dir_all(root)?
         let cfg = "$root/bloody-stoop"
@@ -584,7 +584,7 @@ test "gate8b_live_stored_consent_skips_explicit_approval" {
 }
 
 test "gate8b_live_submit_without_run_stops_before_backend_submit" {
-    provide { std.sys.Process.Test, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, HostModel.Live, Gate8bLiveProvider("revoked"), Gate8bLiveBackend("blocked"), HostProgress.Silent, std.sys.Clock.Test } {
+    provide { std.sys.Process.Test, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, HostModel.Live, Gate8bLiveProvider("revoked"), Gate8bLiveBackend("blocked"), HostProgress.Silent, RunLog.Silent, std.sys.Clock.Test } {
         let model = ModelConn.new()
         let submitted = HostModel.submit(mut model, "{}")
         assert submitted == .Err(.Unavailable)
@@ -617,7 +617,7 @@ test "gate8b_live_refresh_two_batches_partial_failure_no_resubmit" {
         std.tasks.Tasks.Deterministic, http.Client.Stub(http.ClientStubConfig.empty()),
         bloody_stoop_providers.EarlyAction.Defer, bloody_stoop_providers.Transport.Scripted(script),
         bloody_stoop_providers.ModelProvider.Live, bloody_stoop_providers.ModelBackend.LiveAt("target/bloody-stoop"),
-        HostModel.Live, Gate8bHostReplayDaemon, HostProgress.Silent } {
+        HostModel.Live, Gate8bHostReplayDaemon, HostProgress.Silent, RunLog.Silent } {
         let root = "/tmp/bloody-stoop-app-g8b-host-live-${std.perf.now_ns()}"
         let made = try std.sys.Fs.make_dir_all(root)
         let .Ok(_) = made else { assert false }
@@ -653,7 +653,7 @@ test "gate8b_live_refresh_two_batches_partial_failure_no_resubmit" {
 }
 
 test "gate8b_live_describe_storage_error_stops_before_approval_or_start" {
-    provide { std.sys.Process.Test, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, HostModel.Live, Gate8bLiveProvider("describe-storage"), Gate8bLiveBackend("blocked"), HostProgress.Silent, std.sys.Clock.Test } {
+    provide { std.sys.Process.Test, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, HostModel.Live, Gate8bLiveProvider("describe-storage"), Gate8bLiveBackend("blocked"), HostProgress.Silent, RunLog.Silent, std.sys.Clock.Test } {
         let root = "/tmp/bloody-stoop-app-g8b-live-describe-error-${std.perf.now_ns()}"
         std.sys.Fs.make_dir_all(root)?
         std.sys.Env.Test.set("XDG_CONFIG_HOME", root)
@@ -677,7 +677,7 @@ test "gate8b_live_describe_storage_error_stops_before_approval_or_start" {
 }
 
 test "gate8b_live_approval_error_stops_before_start_or_dispatch" {
-    provide { std.sys.Process.Test, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, HostModel.Live, Gate8bLiveProvider("approval-error"), Gate8bLiveBackend("approval-error"), HostProgress.Silent, std.sys.Clock.Test } {
+    provide { std.sys.Process.Test, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, HostModel.Live, Gate8bLiveProvider("approval-error"), Gate8bLiveBackend("approval-error"), HostProgress.Silent, RunLog.Silent, std.sys.Clock.Test } {
         let root = "/tmp/bloody-stoop-app-g8b-live-approval-error-${std.perf.now_ns()}"
         std.sys.Fs.make_dir_all(root)?
         std.sys.Env.Test.set("XDG_CONFIG_HOME", root)
@@ -725,7 +725,7 @@ test "gate8b_instant_transition_rejects_session_without_screenshot" {
 }
 
 test "mcp_yes_is_screenshots_only" {
-    provide { std.sys.Process.Test, bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, DaemonRpc.Unconnected, HostModel.Unavailable, HostProgress.Silent, std.sys.Clock.Test } {
+    provide { std.sys.Process.Test, bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, DaemonRpc.Unconnected, HostModel.Unavailable, HostProgress.Silent, RunLog.Silent, std.sys.Clock.Test } {
         let secret = "sk-fake-secret-NEVER-LEAK-998877"
         std.sys.Env.Test.set("HOME", "/tmp/bloody-stoop-nonexistent-home-17")
         std.sys.Env.Test.set("GEMINI_API_KEY", secret)
@@ -779,7 +779,7 @@ test "unified_stdio_regression_823" {
         std.sys.Stdio.Capture.stdout_text()?
     }
 
-    let app_out: str = provide { std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.Env.Test, std.sys.Process.Test, std.os.Libc, ui.WindowHost, bloody_stoop.HardGuard.Strict, bloody_stoop_voice.TranscribeNativeRoot, DaemonRpc.Unconnected, HostModel.Unavailable, HostProgress.Silent, std.sys.Clock.Test } {
+    let app_out: str = provide { std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.Env.Test, std.sys.Process.Test, std.os.Libc, ui.WindowHost, bloody_stoop.HardGuard.Strict, bloody_stoop_voice.TranscribeNativeRoot, DaemonRpc.Unconnected, HostModel.Unavailable, HostProgress.Silent, RunLog.Silent, std.sys.Clock.Test } {
         std.sys.Stdio.Capture.feed_text(script)
         let code = run_cli_args(["--stdio"])
         assert code == 0u8
@@ -856,13 +856,13 @@ priv layer FailingWriteTtyStdio: std.sys.Stdio needs { std.sys.Stdio } {
 }
 
 test "r1_f4a_cli_unlock_non_tty_fails_closed" {
-    let code: u8 = provide { std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.Env.Test, std.sys.Process.Test, std.os.Libc, ui.WindowHost, bloody_stoop.HardGuard.Strict, bloody_stoop_voice.TranscribeNativeRoot, DaemonRpc.Unconnected, HostModel.Unavailable, HostProgress.Silent, std.sys.Clock.Test } {
+    let code: u8 = provide { std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.Env.Test, std.sys.Process.Test, std.os.Libc, ui.WindowHost, bloody_stoop.HardGuard.Strict, bloody_stoop_voice.TranscribeNativeRoot, DaemonRpc.Unconnected, HostModel.Unavailable, HostProgress.Silent, RunLog.Silent, std.sys.Clock.Test } {
         std.sys.Stdio.Capture.set_tty(false)
         run_cli_args(["unlock"])
     }
     assert code == 1u8
 
-    let (tty_code, tty_out): (u8, str) = provide { std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.Env.Test, std.sys.Process.Test, std.os.Libc, ui.WindowHost, bloody_stoop.HardGuard.Strict, bloody_stoop_voice.TranscribeNativeRoot, DaemonRpc.Unconnected, HostModel.Unavailable, HostProgress.Silent, std.sys.Clock.Test } {
+    let (tty_code, tty_out): (u8, str) = provide { std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.Env.Test, std.sys.Process.Test, std.os.Libc, ui.WindowHost, bloody_stoop.HardGuard.Strict, bloody_stoop_voice.TranscribeNativeRoot, DaemonRpc.Unconnected, HostModel.Unavailable, HostProgress.Silent, RunLog.Silent, std.sys.Clock.Test } {
         std.sys.Stdio.Capture.set_tty(true)
         let c = run_cli_args(["unlock"])
         let out = std.sys.Stdio.Capture.stdout_text()?
@@ -877,7 +877,7 @@ test "r1_f4a_cli_unlock_non_tty_fails_closed" {
 // Unconnected), "scroll down" plans through the real core planner but
 // nothing is executed, so the job must surface as an error, never done.
 test "instant_without_execution_is_never_done" {
-    provide { std.sys.Process.Test, bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, DaemonRpc.Unconnected, HostModel.Unavailable, HostProgress.Silent, std.sys.Clock.Test } {
+    provide { std.sys.Process.Test, bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, DaemonRpc.Unconnected, HostModel.Unavailable, HostProgress.Silent, RunLog.Silent, std.sys.Clock.Test } {
         let mgr = JobManager.new(false, "/home/user")
         let res = mgr.run_task(TaskRequest { task: "scroll down", wait: true }, .All)
         assert res.is_error
@@ -935,7 +935,7 @@ test "cli_texts_name_the_program_that_can_stop" {
 
 test "gate8b_session_start_failure_is_not_a_connect_failure" {
     for connected in [false, true] {
-        provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Process.Test, Gate8bRejectDaemon(connected), FakeHostModel, HostProgress.Silent, std.sys.Clock.Test } {
+        provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Process.Test, Gate8bRejectDaemon(connected), FakeHostModel, HostProgress.Silent, RunLog.Silent, std.sys.Clock.Test } {
             std.sys.Env.Test.set("XDG_RUNTIME_DIR", "/run/user/1000")
             let mgr = JobManager.new(true)
             let conn = DaemonConn.new()
@@ -954,7 +954,7 @@ test "gate8b_session_start_failure_is_not_a_connect_failure" {
 }
 
 test "a_missing_key_says_whose_it_is_and_a_locked_file_is_not_a_missing_key" {
-    provide { std.sys.Process.Test, bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, DaemonRpc.Unconnected, HostModel.Unavailable, HostProgress.Silent, std.sys.Clock.Test } {
+    provide { std.sys.Process.Test, bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, DaemonRpc.Unconnected, HostModel.Unavailable, HostProgress.Silent, RunLog.Silent, std.sys.Clock.Test } {
         let root = "/tmp/bloody-stoop-app-key-${std.perf.now_ns()}"
         std.sys.Fs.make_dir_all(root)?
         defer { let _ = std.sys.Fs.remove_tree(root) catch { std.sys.IoError { .. } => {} } }

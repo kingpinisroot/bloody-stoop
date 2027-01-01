@@ -235,6 +235,8 @@ pub layer HostModel.Live: HostModel needs { bloody_stoop_providers.ModelBackend,
             .Err(e) => return .Err(host_live_map_error(move e)),
         }
         s.live_grid = status.picture.grid
+        s.live_max_pixels = status.picture.max_pixels
+        s.live_quality = status.picture.quality
         s.live_chat = .Some(move chat)
         let old_run = std.mem.replace(mut s.live_run, .Some(move run))
         if move old_run is .Some(leaked) { bloody_stoop_providers.close(move leaked) }
@@ -306,6 +308,10 @@ priv fn host_live_submit_turn(mut s: ModelConn, mut run: bloody_stoop_providers.
     reply
 }
 
+priv fn token_count(reply: bloody_stoop_providers.Reply, key: str) -> u64 {
+    match try reply.tokens.get(key) { .Ok(n) => n.as_u64() ?? 0u64, .Err(_) => 0u64 }
+}
+
 priv fn host_live_record_backend_submit(mut s: ModelConn) {
     s.backend_submit_calls += 1u64
 }
@@ -321,9 +327,17 @@ priv fn host_live_submit_token(mut s: ModelConn, mut run: bloody_stoop_providers
     let tools: Vec<std.json.Value> = []
     tools.push(move tool_val)
     host_live_record_backend_submit(mut s)
+    s.last_ttft_ms = 0u64
+    s.last_tokens = [0u64, 0u64, 0u64]
     let outcome_res = try bloody_stoop_providers.ModelBackend.submit(mut run, chat, turn_val, move tools, s.live_images, token)
     match outcome_res {
-        .Ok(outcome) => .Ok(host_live_plan_outcome(move outcome)),
+        .Ok(outcome) => {
+            if outcome is .Completed { reply, .. } {
+                s.last_ttft_ms = reply.ttft_ms
+                s.last_tokens = [token_count(reply, "input"), token_count(reply, "cached"), token_count(reply, "output")]
+            }
+            .Ok(host_live_plan_outcome(move outcome))
+        },
         .Err(e) => .Err(host_live_map_error(move e)),
     }
 }

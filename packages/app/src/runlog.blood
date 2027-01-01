@@ -1,0 +1,221 @@
+namespace bloody_stoop_app
+
+// How long each part of a task took, kept on this computer only. A line holds
+// numbers, the provider id and the daemon's own input method names. Nothing in
+// here ever comes from a task, a model reply, a label, a screenshot or a key.
+
+pub service RunLog default RunLog.Silent {
+    fn write(line: str);
+}
+
+pub layer RunLog.Silent: RunLog {
+    fn write(_line: str) {}
+}
+
+priv const RUN_LOG: str = "runs.jsonl"
+priv const RUN_LOG_BEFORE: str = "runs.1.jsonl"
+// Two files at most, so 512 KiB: several hundred tasks.
+priv const RUN_LOG_BYTES: u64 = 262_144u64
+
+priv fn state_dir() -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("XDG_STATE_HOME") is .Some(x) && x.starts_with("/") { return .Some("$x/bloody-stoop") }
+    let .Some(home) = std.sys.Env.var_non_empty("HOME") else { return .None }
+    .Some("$home/.local/state/bloody-stoop")
+}
+
+priv fn private_file(st: std.sys.Stat) -> bool {
+    st.kind == .File && st.nlink == 1u64 && (st.mode & bloody_stoop_voice.MODE_MASK_PERM).to_u32() == bloody_stoop_voice.MODE_FILE_0600
+}
+
+priv fn open_log(dir: std.os.DirFd) -> Option<std.os.Fd> needs { std.sys.Fs, std.os.Libc } {
+    let flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_APPEND | std.os.O_NONBLOCK | std.os.o_nofollow() | std.os.O_CLOEXEC
+    let .Ok(fd) = try dir.open_at_bytes(RUN_LOG, flags, bloody_stoop_voice.MODE_FILE_0600) else { return .None }
+    let size = match try std.sys.Fs.stat_fd(fd) {
+        .Ok(st) => if private_file(st) { Option<u64>.Some(st.len) } else { Option<u64>.None },
+        .Err(_) => Option<u64>.None,
+    }
+    let .Some(len) = size else {
+        std.os.close_quiet(move fd)
+        return .None
+    }
+    if len < RUN_LOG_BYTES { return .Some(move fd) }
+    std.os.close_quiet(move fd)
+    if (try dir.rename_at_bytes(RUN_LOG, dir, RUN_LOG_BEFORE)) is .Err(_) { return .None }
+    let .Ok(fresh) = try dir.open_at_bytes(RUN_LOG, flags | std.os.O_EXCL, bloody_stoop_voice.MODE_FILE_0600) else { return .None }
+    .Some(move fresh)
+}
+
+// A log that cannot be written never stops a task.
+pub layer RunLog.File: RunLog needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    fn write(line: str) {
+        if std.sys.Env.var_non_empty("BLOODY_STOOP_TIMINGS") == .Some("0") { return }
+        let .Some(path) = state_dir() else { return }
+        let .Ok(dir) = try bloody_stoop_voice.ensure_anchored_dir_0700(path) else { return }
+        let fd_opt = open_log(dir)
+        dir.close_quiet()
+        let .Some(fd) = move fd_opt else { return }
+        let _ = try std.sys.Fs.write_all(fd, "$line\n")
+        std.os.close_quiet(move fd)
+    }
+}
+
+pub struct TurnTimes {
+    looking_ms: u64 = 0u64,
+    picture_w: u64 = 0u64,
+    picture_h: u64 = 0u64,
+    picture_bytes: u64 = 0u64,
+    same_picture: bool = false,
+    prepare_ms: u64 = 0u64,
+    ttft_ms: u64 = 0u64,
+    model_ms: u64 = 0u64,
+    tokens_in: u64 = 0u64,
+    tokens_cached: u64 = 0u64,
+    tokens_out: u64 = 0u64,
+    confirm_ms: u64 = 0u64,
+    acting_ms: u64 = 0u64,
+    waits_ms: u64 = 0u64,
+    same_steps: bool = false,
+    done: u64 = 0u64,
+    failed: u64 = 0u64,
+}
+
+pub struct RunMeter {
+    priv run: str,
+    priv provider: str,
+    priv started: u64,
+    priv setup_ms: u64 = 0u64,
+    priv turn: u64 = 0u64,
+    priv steps: u64 = 0u64,
+    priv picture: str = "",
+    priv plan: str = "",
+    t: TurnTimes = TurnTimes {},
+}
+
+pub fn ms_since(at: u64) -> u64 needs { std.sys.Clock } {
+    std.u64.saturating_sub(std.sys.Clock.now(), at) / 1_000_000u64
+}
+
+pub fn RunMeter.new(provider: str) -> RunMeter needs { std.sys.Clock } {
+    let known = provider == "deepseek" || provider == "gemini" || provider == "custom"
+    RunMeter {
+        run: "${std.time.format_rfc3339(std.sys.Clock.wall())}/${std.os.current_pid()}",
+        provider: if known { provider.clone() } else { "other" },
+        started: std.sys.Clock.now(),
+    }
+}
+
+pub fn RunMeter.ready(mut m: RunMeter) needs { std.sys.Clock } {
+    m.setup_ms = ms_since(m.started)
+}
+
+priv fn flush_turn(mut m: RunMeter) needs { RunLog } {
+    if m.turn == 0u64 { return }
+    let t = m.t
+    m.steps += t.done
+    RunLog.write("{\"run\":\"${m.run}\",\"turn\":${m.turn},\"provider\":\"${m.provider}\",\"looking_ms\":${t.looking_ms},\"picture\":[${t.picture_w},${t.picture_h}],\"picture_bytes\":${t.picture_bytes},\"same_picture\":${std.json.encode(t.same_picture)},\"prepare_ms\":${t.prepare_ms},\"ttft_ms\":${t.ttft_ms},\"model_ms\":${t.model_ms},\"tokens\":[${t.tokens_in},${t.tokens_cached},${t.tokens_out}],\"confirm_ms\":${t.confirm_ms},\"acting_ms\":${t.acting_ms},\"waits_ms\":${t.waits_ms},\"same_steps\":${std.json.encode(t.same_steps)},\"done\":${t.done},\"failed\":${t.failed}}")
+}
+
+pub fn RunMeter.next_turn(mut m: RunMeter) needs { RunLog } {
+    flush_turn(mut m)
+    m.turn += 1u64
+    m.t = TurnTimes {}
+}
+
+// Both only keep what they need to recognise a repetition, in memory.
+pub fn RunMeter.saw(mut m: RunMeter, image_id: str, w: u64, h: u64, base64_len: u64) {
+    m.t.same_picture = m.picture == image_id
+    m.picture = image_id.clone()
+    m.t.picture_w = w
+    m.t.picture_h = h
+    m.t.picture_bytes = base64_len / 4u64 * 3u64
+}
+
+pub fn RunMeter.planned(mut m: RunMeter, steps_json: str) {
+    let id = shot_hex_id(steps_json)
+    m.t.same_steps = m.plan == id
+    m.plan = move id
+}
+
+pub fn RunMeter.finish(mut m: RunMeter, state: str) needs { RunLog, std.sys.Clock } {
+    flush_turn(mut m)
+    let known = state == "done" || state == "stopped" || state == "cancelled" || state == "error"
+    RunLog.write("{\"run\":\"${m.run}\",\"end\":\"${if known { state.clone() } else { "other" }}\",\"provider\":\"${m.provider}\",\"turns\":${m.turn},\"steps\":${m.steps},\"setup_ms\":${m.setup_ms},\"total_ms\":${ms_since(m.started)}}")
+}
+
+priv fn read_log_file(dir: std.os.DirFd, name: str) -> str needs { std.sys.Fs, std.os.Libc } {
+    let flags = std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.o_nofollow() | std.os.O_CLOEXEC
+    let .Ok(fd) = try dir.open_at_bytes(name, flags, 0u32) else { return "" }
+    let ok = match try std.sys.Fs.stat_fd(fd) { .Ok(st) => private_file(st), .Err(_) => false }
+    let raw = try std.sys.Fs.read_regular_bounded_fd(fd, 4u64 * RUN_LOG_BYTES)
+    std.os.close_quiet(move fd)
+    let .Ok(bytes) = move raw else { return "" }
+    if !ok { return "" }
+    bytes.to_str() ?? ""
+}
+
+pub fn read_run_log() -> str needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    let .Some(path) = state_dir() else { return "" }
+    let .Ok(opened) = try bloody_stoop_voice.open_anchored_dir_ro(path) else { return "" }
+    let .Some(dir) = move opened else { return "" }
+    let text = "${read_log_file(dir, RUN_LOG_BEFORE)}${read_log_file(dir, RUN_LOG)}"
+    dir.close_quiet()
+    text
+}
+
+priv fn num_of(node: std.json.DocNode, key: str) -> u64 {
+    match node.get(key) { .Some(n) => n.as_u64() ?? 0u64, .None => 0u64 }
+}
+
+priv fn yes_of(node: std.json.DocNode, key: str) -> bool {
+    match node.get(key) { .Some(n) => n.as_bool() ?? false, .None => false }
+}
+
+priv fn secs(ms: u64) -> str {
+    "${ms / 1000u64}.${(ms % 1000u64) / 100u64} s"
+}
+
+priv const RUNS_SHOWN: u64 = 5u64
+
+// The last tasks, oldest first. A run without an end was stopped from outside.
+pub fn timings_report(log: str, json: bool) -> str {
+    if log.trim().is_empty() { return if json { "" } else { "No task has been timed yet." } }
+    let ids: Vec<str> = []
+    for line in log.lines() {
+        let .Ok(doc) = try std.json.Doc.parse(line) else { continue }
+        let id = text_field(doc.root(), "run")
+        if !id.is_empty() && (ids.is_empty() || ids[ids.len() - 1u64] != id) { ids.push(id) }
+    }
+    let skip = std.u64.saturating_sub(ids.len(), RUNS_SHOWN)
+    let out: Vec<str> = []
+    for i in skip..ids.len() {
+        let model: u64 = 0u64
+        let asked: u64 = 0u64
+        let acted: u64 = 0u64
+        let looked: u64 = 0u64
+        let same: u64 = 0u64
+        let turns: Vec<str> = []
+        let end = "ended from outside (cancelled, stopped or closed)"
+        for line in log.lines() {
+            let .Ok(doc) = try std.json.Doc.parse(line) else { continue }
+            let r = doc.root()
+            if text_field(r, "run") != ids[i] { continue }
+            if json { out.push(line.clone()) }
+            if r.get("end") is .Some(_) {
+                end = "${text_field(r, "end")} after ${secs(num_of(r, "total_ms"))}, ${num_of(r, "steps")} inputs, ${secs(num_of(r, "setup_ms"))} until the screen was shared"
+                continue
+            }
+            model += num_of(r, "model_ms")
+            looked += num_of(r, "looking_ms") + num_of(r, "prepare_ms")
+            asked += num_of(r, "confirm_ms")
+            acted += num_of(r, "acting_ms")
+            let again = yes_of(r, "same_picture") || yes_of(r, "same_steps")
+            if again { same += 1u64 }
+            turns.push("  ${num_of(r, "turn")}. look ${secs(num_of(r, "looking_ms"))}, model ${secs(num_of(r, "model_ms"))} (first sign ${secs(num_of(r, "ttft_ms"))}), your answer ${secs(num_of(r, "confirm_ms"))}, inputs ${secs(num_of(r, "acting_ms"))}, ${num_of(r, "done")} done, ${num_of(r, "failed")} failed${if again { ", repeated" } else { "" }}")
+        }
+        if json { continue }
+        out.push("${ids[i]}: $end")
+        out.push("  model ${secs(model)}, looking ${secs(looked)}, waiting for your answer ${secs(asked)}, inputs ${secs(acted)}, $same of ${turns.len()} turns repeated")
+        for t in turns { out.push(t.clone()) }
+    }
+    std.text.join(out, "\n")
+}

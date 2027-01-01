@@ -148,7 +148,7 @@ test "live_missing_screenshot_fails_closed_in_from_prepared" {
 }
 
 test "live_open_without_key_fails_closed" {
-    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc, std.sys.Clock.Test, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Dns.Memory, std.sys.Random.Live, std.sys.TlsRoots.Test, std.tasks.Tasks.Deterministic, bloody_stoop_providers.EarlyAction.Defer, HostModel.Live, http.DnsLookup, bloody_stoop_providers.Transport.Live, bloody_stoop_providers.ModelBackend.Live, bloody_stoop_providers.ModelProvider.Live, HostProgress.Silent } {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc, std.sys.Clock.Test, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Dns.Memory, std.sys.Random.Live, std.sys.TlsRoots.Test, std.tasks.Tasks.Deterministic, bloody_stoop_providers.EarlyAction.Defer, HostModel.Live, http.DnsLookup, bloody_stoop_providers.Transport.Live, bloody_stoop_providers.ModelBackend.Live, bloody_stoop_providers.ModelProvider.Live, HostProgress.Silent, RunLog.Silent } {
         std.sys.Env.Test.set("HOME", "/home/user")
         std.sys.Env.Test.set("XDG_CONFIG_HOME", "/home/user/.config")
         std.sys.Env.Test.set("XDG_STATE_HOME", "/home/user/.local/state")
@@ -162,7 +162,7 @@ test "live_open_without_key_fails_closed" {
 }
 
 test "live_prepare_cancelled_before_any_run" {
-    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc, std.sys.Clock.Test, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Dns.Memory, std.sys.Random.Live, std.sys.TlsRoots.Test, std.tasks.Tasks.Deterministic, bloody_stoop_providers.EarlyAction.Defer, HostModel.Live, http.DnsLookup, bloody_stoop_providers.Transport.Live, bloody_stoop_providers.ModelBackend.Live, bloody_stoop_providers.ModelProvider.Live, HostProgress.Silent } {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc, std.sys.Clock.Test, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Dns.Memory, std.sys.Random.Live, std.sys.TlsRoots.Test, std.tasks.Tasks.Deterministic, bloody_stoop_providers.EarlyAction.Defer, HostModel.Live, http.DnsLookup, bloody_stoop_providers.Transport.Live, bloody_stoop_providers.ModelBackend.Live, bloody_stoop_providers.ModelProvider.Live, HostProgress.Silent, RunLog.Silent } {
         let m = ModelConn.new()
         let source = std.tasks.CancelSource.new()
         defer source.close()
@@ -176,7 +176,7 @@ test "live_prepare_cancelled_before_any_run" {
 }
 
 test "live_prepare_without_open_is_unavailable" {
-    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc, std.sys.Clock.Test, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Dns.Memory, std.sys.Random.Live, std.sys.TlsRoots.Test, std.tasks.Tasks.Deterministic, bloody_stoop_providers.EarlyAction.Defer, HostModel.Live, http.DnsLookup, bloody_stoop_providers.Transport.Live, bloody_stoop_providers.ModelBackend.Live, bloody_stoop_providers.ModelProvider.Live, HostProgress.Silent } {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc, std.sys.Clock.Test, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Dns.Memory, std.sys.Random.Live, std.sys.TlsRoots.Test, std.tasks.Tasks.Deterministic, bloody_stoop_providers.EarlyAction.Defer, HostModel.Live, http.DnsLookup, bloody_stoop_providers.Transport.Live, bloody_stoop_providers.ModelBackend.Live, bloody_stoop_providers.ModelProvider.Live, HostProgress.Silent, RunLog.Silent } {
         let m = ModelConn.new()
         let r = HostModel.prepare(mut m, r#"{"image_id":"synth-1","data":"AAAA"}"#, "[]")
         assert r == .Err(.Unavailable)

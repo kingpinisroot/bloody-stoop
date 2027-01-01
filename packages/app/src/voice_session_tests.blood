@@ -118,7 +118,7 @@ priv fn count_heard(events: [bloody_stoop_voice.VoiceEvent]) -> u64 {
 }
 
 test "voice_session_routes_heard_through_jobmanager" {
-    provide { std.sys.Process.Test,  bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, SessionScriptVad, SessionScriptTranscriber(["Stoop", "scroll", "down"]), FakeDaemonRpcOk, HostModel.Unavailable, HostProgress.Silent, std.sys.Clock.Test } {
+    provide { std.sys.Process.Test,  bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, SessionScriptVad, SessionScriptTranscriber(["Stoop", "scroll", "down"]), FakeDaemonRpcOk, HostModel.Unavailable, HostProgress.Silent, RunLog.Silent, std.sys.Clock.Test } {
         let mgr = JobManager.new(false, "/home/user")
         let s = VoiceSession.new(.No, .Auto, "safe")
         assert s.start()
@@ -143,7 +143,7 @@ test "voice_session_routes_heard_through_jobmanager" {
 }
 
 test "voice_session_onlyclicks_never_approves" {
-    provide { std.sys.Process.Test,  bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, SessionScriptVad, SessionScriptTranscriber(["Ja"]), DaemonRpc.Unconnected, HostModel.Unavailable, HostProgress.Silent, std.sys.Clock.Test } {
+    provide { std.sys.Process.Test,  bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, SessionScriptVad, SessionScriptTranscriber(["Ja"]), DaemonRpc.Unconnected, HostModel.Unavailable, HostProgress.Silent, RunLog.Silent, std.sys.Clock.Test } {
         let mgr = JobManager.new(true, "/home/user")
         let s = VoiceSession.new(.Asking, .Auto, "safe")
         assert s.start()
@@ -255,7 +255,7 @@ test "voice_session_start_finish_gating" {
 }
 
 test "voice_session_interrupt_without_dispatch_is_noop" {
-    provide { std.sys.Process.Test,  bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, FakeDaemonRpcOk, HostModel.Unavailable, HostProgress.Silent, std.sys.Clock.Test } {
+    provide { std.sys.Process.Test,  bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, FakeDaemonRpcOk, HostModel.Unavailable, HostProgress.Silent, RunLog.Silent, std.sys.Clock.Test } {
         std.sys.Env.Test.set("GEMINI_API_KEY", "[REDACTED]")
         std.sys.Env.Test.set("BLOODY_STOOP_PROVIDER", "gemini")
         let mgr = JobManager.new(true, "/home/user")
@@ -297,7 +297,7 @@ test "voice_session_live_missing_models_never_opens_mic" {
         }
     }
     assert direct == 1u64
-    let routed = provide {  bloody_stoop_voice.TranscribeNativeRoot, bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, std.sys.Process.Test, FakeDaemonRpcOk, HostModel.Unavailable, HostProgress.Silent, std.sys.Clock.Test } {
+    let routed = provide {  bloody_stoop_voice.TranscribeNativeRoot, bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, std.sys.Process.Test, FakeDaemonRpcOk, HostModel.Unavailable, HostProgress.Silent, RunLog.Silent, std.sys.Clock.Test } {
         let mgr = JobManager.new(false, "/home/user")
         let res = run_voice_session_live(
             mut mgr, "/nonexistent-bloody-stoop-models", "parakeet", "/definitely/missing-pw-record-8b", 0u64, "safe"
@@ -326,7 +326,7 @@ test "voice_cli_parse" {
 // (flush alone does not), and a restarted session must hear the next
 // command cleanly (no stale segmenter/draft state across restart).
 test "voice_session_finish_ends_sentence_and_restart" {
-    provide { std.sys.Process.Test,  bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, SessionScriptVad, SessionScriptTranscriber(["Stoop", "scroll", "down"]), FakeDaemonRpcOk, HostModel.Unavailable, HostProgress.Silent, std.sys.Clock.Test } {
+    provide { std.sys.Process.Test,  bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, SessionScriptVad, SessionScriptTranscriber(["Stoop", "scroll", "down"]), FakeDaemonRpcOk, HostModel.Unavailable, HostProgress.Silent, RunLog.Silent, std.sys.Clock.Test } {
         let mgr = JobManager.new(false, "/home/user")
         let s = VoiceSession.new(.No, .Auto, "safe")
         assert s.start()
@@ -415,7 +415,7 @@ test "voice_end_fault_overrides_terminal_end" {
 // past consent and fails honestly at the (not yet dispatched) model
 // execution step instead of a consent error.
 test "voice_session_heard_declined_and_consent_errors" {
-    provide { std.sys.Process.Test,  bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, SessionScriptVad, SessionScriptTranscriber(["Stoop", "press", "delete"]), DaemonRpc.Unconnected, HostModel.Unavailable, HostProgress.Silent, std.sys.Clock.Test } {
+    provide { std.sys.Process.Test,  bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, SessionScriptVad, SessionScriptTranscriber(["Stoop", "press", "delete"]), DaemonRpc.Unconnected, HostModel.Unavailable, HostProgress.Silent, RunLog.Silent, std.sys.Clock.Test } {
         let mgr = JobManager.new(true, "/home/user")
         let s = VoiceSession.new(.No, .Auto, "safe")
         assert s.start()
@@ -435,7 +435,7 @@ test "voice_session_heard_declined_and_consent_errors" {
         assert rep.hearing_seen
         assert rep.hearing == false
     }
-    provide { std.sys.Process.Test,  bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, FakeDaemonRpcOk, HostModel.Unavailable, HostProgress.Silent, std.sys.Clock.Test } {
+    provide { std.sys.Process.Test,  bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, FakeDaemonRpcOk, HostModel.Unavailable, HostProgress.Silent, RunLog.Silent, std.sys.Clock.Test } {
         std.sys.Env.Test.set("GEMINI_API_KEY", "[REDACTED]")
         std.sys.Env.Test.set("BLOODY_STOOP_PROVIDER", "gemini")
         let s = VoiceSession.new(.No, .Auto, "safe")
@@ -493,7 +493,7 @@ test "voice_session_gap_limit_follows_the_real_buffer" {
 test "voice_session_slow_batch_measured" {
     // The pump (same code the live loop calls) measures the FULL
     // processing+routing gap since the mic read, not just feed_frame.
-    provide { std.sys.Process.Test,  bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, SessionScriptVad, SessionSlowTranscriber(["Stoop"]), FakeDaemonRpcOk, HostModel.Unavailable, HostProgress.Silent, std.sys.Clock.Test } {
+    provide { std.sys.Process.Test,  bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, SessionScriptVad, SessionSlowTranscriber(["Stoop"]), FakeDaemonRpcOk, HostModel.Unavailable, HostProgress.Silent, RunLog.Silent, std.sys.Clock.Test } {
         let mgr = JobManager.new(false, "/home/user")
         let s = VoiceSession.new(.No, .Auto, "safe")
         s.gap_abort_ns = 50_000_000u64
@@ -532,7 +532,7 @@ test "voice_session_gap_abort_single_event_not_cumulative" {
 }
 
 test "voice_session_pump_below_batch_is_idle" {
-    provide { std.sys.Process.Test,  bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, SessionScriptVad, SessionScriptTranscriber(["Stoop"]), FakeDaemonRpcOk, HostModel.Unavailable, HostProgress.Silent, std.sys.Clock.Test } {
+    provide { std.sys.Process.Test,  bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, SessionScriptVad, SessionScriptTranscriber(["Stoop"]), FakeDaemonRpcOk, HostModel.Unavailable, HostProgress.Silent, RunLog.Silent, std.sys.Clock.Test } {
         let mgr = JobManager.new(false, "/home/user")
         let s = VoiceSession.new(.No, .Auto, "safe")
         assert s.start()
@@ -553,7 +553,7 @@ test "voice_session_pump_below_batch_is_idle" {
 }
 
 test "voice_session_pause_resume_drives_engine_busy" {
-    provide { std.sys.Process.Test,  bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, SessionScriptVad, SessionScriptTranscriber(["Stoop", "pause", "weiter", "scroll", "down"]), FakeDaemonRpcOk, HostModel.Unavailable, HostProgress.Silent, std.sys.Clock.Test } {
+    provide { std.sys.Process.Test,  bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, SessionScriptVad, SessionScriptTranscriber(["Stoop", "pause", "weiter", "scroll", "down"]), FakeDaemonRpcOk, HostModel.Unavailable, HostProgress.Silent, RunLog.Silent, std.sys.Clock.Test } {
         let mgr = JobManager.new(false, "/home/user")
         let s = VoiceSession.new(.No, .Auto, "safe")
         assert s.start()
@@ -607,7 +607,7 @@ test "voice_session_unfinished_sentence_ends_at_eof" {
 }
 
 test "voice_model_task_wait_false_unavailable_honestly" {
-    provide { std.sys.Process.Test,  bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, FakeDaemonRpcOk, HostModel.Unavailable, HostProgress.Silent, std.sys.Clock.Test } {
+    provide { std.sys.Process.Test,  bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, FakeDaemonRpcOk, HostModel.Unavailable, HostProgress.Silent, RunLog.Silent, std.sys.Clock.Test } {
         std.sys.Env.Test.set("GEMINI_API_KEY", "[REDACTED]")
         std.sys.Env.Test.set("BLOODY_STOOP_PROVIDER", "gemini")
         let mgr = JobManager.new(true, "/home/user")
@@ -624,7 +624,7 @@ test "voice_model_task_wait_false_unavailable_honestly" {
 // --- Fix round 5 (DeepSeek re-check) ---
 
 test "voice_session_pump_gap_aborts_before_routing" {
-    provide { std.sys.Process.Test,  bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, SessionScriptVad, SessionSlowTranscriber(["Stoop"]), FakeDaemonRpcOk, HostModel.Unavailable, HostProgress.Silent, std.sys.Clock.Test } {
+    provide { std.sys.Process.Test,  bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, SessionScriptVad, SessionSlowTranscriber(["Stoop"]), FakeDaemonRpcOk, HostModel.Unavailable, HostProgress.Silent, RunLog.Silent, std.sys.Clock.Test } {
         let mgr = JobManager.new(false, "/home/user")
         let s = VoiceSession.new(.No, .Auto, "safe")
         s.gap_abort_ns = 50_000_000u64
@@ -645,7 +645,7 @@ test "voice_session_pump_gap_aborts_before_routing" {
 }
 
 test "voice_session_route_guarded_aged_gap_skips_routing" {
-    provide { std.sys.Process.Test,  bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, SessionScriptVad, SessionScriptTranscriber(["Stoop"]), FakeDaemonRpcOk, HostModel.Unavailable, HostProgress.Silent, std.sys.Clock.Test } {
+    provide { std.sys.Process.Test,  bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, SessionScriptVad, SessionScriptTranscriber(["Stoop"]), FakeDaemonRpcOk, HostModel.Unavailable, HostProgress.Silent, RunLog.Silent, std.sys.Clock.Test } {
         let mgr = JobManager.new(false, "/home/user")
         let s = VoiceSession.new(.No, .Auto, "safe")
         assert s.start()
@@ -671,7 +671,7 @@ test "voice_session_route_guarded_aged_gap_skips_routing" {
 }
 
 test "voice_session_drain_gap_aborts_before_routing" {
-    provide { std.sys.Process.Test,  bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, SessionScriptVad, SessionSlowTranscriber(["Stoop"]), FakeDaemonRpcOk, HostModel.Unavailable, HostProgress.Silent, std.sys.Clock.Test } {
+    provide { std.sys.Process.Test,  bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, SessionScriptVad, SessionSlowTranscriber(["Stoop"]), FakeDaemonRpcOk, HostModel.Unavailable, HostProgress.Silent, RunLog.Silent, std.sys.Clock.Test } {
         let mgr = JobManager.new(false, "/home/user")
         let s = VoiceSession.new(.No, .Auto, "safe")
         s.gap_abort_ns = 50_000_000u64
@@ -742,7 +742,7 @@ test "voice_session_midbatch_fault_counts_remainder" {
 }
 
 test "voice_session_pump_routes_whole_batch_events" {
-    provide { std.sys.Process.Test,  bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, SessionScriptVad, SessionScriptTranscriber(["Stoop", "scroll", "down"]), FakeDaemonRpcOk, HostModel.Unavailable, HostProgress.Silent, std.sys.Clock.Test } {
+    provide { std.sys.Process.Test,  bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, SessionScriptVad, SessionScriptTranscriber(["Stoop", "scroll", "down"]), FakeDaemonRpcOk, HostModel.Unavailable, HostProgress.Silent, RunLog.Silent, std.sys.Clock.Test } {
         let mgr = JobManager.new(false, "/home/user")
         let s = VoiceSession.new(.No, .Auto, "safe")
         assert s.start()
@@ -769,7 +769,7 @@ test "voice_session_pump_routes_whole_batch_events" {
 }
 
 test "voice_model_unavailable_wording_precise" {
-    provide { std.sys.Process.Test,  bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, FakeDaemonRpcOk, HostModel.Unavailable, HostProgress.Silent, std.sys.Clock.Test } {
+    provide { std.sys.Process.Test,  bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, FakeDaemonRpcOk, HostModel.Unavailable, HostProgress.Silent, RunLog.Silent, std.sys.Clock.Test } {
         std.sys.Env.Test.set("GEMINI_API_KEY", "[REDACTED]")
         std.sys.Env.Test.set("BLOODY_STOOP_PROVIDER", "gemini")
         let mgr = JobManager.new(true, "/home/user")
@@ -787,7 +787,7 @@ test "voice_model_unavailable_wording_precise" {
 // --- Fix round 6 (DeepSeek re-check): per-event gap guard ---
 
 test "voice_session_guard_stops_between_events" {
-    provide { std.sys.Process.Test,  bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, SessionScriptVad, SessionScriptTranscriber(["Stoop"]), FakeDaemonRpcOk, HostModel.Unavailable, HostProgress.Silent, std.sys.Clock.Test } {
+    provide { std.sys.Process.Test,  bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, SessionScriptVad, SessionScriptTranscriber(["Stoop"]), FakeDaemonRpcOk, HostModel.Unavailable, HostProgress.Silent, RunLog.Silent, std.sys.Clock.Test } {
         let mgr = JobManager.new(false, "/home/user")
         let s = VoiceSession.new(.No, .Auto, "safe")
         // Tiny gap limit: the pre-first-event check passes (entry is
@@ -807,7 +807,7 @@ test "voice_session_guard_stops_between_events" {
 }
 
 test "voice_session_guard_respects_existing_abort" {
-    provide { std.sys.Process.Test,  bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, SessionScriptVad, SessionScriptTranscriber(["Stoop"]), FakeDaemonRpcOk, HostModel.Unavailable, HostProgress.Silent, std.sys.Clock.Test } {
+    provide { std.sys.Process.Test,  bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, SessionScriptVad, SessionScriptTranscriber(["Stoop"]), FakeDaemonRpcOk, HostModel.Unavailable, HostProgress.Silent, RunLog.Silent, std.sys.Clock.Test } {
         let mgr = JobManager.new(false, "/home/user")
         let s = VoiceSession.new(.No, .Auto, "safe")
         assert s.start()
@@ -823,7 +823,7 @@ test "voice_session_guard_respects_existing_abort" {
 }
 
 test "voice_session_drain_abort_blocks_tail_routing" {
-    provide { std.sys.Process.Test,  bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, SessionScriptVad, SessionSlowTranscriber(["Stoop"]), FakeDaemonRpcOk, HostModel.Unavailable, HostProgress.Silent, std.sys.Clock.Test } {
+    provide { std.sys.Process.Test,  bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, SessionScriptVad, SessionSlowTranscriber(["Stoop"]), FakeDaemonRpcOk, HostModel.Unavailable, HostProgress.Silent, RunLog.Silent, std.sys.Clock.Test } {
         let mgr = JobManager.new(false, "/home/user")
         let s = VoiceSession.new(.No, .Auto, "safe")
         s.gap_abort_ns = 50_000_000u64
@@ -849,7 +849,7 @@ test "voice_session_drain_abort_blocks_tail_routing" {
 }
 
 test "voice_session_micfailed_tail_is_guarded" {
-    provide { std.sys.Process.Test,  bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, SessionScriptVad, SessionScriptTranscriber(["Stoop"]), FakeDaemonRpcOk, HostModel.Unavailable, HostProgress.Silent, std.sys.Clock.Test } {
+    provide { std.sys.Process.Test,  bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, SessionScriptVad, SessionScriptTranscriber(["Stoop"]), FakeDaemonRpcOk, HostModel.Unavailable, HostProgress.Silent, RunLog.Silent, std.sys.Clock.Test } {
         let mgr = JobManager.new(false, "/home/user")
         let s = VoiceSession.new(.No, .Auto, "safe")
         assert s.start()

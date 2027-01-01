@@ -28,7 +28,7 @@ priv fn write_line(text: str) needs { std.sys.Stdio } {
 }
 
 pub fn run_cli_args(args: [str]) -> u8
-    needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, ui.WindowHost, bloody_stoop.HardGuard, bloody_stoop_voice.TranscribeNativeRoot, DaemonRpc, HostModel, HostProgress, std.sys.Clock }
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, ui.WindowHost, bloody_stoop.HardGuard, bloody_stoop_voice.TranscribeNativeRoot, DaemonRpc, HostModel, HostProgress, RunLog, std.sys.Clock }
 {
     let cmd = parse_cli(args) catch {
         CliUsageError { message } => {
@@ -81,6 +81,10 @@ pub fn run_cli_args(args: [str]) -> u8
             let rep = control_providers(cmd.json)
             write_line(rep.text)
             rep.exit_code
+        },
+        .Timings => {
+            write_line(timings_report(read_run_log(), cmd.json))
+            0u8
         },
         .Kill => {
             let mgr = JobManager.new()
@@ -143,7 +147,7 @@ pub fn main() -> u8
     needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process }
 {
     let args = collect_args()
-    provide { bloody_stoop.HardGuard.Strict, std.os.Libc, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Dns.Live, http.DnsLookup, std.sys.Random.Live, std.sys.TlsRoots.Live, std.tasks.PoolTasks, ui.WindowHost, bloody_stoop_voice.TranscribeNativeRoot, DaemonRpc.Live, HostModel.Live, HostProgress.Silent, bloody_stoop_providers.EarlyAction.Defer, bloody_stoop_providers.Transport.Live, bloody_stoop_providers.ModelBackend.Live, bloody_stoop_providers.ModelProvider.Live, HostSocket } {
+    provide { bloody_stoop.HardGuard.Strict, std.os.Libc, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Dns.Live, http.DnsLookup, std.sys.Random.Live, std.sys.TlsRoots.Live, std.tasks.PoolTasks, ui.WindowHost, bloody_stoop_voice.TranscribeNativeRoot, DaemonRpc.Live, HostModel.Live, HostProgress.Silent, RunLog.File, bloody_stoop_providers.EarlyAction.Defer, bloody_stoop_providers.Transport.Live, bloody_stoop_providers.ModelBackend.Live, bloody_stoop_providers.ModelProvider.Live, HostSocket } {
         if !args.is_empty() && args[0u64] == WORKER_FLAG {
             let .Some(kind) = parse_worker(args.view_of()) else { return 1u8 }
             return run_worker(kind)

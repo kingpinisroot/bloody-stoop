@@ -397,6 +397,25 @@ def keys(app, ed, pr):
     assert not (CONFIG / "consent.json").exists()
 
 
+def timing(app, ed, pr):
+    """Every step is timed without a word of it, and the model gets pictures of its own size."""
+    pr.replies = [lambda _: ed.typing("quiet words"), lambda _: ed.typing("quiet words"), "I typed it."]
+    app.submit("type quiet words twice")
+    accept_share()
+    wait_for(lambda: len(pr.requests) == 3 and app.state() == "idle", 40, "three replies")
+    wait_for(lambda: '"end"' in app.cli("timings", "--json"), 5, "the end in the log")
+    log(app.cli("timings"))
+    raw = app.cli("timings", "--json")
+    rows = [json.loads(x) for x in raw.splitlines()]
+    print(raw, flush=True)
+    assert len(rows) == 4 and rows[3]["end"] == "done" and rows[3]["turns"] == 3 and rows[3]["steps"] == 2
+    assert all(r["model_ms"] > 0 and r["looking_ms"] > 0 for r in rows[:3])
+    assert "quiet" not in raw and "127.0.0.1" not in raw and "fake" not in raw
+    assert (ROOT / "home/.local/state/bloody-stoop/runs.jsonl").stat().st_mode & 0o777 == 0o600
+    if os.environ.get("NESTED_SIZE") == "1920x1080":
+        assert rows[0]["picture"] == [1600, 900], rows[0]["picture"]
+
+
 APP_ID = "io.github.kingpinisroot.bloody_stoopd.desktop"
 
 
@@ -483,7 +502,7 @@ log("open")
 picture("open")
 try:
     {"task": task, "deny": deny, "noshare": noshare, "stop": stop, "close": close, "lock": lock,
-     "setup": setup, "keys": keys, "consent": consent, "look": look, "launcher": launcher, "outdated": outdated, "wait": wait, "instant": instant}[NAME](window, editor, provider)
+     "setup": setup, "keys": keys, "timing": timing, "consent": consent, "look": look, "launcher": launcher, "outdated": outdated, "wait": wait, "instant": instant}[NAME](window, editor, provider)
 except BaseException:
     picture("failed")
     raise

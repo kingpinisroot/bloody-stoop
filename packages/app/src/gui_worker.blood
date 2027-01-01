@@ -108,7 +108,7 @@ priv fn job_end_line(job_json: str) -> str {
 }
 
 priv fn run_job_worker() -> u8
-    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, bloody_stoop.HardGuard, DaemonRpc, HostModel, std.sys.Clock }
+    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, bloody_stoop.HardGuard, DaemonRpc, HostModel, RunLog, std.sys.Clock }
 {
     let .Some(raw) = read_request() else { return 1u8 }
     let .Ok(doc) = try std.json.Doc.parse(raw) else { return 1u8 }
@@ -245,7 +245,7 @@ priv fn run_speak_worker() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env,
 }
 
 pub fn run_worker(kind: WorkerKind) -> u8
-    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Process, bloody_stoop.HardGuard, DaemonRpc, HostModel }
+    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Process, bloody_stoop.HardGuard, DaemonRpc, HostModel, RunLog }
 {
     match kind {
         .Watch => run_watch_worker(),

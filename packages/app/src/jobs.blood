@@ -300,7 +300,7 @@ priv fn collect_env_secrets() -> Vec<str> needs { std.sys.Env } {
 
 pub fn JobManager.run_task(mut m: JobManager, req: TaskRequest, scope: bloody_stoop_voice.Scope = .All)
     -> JobResult
-    needs { bloody_stoop.HardGuard, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, DaemonRpc, HostModel, HostProgress, std.sys.Clock }
+    needs { bloody_stoop.HardGuard, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, DaemonRpc, HostModel, RunLog, HostProgress, std.sys.Clock }
 {
     if m.active_id is .Some(aid) {
         return JobResult {

@@ -1,0 +1,60 @@
+namespace bloody_stoop_app
+
+priv fn log_text(path: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text(path) catch { _ => "" }
+}
+
+test "timings_are_private_bounded_and_hold_no_content" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, std.sys.Clock.Test, RunLog.File } {
+        let root = "/tmp/bloody-stoop-runlog-${std.perf.now_ns()}"
+        std.sys.Fs.make_dir_all(root)?
+        defer { let _ = std.sys.Fs.remove_tree(root) catch { std.sys.IoError { .. } => {} } }
+        std.sys.Env.Test.set("XDG_STATE_HOME", root)
+        let file = "$root/bloody-stoop/runs.jsonl"
+
+        let m = RunMeter.new("https://secret.example/v1")
+        std.sys.Clock.sleep(std.time.millis(1500))
+        m.ready()
+        for n in 1u64..=2u64 {
+            m.next_turn()
+            m.saw("same-picture-id", 1600u64, 900u64, 400u64)
+            m.planned("[\"type my secret text\"]")
+            m.t.model_ms = 700u64 * n
+            m.t.done = 2u64
+        }
+        m.finish("a free text state")
+        let text = log_text(file)
+        let lines = text.trim().split("\n")
+        assert lines.len() == 3u64
+        for line in lines { assert (try std.json.Doc.parse(line)) is .Ok(_) }
+        assert lines[0u64].contains("\"turn\":1") && lines[0u64].contains("\"model_ms\":700,") && lines[0u64].contains("\"same_picture\":false") && lines[0u64].contains("\"same_steps\":false")
+        assert lines[1u64].contains("\"turn\":2") && lines[1u64].contains("\"same_picture\":true") && lines[1u64].contains("\"same_steps\":true")
+        assert lines[2u64].contains("\"end\":\"other\"") && lines[2u64].contains("\"steps\":4") && lines[2u64].contains("\"setup_ms\":1500")
+        for word in ["secret", "same-picture", "free text", "type my"] { assert !text.contains(word) }
+        assert (std.sys.Fs.stat(file)?.mode & 511u16) == 384u16
+
+        let report = timings_report(read_run_log(), false)
+        assert report.contains("other after 1.5 s, 4 inputs, 1.5 s until the screen was shared")
+        assert report.contains("model 2.1 s") && report.contains("1 of 2 turns repeated")
+        assert timings_report(read_run_log(), true) == text.trim()
+        assert timings_report("", false) == "No task has been timed yet."
+
+        // Full: the old file moves aside once, nothing grows without end.
+        let filler = ""
+        for _ in 0u64..3000u64 { filler.push("{\"filler\":\"0123456789012345678901234567890123456789012345678901234567890123456789012345678901\"}\n") }
+        RunLog.write(filler)
+        RunLog.write("{\"fresh\":1}")
+        assert log_text(file).trim() == "{\"fresh\":1}"
+        assert log_text("$root/bloody-stoop/runs.1.jsonl").contains("filler")
+
+        // Turned off, or a place that is no private file: silence, and no damage.
+        std.sys.Env.Test.set("BLOODY_STOOP_TIMINGS", "0")
+        RunLog.write("{\"off\":1}")
+        std.sys.Env.Test.unset("BLOODY_STOOP_TIMINGS")
+        assert log_text(file).trim() == "{\"fresh\":1}"
+        std.sys.Fs.remove(file)?
+        std.sys.Fs.create_dir_mode(file, 448u32)?
+        RunLog.write("{\"lost\":1}")
+        assert !std.sys.Fs.exists("$root/bloody-stoop/runs.2.jsonl")?
+    }
+}
