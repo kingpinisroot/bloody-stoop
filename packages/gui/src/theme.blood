@@ -3,10 +3,10 @@ namespace bloody_stoop_gui
 // Blood-red palette matching site/style.css:21-34 (authoritative for bloody-stoop GUI).
 // ui.Color stores linear RGBA; construct via Color.from_rgb/srgb and blend via mix_srgb/over_srgb.
 
-pub fn color_base() -> ui.Color { ui.Color.from_rgb(0x170c10u32, 1.0) }
-pub fn color_surface() -> ui.Color { ui.Color.from_rgb(0x231318u32, 1.0) }
-pub fn color_raised() -> ui.Color { ui.Color.from_rgb(0x341c24u32, 1.0) }
-pub fn color_hover() -> ui.Color { ui.Color.from_rgb(0x462530u32, 1.0) }
+pub fn color_base() -> ui.Color { ui.Color.from_rgb(0x14070au32, 1.0) }
+pub fn color_surface() -> ui.Color { ui.Color.from_rgb(0x260c12u32, 1.0) }
+pub fn color_raised() -> ui.Color { ui.Color.from_rgb(0x3b121cu32, 1.0) }
+pub fn color_hover() -> ui.Color { ui.Color.from_rgb(0x551a28u32, 1.0) }
 pub fn color_text() -> ui.Color { ui.Color.from_rgb(0xf6eaedu32, 1.0) }
 pub fn color_muted() -> ui.Color { ui.Color.from_rgb(0xbca0a8u32, 1.0) }
 pub fn color_accent() -> ui.Color { ui.Color.from_rgb(0xff667au32, 1.0) }
@@ -15,6 +15,9 @@ pub fn color_danger() -> ui.Color { ui.Color.from_rgb(0xc91f2au32, 1.0) }
 pub fn color_danger_hover() -> ui.Color { ui.Color.from_rgb(0xb52b31u32, 1.0) }
 pub fn color_danger_text() -> ui.Color { ui.Color.from_rgb(0xff9a9cu32, 1.0) }
 pub fn color_green() -> ui.Color { ui.Color.from_rgb(0x7fd8a8u32, 1.0) }
+// Dried blood: the edge that everything runs from.
+pub fn color_blood() -> ui.Color { ui.Color.from_rgb(0x7a0c17u32, 1.0) }
+pub fn color_blood_deep() -> ui.Color { ui.Color.from_rgb(0xa5141fu32, 1.0) }
 pub fn color_white() -> ui.Color { ui.Color.from_rgb(0xffffffu32, 1.0) }
 
 priv fn relative_luminance(c: ui.Color) -> f32 {
@@ -148,7 +151,8 @@ priv fn input_style(raised: bool, enabled: bool) -> ui.Style {
         bg: .Some(if raised { color_raised() } else { color_surface() }),
         border: .Some(color_hover()),
         border_w: 1.0,
-        color: .Some(if enabled { color_text() } else { color_muted().with_alpha(0.45) }),
+        // Without a colour of its own an empty field shows its hint muted, unlike typed text.
+        color: if enabled { .None } else { .Some(color_muted().with_alpha(0.45)) },
         caret_ink: .Some(color_accent()),
         radius: if raised { 9.0 } else { 12.0 },
         pad: if raised { ui.Insets.xy(12.0, 8.0) } else { ui.Insets.xy(14.0, 10.0) },
@@ -173,6 +177,8 @@ priv fn kill_button_style(down: bool, unlockable: bool) -> ui.Style {
     let fg = if !down { color_white() } else if unlockable { color_text() } else { color_muted() }
     ui.Style {
         bg: .Some(normal),
+        // Wet shine from above.
+        gradient: if down { .None } else { .Some(ui.Gradient { from: color_danger(), to: color_blood_deep(), vertical: true }) },
         hover_bg: .Some(hover),
         pressed_bg: .Some(hover),
         color: .Some(fg),

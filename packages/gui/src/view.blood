@@ -45,18 +45,21 @@ priv fn draw_header(s: AppState, mut v: ui.View<Msg>) {
     let voice_st = v.style(tab_pill_style(s.tab == .Voice))
     let prov_st = v.style(tab_pill_style(s.tab == .Providers))
 
-    v.row("header", ui.Box {
-        w: .Fill,
-        h: .Hug,
-        gap: 4.0,
-        align: .Center,
-        pad: ui.Insets { left: 20.0, top: 10.0, right: 16.0, bottom: 4.0 },
-    }) { mut v =>
-        v.text("app-title", "bloody-stoop", title_st)
-        v.spacer("hdr-gap", .Fill, .Fixed { pt: 1.0 })
-        v.button_box("tab-control", "Control", .Hug, .Hug, ctrl_st, .SwitchTab { tab: .Control })
-        v.button_box("tab-voice", "Voice", .Hug, .Hug, voice_st, .SwitchTab { tab: .Voice })
-        v.button_box("tab-providers", "Providers", .Hug, .Hug, prov_st, .SwitchTab { tab: .Providers })
+    v.stack("header", ui.Box { w: .Fill, h: .Fixed { pt: 44.0 } }) { mut v =>
+        v.canvas("top-blood", ui.Size { w: 400.0, h: 44.0 }) { mut ctx, t => paint_top_blood(mut ctx, t) }
+        v.row("header-row", ui.Box {
+            w: .Fill,
+            h: .Hug,
+            gap: 4.0,
+            align: .Center,
+            pad: ui.Insets { left: 20.0, top: 10.0, right: 16.0, bottom: 4.0 },
+        }) { mut v =>
+            v.text("app-title", "bloody-stoop", title_st)
+            v.spacer("hdr-gap", .Fill, .Fixed { pt: 1.0 })
+            v.button_box("tab-control", "Control", .Hug, .Hug, ctrl_st, .SwitchTab { tab: .Control })
+            v.button_box("tab-voice", "Voice", .Hug, .Hug, voice_st, .SwitchTab { tab: .Voice })
+            v.button_box("tab-providers", "Providers", .Hug, .Hug, prov_st, .SwitchTab { tab: .Providers })
+        }
     }
 }
 
@@ -573,9 +576,14 @@ priv fn draw_kill_footer(s: AppState, mut v: ui.View<Msg>) {
     v.col("kill-footer", ui.Box {
         w: .Fill,
         h: .Hug,
-        pad: ui.Insets { left: 20.0, top: 10.0, right: 20.0, bottom: 16.0 },
+        pad: ui.Insets { left: 20.0, top: 10.0, right: 20.0, bottom: 2.0 },
     }) { mut v =>
         v.button_box("kill-switch", label, .Fill, .Hug, kill_st, move msg)
+        if down {
+            v.spacer("stop-dry", .Fixed { pt: 1.0 }, .Fixed { pt: 14.0 })
+        } else {
+            v.canvas("stop-blood", ui.Size { w: 360.0, h: 14.0 }) { mut ctx, t => paint_stop_blood(mut ctx, t) }
+        }
     }
 }
 

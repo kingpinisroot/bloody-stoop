@@ -1,0 +1,75 @@
+namespace bloody_stoop_gui
+
+// Blood that runs out of an edge. Only strokes, so it costs a canvas no triangles.
+
+@derive(Copy)
+pub struct Drip {
+    x: f32,
+    len: f32,
+    w: f32,
+}
+
+priv const ORB_DRIPS: [Drip; 4] = [
+    Drip { x: -25.0, len: 12.0, w: 4.6 },
+    Drip { x: -9.0, len: 21.0, w: 6.0 },
+    Drip { x: 10.0, len: 9.0, w: 4.0 },
+    Drip { x: 24.0, len: 16.0, w: 5.2 },
+]
+// Between the title and the tabs and at the sides, never behind words.
+priv const TOP_DRIPS: [Drip; 11] = [
+    Drip { x: 6.0, len: 30.0, w: 5.0 },
+    Drip { x: 14.0, len: 11.0, w: 3.6 },
+    Drip { x: 34.0, len: 5.0, w: 4.0 },
+    Drip { x: 71.0, len: 4.0, w: 3.4 },
+    Drip { x: 118.0, len: 14.0, w: 4.2 },
+    Drip { x: 133.0, len: 33.0, w: 5.6 },
+    Drip { x: 146.0, len: 20.0, w: 4.4 },
+    Drip { x: 206.0, len: 4.0, w: 3.6 },
+    Drip { x: 286.0, len: 4.0, w: 3.4 },
+    Drip { x: 383.0, len: 5.0, w: 3.8 },
+    Drip { x: 394.0, len: 26.0, w: 5.0 },
+]
+priv const STOP_DRIPS: [Drip; 6] = [
+    Drip { x: 24.0, len: 9.0, w: 4.4 },
+    Drip { x: 37.0, len: 4.0, w: 3.4 },
+    Drip { x: 118.0, len: 6.0, w: 3.8 },
+    Drip { x: 241.0, len: 10.0, w: 4.6 },
+    Drip { x: 254.0, len: 5.0, w: 3.6 },
+    Drip { x: 331.0, len: 8.0, w: 4.2 },
+]
+
+priv fn run_line(mut c: ui.canvas.Ctx, x: f32, from: f32, to: f32, w: f32, ink: ui.Color) {
+    c.line(pt(x, from), pt(x, to), ui.canvas.StrokeStyle { width: w, ink: ink, caps: ui.CAP_ROUND })
+}
+
+// A wide foot at the edge, a thin neck, a heavy drop with a gleam.
+priv fn draw_drip(mut c: ui.canvas.Ctx, x: f32, y: f32, d: Drip, edge: ui.Color, tip: ui.Color) {
+    let r = d.w * 0.5
+    let end = y + d.len - r
+    run_line(mut c, x, y - 1.0, y + 0.5, d.w * 1.9, edge)
+    run_line(mut c, x, y, end, d.w * 0.62, ui.Color.mix_srgb(edge, tip, 0.5))
+    run_line(mut c, x, end - r * 0.5, end, d.w, tip)
+    run_line(mut c, x - r * 0.35, end - r * 0.3, end, d.w * 0.2, color_white().with_alpha(0.5))
+}
+
+// How far down the orb's edge is at this distance from its middle.
+priv fn orb_edge(dx: f32) -> f32 { std.f32.sqrt(std.f32.max(ORB_RADIUS * ORB_RADIUS - dx * dx, 0.0)) }
+
+pub fn paint_orb_drips(o: OrbState, mut c: ui.canvas.Ctx, cx: f32, cy: f32) {
+    let edge = ui.Color.mix_srgb(o.light, o.dark, 0.82)
+    let tip = ui.Color.mix_srgb(o.light, o.dark, 0.45)
+    for d in ORB_DRIPS { draw_drip(mut c, cx + d.x, cy + orb_edge(d.x) - 2.0, d, edge, tip) }
+}
+
+// Blood along the top of the window, thicker where it runs.
+pub fn paint_top_blood(mut c: ui.canvas.Ctx, _t: ui.Time) {
+    let b = c.bounds
+    c.line(pt(b.x, b.y), pt(b.x + b.w, b.y), ui.canvas.StrokeStyle { width: 9.0, ink: color_blood(), caps: 0u32 })
+    for d in TOP_DRIPS { draw_drip(mut c, b.x + d.x, b.y + 4.0, d, color_blood(), color_danger()) }
+}
+
+// Runs from the lower edge of the stop button. It stops bleeding once everything is locked.
+pub fn paint_stop_blood(mut c: ui.canvas.Ctx, _t: ui.Time) {
+    let b = c.bounds
+    for d in STOP_DRIPS { draw_drip(mut c, b.x + d.x, b.y, d, color_blood_deep(), color_danger()) }
+}

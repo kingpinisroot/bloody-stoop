@@ -200,3 +200,22 @@ test "g5_v1_orb_zero_dropped_primitives_all_moods" {
         assert front.tri_len() >= 56u64
     }
 }
+
+test "blood_drips_fit_their_canvas_and_never_move" {
+    let orb = ui.Rect.new(0.0, 0.0, 360.0, 136.0)
+    let moods: [Mood; 9] = [.Offline, .Idle, .Listening, .Thinking, .Acting, .Asking, .Paused, .Speaking, .Locked]
+    for m in moods {
+        let c = ui.canvas.Ctx.new(orb, 0u64)
+        let o = OrbState.new(m)
+        o.time = 1.7
+        paint_orb_back(o, mut c, ui.Time { ns: 9_000_000_000u64 })
+        assert c.dropped() == 0u64
+    }
+    for d in ORB_DRIPS { assert 68.0 - ORB_LIFT + orb_edge(d.x) - 2.0 + d.len <= 134.0 }
+    for d in TOP_DRIPS { assert d.len + 4.0 <= 42.0 && d.x > 0.0 && d.x < 400.0 }
+    for d in STOP_DRIPS { assert d.len <= 12.0 && d.x < 360.0 }
+    let c = ui.canvas.Ctx.new(ui.Rect.new(0.0, 0.0, 400.0, 44.0), 0u64)
+    paint_top_blood(mut c, ui.Time { ns: 0u64 })
+    paint_stop_blood(mut c, ui.Time { ns: 0u64 })
+    assert c.dropped() == 0u64 && c.len() > 0u64 && c.tri_len() == 0u64
+}
