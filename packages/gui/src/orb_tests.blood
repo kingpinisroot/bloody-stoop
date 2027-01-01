@@ -65,11 +65,13 @@ test "orb_mood_gradients_and_icons_table" {
 }
 
 test "orb_still_while_acting_is_invariant" {
-    provide { bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, ModelBackend.Stub, VoiceBackend.Stub, ConfigStore.Fs } {
+    provide { bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, ModelBackend.Stub, ConfigStore.Fs } {
         let s = AppState {}
         let cmds = ui.Cmds.new<Msg>()
-        on(mut s, .BackendReady { ready: true }, mut cmds)
-        on(mut s, .AgentStarted, mut cmds)
+        s.service = .Idle
+        s.run_active = true
+        s.phase = .Acting
+        on(mut s, .Tick { now_ns: 1u64 }, mut cmds)
 
         assert s.mood() == .Acting
         assert s.orb.still
@@ -97,41 +99,39 @@ test "orb_still_while_acting_is_invariant" {
 }
 
 test "orb_idle_zero_frames_and_moving_schedules_ticks" {
-    provide { bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, ModelBackend.Stub, VoiceBackend.Stub, ConfigStore.Fs } {
+    provide { bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, ModelBackend.Stub, ConfigStore.Fs } {
         let s = AppState {}
         let cmds = ui.Cmds.new<Msg>()
-        on(mut s, .BackendReady { ready: true }, mut cmds)
+        s.service = .Idle
+        on(mut s, .Tick { now_ns: 1u64 }, mut cmds)
         assert s.mood() == .Idle
+        // The colour fades over from offline, then no frame is scheduled any more.
+        for _i in 1u64..200u64 {
+            let c = ui.Cmds.new<Msg>()
+            on(mut s, .OrbFrame { gen: s.orb_tick_gen }, mut c)
+        }
         assert s.orb.is_settled()
         assert !s.orb.is_moving()
-        assert cmds.is_empty()
+        let cmds_i = ui.Cmds.new<Msg>()
+        on(mut s, .Tick { now_ns: 2u64 }, mut cmds_i)
+        assert cmds_i.is_empty()
 
-        // Paused and Locked settled also schedule zero ticks
-        on(mut s, .AgentPending, mut cmds)
-        on(mut s, .Pause { paused: true }, mut cmds)
-        s.orb.snap_settled()
-        s.orb_tick_scheduled = false
-        let cmds_p = ui.Cmds.new<Msg>()
-        on(mut s, .Tick { now_ns: 16_000_000u64 }, mut cmds_p)
-        assert cmds_p.is_empty()
-
-        // Back to Idle, then Listening -> schedules OrbFrame tick!
-        on(mut s, .AgentFinished, mut cmds)
-        s.orb.snap_settled()
-        s.orb_tick_scheduled = false
+        // Speaking schedules one frame at a time, not one per message.
+        s.speaking = true
         let cmds_l = ui.Cmds.new<Msg>()
-        on(mut s, .ListeningChanged { listening: true }, mut cmds_l)
-        assert s.mood() == .Listening
+        on(mut s, .Tick { now_ns: 2u64 }, mut cmds_l)
+        assert s.mood() == .Speaking
         assert s.orb.is_moving()
         assert !cmds_l.is_empty()
+        let cmds_n = ui.Cmds.new<Msg>()
+        on(mut s, .Tick { now_ns: 3u64 }, mut cmds_n)
+        assert cmds_n.is_empty()
 
-        // Loudness settles back to 0 when listening stops and ticks run
-        on(mut s, .Loudness { level: 0.8 }, mut cmds_l)
-        on(mut s, .ListeningChanged { listening: false }, mut cmds_l)
-        on(mut s, .Loudness { level: 0.0 }, mut cmds_l)
-        for step in 1u64..80u64 {
+        // Back to idle the frames run out by themselves.
+        s.speaking = false
+        for _i in 1u64..200u64 {
             let c = ui.Cmds.new<Msg>()
-            on(mut s, .Tick { now_ns: step * 25_000_000u64 }, mut c)
+            on(mut s, .OrbFrame { gen: s.orb_tick_gen }, mut c)
         }
         assert s.orb.is_settled()
         assert !s.orb.is_moving()
@@ -153,12 +153,14 @@ test "blood_red_palette_wcag_contrast_pairs" {
     assert contrast_ratio(color_white(), color_danger()) >= 4.5
 }
 
-test "g5_12_still_acting_orb_ignores_loudness" {
-    provide { bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, ModelBackend.Stub, VoiceBackend.Stub, ConfigStore.Fs } {
+test "g5_12_still_acting_orb_ignores_loudness_and_time" {
+    provide { bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, ModelBackend.Stub, ConfigStore.Fs } {
         let s = AppState {}
         let cmds = ui.Cmds.new<Msg>()
-        on(mut s, .BackendReady { ready: true }, mut cmds)
-        on(mut s, .AgentStarted, mut cmds)
+        s.service = .Idle
+        s.run_active = true
+        s.phase = .Acting
+        on(mut s, .Tick { now_ns: 1u64 }, mut cmds)
         assert s.mood() == .Acting
         assert s.orb.still
 
@@ -168,16 +170,14 @@ test "g5_12_still_acting_orb_ignores_loudness" {
         let f1 = ui.canvas.Ctx.new(bounds, 0u64)
         paint_orb_front(s.orb, mut f1, ui.Time { ns: 0u64 })
 
-        let lv_before = s.orb.level
-        let loud_before = s.orb.loudness
-        on(mut s, .Loudness { level: 0.9 }, mut cmds)
-        assert s.orb.level == lv_before
-        assert s.orb.loudness == loud_before
+        s.orb.loudness = 0.9
+        s.orb.tick(0.1)
+        assert s.orb.level == 0.0
 
         let c2 = ui.canvas.Ctx.new(bounds, 0u64)
-        paint_orb_back(s.orb, mut c2, ui.Time { ns: 0u64 })
+        paint_orb_back(s.orb, mut c2, ui.Time { ns: 700_000_000u64 })
         let f2 = ui.canvas.Ctx.new(bounds, 0u64)
-        paint_orb_front(s.orb, mut f2, ui.Time { ns: 0u64 })
+        paint_orb_front(s.orb, mut f2, ui.Time { ns: 700_000_000u64 })
         assert c1.tri_len() == c2.tri_len() && c1.len() == c2.len()
         assert f1.tri_len() == f2.tri_len() && f1.len() == f2.len()
     }
@@ -188,7 +188,8 @@ test "g5_v1_orb_zero_dropped_primitives_all_moods" {
     let bounds = ui.Rect.new(0.0, 0.0, 360.0, 136.0)
     for i in 0u64..9u64 {
         let o = OrbState.new(moods[i])
-        o.set_loudness(0.75)
+        o.loudness = 0.75
+        o.level = 0.75
         let back = ui.canvas.Ctx.new(bounds, 0u64)
         paint_orb_back(o, mut back, ui.Time { ns: 0u64 })
         assert back.dropped() == 0u64

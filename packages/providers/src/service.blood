@@ -26,7 +26,11 @@ priv fn start_at(path: str, chat: Chat, task: str, home: str, full: bool) -> Run
     errdefer close(move run)
     let grid = std.json.encode(picture(chat.profile).grid)
     let access = if full { "full" } else { "safe" }
-    let _ = exchange(mut run,"loop_init",",\"task\":${quote(task)},\"home\":${quote(home)},\"access\":\"$access\",\"grid\":$grid")?
+    let previous = match chat.previous {
+        .Some(p) => ",\"previous\":{\"task\":${quote(p.task)},\"outcome\":${quote(p.outcome)}}",
+        .None => "",
+    }
+    let _ = exchange(mut run,"loop_init",",\"task\":${quote(task)},\"home\":${quote(home)},\"access\":\"$access\",\"grid\":$grid$previous")?
     move run
 }
 

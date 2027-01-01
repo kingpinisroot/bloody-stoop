@@ -1,0 +1,264 @@
+namespace bloody_stoop_app
+
+// The pipe between the window and its workers, both ends.
+
+test "gui_worker_arguments_are_exact" {
+    let ok: Vec<str> = ["--gui-worker", "unlock", "7"]
+    assert parse_worker(ok.view_of()) == .Some(.Unlock(7u64))
+    let kinds: Vec<WorkerKind> = [.Watch, .Job, .Kill, .Cancel, .Unlock(3u64), .Speak, .Hush]
+    for k in kinds {
+        let args = worker_args(k)
+        assert parse_worker(args.view_of()) == .Some(k)
+    }
+    let bad: Vec<str> = ["--gui-worker unlock", "--gui-worker unlock x", "--gui-worker unlock -1", "--gui-worker unlock 1 2", "--gui-worker job now", "--gui-worker", "--gui-worker reset", "watch"]
+    for line in bad {
+        let args = line.split(" ")
+        assert parse_worker(args.view_of()) is .None
+    }
+}
+
+test "gui_watch_reports_only_known_daemon_states" {
+    assert watch_line(.None).contains("unavailable")
+    assert watch_line(.Some("broken")).contains("unavailable")
+    assert watch_line(.Some(r#"{"state":"ready"}"#)).contains("unavailable")
+
+    let locked = watch_line(.Some(r#"{"state":"killed","killed_by":"hot\"key","kill_generation":4,"version":"0.1.0"}"#))
+    assert host_event(.Watch, locked) == .Some(.Service { state: .Killed, killed_by: "hot\"key", generation: .Some(4u64) })
+    // An exhausted lock has no generation that could be lifted.
+    let spent = watch_line(.Some(r#"{"state":"killed","killed_by":"cli","kill_generation":null}"#))
+    assert host_event(.Watch, spent) == .Some(.Service { state: .Killed, killed_by: "cli", generation: .None })
+    let idle = watch_line(.Some(r#"{"state":"idle","kill_generation":0,"version":"0.2.0"}"#))
+    assert host_event(.Watch, idle) == .Some(.Service { state: .Idle, killed_by: "", generation: .Some(0u64) })
+    // The service of an older package takes no task, but its lock still shows.
+    let old = watch_line(.Some(r#"{"state":"idle","kill_generation":0,"version":"0.1.0"}"#))
+    assert host_event(.Watch, old) == .Some(.Service { state: .Outdated, killed_by: "", generation: .None })
+}
+
+test "gui_job_result_reaches_the_window_unchanged" {
+    let done = job_end_line(r#"{"state":"done","outcome":{"done":true,"text":"Done."}}"#)
+    assert host_event(.Job, done) == .Some(.Ended { state: "done", text: "Done.", consent: .None })
+    let unsure = job_end_line(r#"{"state":"stopped","error":"Unconfirmed. Some actions may have run."}"#)
+    assert host_event(.Job, unsure) == .Some(.Ended { state: "stopped", text: "Unconfirmed. Some actions may have run.", consent: .None })
+    let ask = job_end_line(r#"{"state":"error","error":"x","consent_required":{"provider":"gemini","host":"one.example"}}"#)
+    assert host_event(.Job, ask) == .Some(.Ended {
+        state: "error",
+        text: "x",
+        consent: .Some(bloody_stoop_gui.Recipient { provider: "gemini", host: "one.example" }),
+    })
+    // Nothing readable is a failure, never a success.
+    assert job_end_line("").contains("\"state\":\"error\"")
+    assert job_end_line("{}").contains("\"state\":\"error\"")
+}
+
+test "gui_events_fit_their_worker_or_are_dropped" {
+    assert host_event(.Job, r#"{"ev":"phase","id":"acting"}"#) == .Some(.Phase { phase: .Acting })
+    assert host_event(.Job, r#"{"ev":"phase","id":"dancing"}"#) is .None
+    assert host_event(.Watch, r#"{"ev":"result","ok":true}"#) is .None
+    assert host_event(.Job, r#"{"ev":"result","ok":true}"#) is .None
+    assert host_event(.Kill, r#"{"ev":"end","state":"done"}"#) is .None
+    assert host_event(.Kill, r#"{"ev":"result","ok":true}"#) == .Some(.KillDone { confirmed: true })
+    // Only a literal true confirms.
+    assert host_event(.Kill, r#"{"ev":"result","ok":"true"}"#) == .Some(.KillDone { confirmed: false })
+    assert host_event(.Unlock(1u64), r#"{"ev":"result"}"#) == .Some(.UnlockDone { confirmed: false })
+    assert host_event(.Kill, "true") is .None
+}
+
+test "gui_a_lost_worker_is_never_a_success" {
+    assert lost_event(.Kill) == .Some(.KillDone { confirmed: false })
+    assert lost_event(.Cancel) == .Some(.CancelDone { confirmed: false })
+    assert lost_event(.Unlock(2u64)) == .Some(.UnlockDone { confirmed: false })
+    assert lost_event(.Watch) == .Some(.Service { state: .Offline, killed_by: "", generation: .None })
+    match lost_event(.Job) {
+        .Some(.Ended { state, text, .. }) => {
+            assert state == "error"
+            assert text.contains("may have acted")
+        },
+        _ => assert false,
+    }
+}
+
+test "gui_task_survives_the_trip_to_the_worker" {
+    let line = task_line(bloody_stoop_gui.TaskStart {
+        task: "say \"hi\"\n\\ü🐧",
+        full: true,
+        window_only: true,
+        consent: .Some(bloody_stoop_gui.Recipient { provider: "gemini", host: "one.example" }),
+        previous_task: "a",
+        previous_outcome: "b",
+    })
+    assert !line.contains("\n")
+    let doc = std.json.Doc.parse(line)?
+    let req = job_request(doc.root())
+    assert req.task == "say \"hi\"\n\\ü🐧"
+    assert req.access == "full" && !req.turbo && req.window
+    assert req.previous_task == "a" && req.previous_outcome == "b"
+
+    let plain = std.json.Doc.parse(task_line(bloody_stoop_gui.TaskStart { task: "go" }))?
+    let safe = job_request(plain.root())
+    assert safe.access == "safe" && !safe.window && safe.monitor is .None
+    assert plain.root().get("consent") is .None
+}
+
+test "gui_lines_split_over_reads_stay_whole" {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("one\ntw")
+    assert take_lines(mut buf) == ["one"]
+    assert take_lines(mut buf).is_empty()
+    buf.push_str("o\nthree\n")
+    assert take_lines(mut buf) == ["two", "three"]
+    assert buf.is_empty()
+}
+
+test "gui_local_text_hides_controls_directions_and_secrets" {
+    let secrets: Vec<str> = ["topsecretvalue"]
+    let raw = std.bytes.Bytes.new()
+    raw.push_str("a")
+    let _ = raw.push_scalar(0x202Eu32)
+    let _ = raw.push_scalar(0x200Bu32)
+    raw.push_byte(27u8)
+    raw.push_str("b\nkey topsecretvalue ü🐧")
+    let text = local_text(raw.to_str()?, secrets.view_of())
+    assert text.starts_with("ab key ")
+    assert text.ends_with("ü🐧")
+    assert !text.contains("topsecretvalue")
+    assert local_text("x".repeat(5000u64), secrets.view_of()).len() < 2_100u64
+}
+
+priv layer HostProgress.GoneAtLook: HostProgress {
+    fn phase(p: TaskPhase) -> bool { p != .Looking }
+    fn step(_label: str, _result: str) {}
+    fn said(_text: str) {}
+}
+
+priv layer HostProgress.GoneAtAct: HostProgress {
+    fn phase(p: TaskPhase) -> bool { p != .Acting }
+    fn step(_label: str, _result: str) {}
+    fn said(_text: str) {}
+}
+
+test "gui_a_closed_window_stops_before_capture_and_before_input" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, FakeDaemonRpcOk, FakeHostModel, HostProgress.GoneAtLook, std.sys.Clock.Test } {
+        std.sys.Env.Test.set("XDG_RUNTIME_DIR", "/run/user/1000")
+        let mgr = JobManager.new(true, "/home/user")
+        let conn = DaemonConn.new()
+        let model = ModelConn.new()
+        model.script = 1u64
+        let out = run_host_model_task(mut mgr, mut conn, mut model, "Press a", false, "", false)
+        assert out.state != "done"
+        assert out.text == OBSERVER_GONE
+        assert conn.screenshot_calls == 0u64
+        assert model.submit_calls == 0u64
+        host_consume_model(move model)
+        DaemonRpc.close(move conn)
+    }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, FakeDaemonRpcOk, FakeHostModel, HostProgress.GoneAtAct, std.sys.Clock.Test } {
+        std.sys.Env.Test.set("XDG_RUNTIME_DIR", "/run/user/1000")
+        let mgr = JobManager.new(true, "/home/user")
+        let conn = DaemonConn.new()
+        let model = ModelConn.new()
+        model.script = 1u64
+        let out = run_host_model_task(mut mgr, mut conn, mut model, "Press a", false, "", false)
+        assert out.state != "done"
+        assert out.steps_done == 0u64
+        host_consume_model(move model)
+        DaemonRpc.close(move conn)
+    }
+}
+
+// The window closes while a step only waits: the step after it must not run.
+priv layer HostProgress.GoneWhileWaiting(asked: std.sync.Atomic<u64>): HostProgress {
+    fn phase(p: TaskPhase) -> bool {
+        if p != .Acting { return true }
+        asked.fetch_add(1, .AcqRel) == 0
+    }
+    fn step(_label: str, _result: str) {}
+    fn said(_text: str) {}
+}
+
+test "gui_a_window_closed_during_a_wait_gets_no_further_input" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, FakeDaemonRpcOk, FakeHostModel, HostProgress.GoneWhileWaiting(std.sync.Atomic.new(0u64)) } {
+        std.sys.Env.Test.set("XDG_RUNTIME_DIR", "/run/user/1000")
+        let mgr = JobManager.new(true, "/home/user")
+        let conn = DaemonConn.new()
+        let model = ModelConn.new()
+        model.script = 16u64
+        let out = run_host_model_task(mut mgr, mut conn, mut model, "Wait, then press a", false, "", false)
+        assert out.state == "stopped" && out.text == OBSERVER_GONE
+        assert conn.next_id == 2
+        host_consume_model(move model)
+        DaemonRpc.close(move conn)
+    }
+}
+
+test "gui_consent_covers_only_the_agreed_provider_and_host" {
+    provide { bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.os.Libc, FakeDaemonRpcOk, FakeHostModel, HostProgress.Silent, std.sys.Clock.Test } {
+        std.sys.Env.Test.set("XDG_RUNTIME_DIR", "/run/user/1000")
+        std.sys.Env.Test.set("BLOODY_STOOP_PROVIDER", "custom")
+        std.sys.Env.Test.set("BLOODY_STOOP_CUSTOM_URL", "https://one.example/v1")
+        std.sys.Env.Test.set("BLOODY_STOOP_CUSTOM_MODEL", "m")
+        let first = JobManager.new(false, "/home/user")
+        let ask = first.run_task(TaskRequest { task: "Press a", wait: true }, .Scroll)
+        assert ask.json.contains("\"host\":\"one.example\"")
+
+        let wrong: Vec<(str, str)> = [("custom", "two.example"), ("gemini", "one.example"), ("custom", ""), ("", "")]
+        for w in wrong {
+            let mgr = JobManager.new(false, "/home/user")
+            mgr.consent_for = .Some((w.0.clone(), w.1.clone()))
+            let res = mgr.run_task(TaskRequest { task: "Press a", wait: true }, .Scroll)
+            assert res.is_error
+            assert res.json.contains("consent_required")
+        }
+        let mgr = JobManager.new(false, "/home/user")
+        mgr.consent_for = .Some(("custom", "one.example"))
+        let res = mgr.run_task(TaskRequest { task: "Press a", wait: true }, .Scroll)
+        assert !res.json.contains("consent_required")
+    }
+}
+
+priv layer FakeDaemonRpcNotShared: DaemonRpc needs { std.sys.Fs } {
+    fn connect(mut _c: DaemonConn, _path: str) -> Result<(), HostRpcError> { .Ok(()) }
+    fn call(mut c: DaemonConn, _method: str, params_json: str) -> Result<str, HostRpcError> {
+        c.call_calls += 1u64
+        let code = if params_json.contains("window") { -32003i64 } else if params_json.contains("\"input\":false") { -32004i64 } else { -32000i64 }
+        .Err(.Denied(code, "secret window title"))
+    }
+    fn close(move c: DaemonConn) {
+        let DaemonConn { fd, .. } = move c
+        if move fd is .Some(f) { std.sys.Fs.close_quiet(move f) }
+    }
+}
+
+test "gui_a_declined_gnome_dialog_says_what_to_do" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, FakeDaemonRpcNotShared } {
+        std.sys.Env.Test.set("XDG_RUNTIME_DIR", "/run/user/1000")
+        let conn = DaemonConn.new()
+        match host_ensure_session(mut conn, true, true, "", true) {
+            .Err(text) => {
+                assert text.contains("Allow Remote Interaction")
+                assert text.contains("No input was sent")
+                assert !text.contains("secret")
+            },
+            .Ok(_) => assert false,
+        }
+        assert host_ensure_session(mut conn, true, true, "", false) == .Err(SESSION_UNCONFIRMED)
+        assert conn.call_calls == 2u64
+        DaemonRpc.close(move conn)
+    }
+}
+
+test "gui_a_missing_screen_stream_is_not_blamed_on_the_dialog" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, FakeDaemonRpcNotShared } {
+        std.sys.Env.Test.set("XDG_RUNTIME_DIR", "/run/user/1000")
+        let conn = DaemonConn.new()
+        match host_ensure_session(mut conn, true, false, "", false) {
+            .Err(text) => {
+                assert text.contains("screen sharing service")
+                assert text.contains("No input was sent")
+                assert text.contains("log out")
+                assert !text.contains("Allow Remote Interaction") && !text.contains("secret")
+            },
+            .Ok(_) => assert false,
+        }
+        DaemonRpc.close(move conn)
+    }
+}

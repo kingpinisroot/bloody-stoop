@@ -1,0 +1,454 @@
+"""The real control center window against the real daemon and GNOME's own
+dialogs, with a scripted local provider. Run inside session.sh:
+
+    session.sh python3 window.py SCENARIO     (task, deny, noshare, stop, close, lock, setup, consent, look,
+                                               launcher, outdated, wait, instant)
+
+BIN names the directory with the three programs. SHOTS=dir keeps screenshots."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+sys.path.insert(0, str(Path(__file__).parent))
+from drive import *  # noqa: E402,F403
+from provider import Provider  # noqa: E402
+
+BIN = Path(os.environ.get("BIN") or Path(__file__).resolve().parents[4] / "target")
+SHOTS = os.environ.get("SHOTS")
+BAR = 37  # GNOME's title bar
+NAME = sys.argv[1]
+T0 = time.monotonic()
+
+
+def log(*what):
+    print(f"{NAME} {time.monotonic() - T0:6.2f}", *what, flush=True)
+
+
+def picture(name):
+    if SHOTS:
+        shot(f"{SHOTS}/{NAME}-{name}.png")
+
+
+class Launched:
+    """The installed app, started like a user does: Super, type, Enter."""
+
+    def __init__(self):
+        js("Main.overview.show();")
+        time.sleep(1)
+        type_text("bloody")
+        time.sleep(1.5)
+        picture("search")
+        press("enter")
+        self.pid = wait_window("bloody-stoop")["pid"]
+
+    def poll(self):
+        try:
+            os.kill(self.pid, 0)
+            return None
+        except ProcessLookupError:
+            return 0
+
+    def wait(self, timeout):
+        wait_for(lambda: self.poll() == 0, timeout, "app ended")
+        return 0
+
+    def terminate(self):
+        os.kill(self.pid, 15)
+
+
+class App:
+    def __init__(self, provider):
+        url = "https://one.example/v1" if NAME == "consent" else provider.url
+        self.env = dict(os.environ, BLOODY_STOOP_PROVIDER="custom", BLOODY_STOOP_CUSTOM_URL=url,
+                        BLOODY_STOOP_CUSTOM_MODEL="fake")
+        if NAME in ("setup", "look", "launcher", "outdated"):
+            self.env = dict(os.environ)
+        self.open()
+        # The first X11 window of a session misses keys while XWayland adopts the virtual keyboard.
+        for _ in range(8):
+            press("shift")
+
+    def open(self):
+        self.p = Launched() if NAME == "launcher" else subprocess.Popen([BIN / "bloody-stoop-app"], env=self.env)
+        self.rect = wait_for(lambda: self.framed(), 15, "decorated window")
+        wait_for(lambda: self.state() in ("idle", "killed"), 10, "daemon started by the app")
+        time.sleep(0.5)
+
+    def framed(self):
+        w = next((w for w in windows() if w["title"] == "bloody-stoop"), None)
+        return w if w and w["h"] == 700 + BAR else None
+
+    def at(self, x, y):
+        w = self.framed()
+        return w["x"] + x, w["y"] + BAR + y
+
+    def click(self, x, y):
+        click(*self.at(x, y))
+
+    def stop_everything(self):
+        self.click(200, 660)
+
+    def submit(self, text):
+        self.click(150, 605)
+        wait_for(lambda: self.framed()["focus"], 5, "window focus")
+        time.sleep(0.5)
+        type_text(text)
+        press("enter")
+
+    def cli(self, *args):
+        out = subprocess.run([BIN / "bloody-stoop-app", *args], env=self.env, capture_output=True, text=True, timeout=20)
+        return out.stdout
+
+    def state(self):
+        return json.loads(self.cli("status", "--json"))["state"]
+
+    def close(self):
+        w = self.framed()
+        click(w["x"] + w["w"] - 18, w["y"] + BAR // 2)
+        assert self.p.wait(10) == 0
+
+
+class Editor:
+    def __init__(self):
+        self.file = ROOT / "typed.txt"
+        self.p = subprocess.Popen(["python3", Path(__file__).parent / "editor.py", str(self.file)])
+        wait_for(lambda: wait_window("Test editor")["w"], 15, "editor")
+        js("const w = global.get_window_actors().map(a => a.meta_window).find(w => w.get_title() === 'Test editor');"
+           "w.move_frame(true, 800, 100);")
+
+    def text(self):
+        return self.file.read_text()
+
+    def spot(self):
+        w = wait_window("Test editor")
+        return w["x"] + 200, w["y"] + 150
+
+    def typing(self, text, critical=False):
+        x, y = self.spot()
+        return [{"action": "type", "target": "text area", "x": x, "y": y, "replace": False, "text": text,
+                 "terminal": False, "critical": critical}]
+
+
+def leftovers():
+    out = subprocess.run(["ps", "-eo", "pid,args"], capture_output=True, text=True).stdout
+    mine = []
+    for line in out.splitlines():
+        if "--gui-worker" in line and "ps -eo" not in line:
+            pid = line.split()[0]
+            try:
+                if f"NESTED_ROOT={ROOT}\0".encode() in Path(f"/proc/{pid}/environ").read_bytes():
+                    mine.append(line)
+            except OSError:
+                pass
+    return mine
+
+
+def notification(button, timeout=15):
+    """Answer the daemon's approval notification like a user would."""
+    find = """
+      const out = [];
+      const walk = a => { if (!a.visible) return;
+        if (a.label !== undefined && a.reactive && a.has_style_class_name && a.has_style_class_name('notification-button')) {
+          const [x, y] = a.get_transformed_position(), [w, h] = a.get_transformed_size();
+          out.push({label: a.label, x: x + w / 2, y: y + h / 2}); }
+        a.get_children().forEach(walk); };
+      walk(Main.messageTray); return out;"""
+    move(640, 60)
+    b = wait_for(lambda: next((b for b in js(find) if b["label"] == button), None), timeout, f"button {button}")
+    time.sleep(0.6)
+    b = next(b for b in js(find) if b["label"] == button)
+    picture("asked")
+    click(b["x"], b["y"])
+
+
+def task(app, ed, pr):
+    pr.replies = [lambda _: ed.typing("hello stoop"), "I typed hello stoop."]
+    app.submit("type hello stoop")
+    accept_share()
+    wait_for(lambda: ed.text(), 15, "text in the editor")
+    wait_for(lambda: app.state() == "idle", 15, "session ended")
+    time.sleep(0.5)
+    picture("done")
+    assert ed.text() == "hello stoop", ed.text()
+    assert len(pr.requests) == 2, len(pr.requests)
+    # The task itself reached the model, not a phrase the app answers alone.
+    assert "type hello stoop" in json.dumps(pr.requests[0])
+
+
+def wait(app, ed, pr):
+    """A held key and an unclear text field send nothing but do not end the task; a wait really waits."""
+    x, y = ed.spot()
+    sent = []
+
+    def timed(_):
+        assert ed.text() == "", ed.text()
+        sent.append(time.monotonic())
+        return [{"action": "wait", "seconds": 2}, *ed.typing("after the wait")]
+
+    pr.replies = [
+        lambda _: [*ed.typing("too early"), {"action": "hold", "keys": "ctrl", "critical": False}],
+        # Several rounds on an unchanged screen: equal pictures must not end the task.
+        *[lambda _: [{"action": "click", "target": "text area", "x": x, "y": y, "kind": "left", "critical": False},
+                   {"action": "type", "target": "another field", "replace": False, "text": "wrong", "terminal": False, "critical": False}]] * 3,
+        timed, "Done."]
+    app.submit("type it after a wait")
+    accept_share()
+    wait_for(lambda: ed.text(), 25, "text in the editor")
+    took = time.monotonic() - sent[0]
+    log(f"typed {took:.1f} s after the reply")
+    assert 2 <= took < 5, took
+    wait_for(lambda: app.state() == "idle", 15, "session ended")
+    time.sleep(0.5)
+    picture("done")
+    assert ed.text() == "after the wait", ed.text()
+    assert "Holding is not available here" in json.dumps(pr.requests[1])
+    assert "Give x and y" in json.dumps(pr.requests[2])
+
+
+def instant(app, ed, pr):
+    """A phrase the app answers alone, from the command line: input only, no screen shared, no provider."""
+    click(*ed.spot())
+    p = subprocess.Popen([BIN / "bloody-stoop-app", "scroll", "down"], env=app.env, stdout=subprocess.PIPE, text=True)
+    accept_share()
+    out, _ = p.communicate(timeout=20)
+    log(out.strip())
+    assert json.loads(out)["outcome"]["done"] is True and not pr.requests
+    wait_for(lambda: app.state() == "idle", 10, "session ended")
+
+
+def deny(app, ed, pr):
+    pr.replies = [lambda _: ed.typing("secret order", critical=True), "I stopped."]
+    app.submit("order it")
+    accept_share()
+    notification("Deny")
+    wait_for(lambda: app.state() == "idle", 15, "session ended")
+    time.sleep(0.5)
+    picture("denied")
+    assert ed.text() == "", ed.text()
+
+
+def sharing():
+    """GNOME's own view: open sharing sessions, and whether the top bar still warns about one."""
+    out = []
+    for kind in ("RemoteDesktop", "ScreenCast"):
+        r = subprocess.run(["gdbus", "introspect", "--session", "--recurse", "--dest", f"org.gnome.Mutter.{kind}",
+                            "--object-path", f"/org/gnome/Mutter/{kind}"], capture_output=True, text=True).stdout
+        out += [line.split()[1] for line in r.splitlines() if line.strip().startswith("node ") and "/Session/" in line]
+    return out, js("return Main.panel.statusArea.screenSharing.visible;")
+
+
+def noshare(app, ed, pr):
+    """Share without Allow Remote Interaction: no input, a clear next step."""
+    app.submit("type something")
+    accept_share(control=False)
+    wait_for(lambda: app.state() == "idle", 10, "no session")
+    time.sleep(1)
+    picture("refused")
+    assert ed.text() == "" and not pr.requests
+    assert sharing()[0] == [], sharing()
+    wait_for(lambda: not sharing()[1], 10, "GNOME's sharing warning to end")
+
+
+def stop(app, ed, pr):
+    """Stop everything while the provider hangs, from an unfocused window, in one click."""
+    pr.replies = [lambda _: ed.typing("too late")]
+    pr.release.clear()
+    app.submit("type something")
+    accept_share()
+    wait_for(lambda: pr.requests, 15, "request at the provider")
+    click(*ed.spot())
+    time.sleep(0.3)
+    assert wait_window("Test editor")["focus"]
+    t = time.monotonic()
+    app.stop_everything()
+    wait_for(lambda: app.state() == "killed", 5, "kill lock")
+    log(f"locked after {time.monotonic() - t:.2f} s")
+    pr.release.set()
+    time.sleep(2)
+    picture("locked")
+    assert ed.text() == ""
+    app.stop_everything()  # now the unlock button, after the hold
+    wait_for(lambda: app.state() == "idle", 5, "unlocked")
+    time.sleep(0.4)
+    picture("unlocked")
+    # A new task works after the unlock.
+    pr.replies = [lambda _: ed.typing("again"), "Done."]
+    app.submit("type again")
+    accept_share()
+    wait_for(lambda: ed.text() == "again", 15, "second task")
+
+
+def close(app, ed, pr):
+    """Closing the window during a task ends the task; a new window starts clean."""
+    pr.replies = [lambda _: ed.typing("too late")]
+    pr.release.clear()
+    app.submit("type something")
+    accept_share()
+    wait_for(lambda: pr.requests, 15, "request at the provider")
+    app.close()
+    pr.release.set()
+    wait_for(lambda: app.state() == "idle", 10, "session ended")
+    time.sleep(1)
+    assert ed.text() == "" and not leftovers(), leftovers()
+    app.open()
+    picture("reopened")
+    pr.replies = [lambda _: ed.typing("fresh"), "Done."]
+    app.submit("type fresh")
+    accept_share()
+    wait_for(lambda: ed.text() == "fresh", 15, "task in the new window")
+
+
+def lock(app, ed, pr):
+    """The lock outlives window and daemon; an early click does not lift it; Esc cancels."""
+    pr.replies = [lambda _: ed.typing("too late")]
+    pr.release.clear()
+    app.submit("type something")
+    accept_share()
+    wait_for(lambda: pr.requests, 15, "request at the provider")
+    app.click(200, 100)
+    wait_for(lambda: app.framed()["focus"], 5, "window focus")
+    time.sleep(0.5)
+    press("escape")
+    wait_for(lambda: app.state() == "idle", 8, "cancelled")
+    pr.release.set()
+    time.sleep(0.5)
+    picture("cancelled")
+    assert ed.text() == ""
+    press("ctrl", "k")
+    wait_for(lambda: app.state() == "killed", 5, "Ctrl+K")
+    app.close()
+    pid = next(p for p in Path("/proc").iterdir() if p.name.isdigit() and daemon_here(p))
+    os.kill(int(pid.name), 9)
+    app.open()
+    assert app.state() == "killed"
+    picture("still-locked")
+    app.stop_everything()
+    time.sleep(0.5)
+    assert app.state() == "killed"
+    time.sleep(1.8)
+    app.stop_everything()
+    wait_for(lambda: app.state() == "idle", 5, "unlocked after the hold")
+
+
+CONFIG = ROOT / "home/.config/bloody-stoop"
+
+
+def setup(app, ed, pr):
+    """Set up a provider in the window alone, then run a task with it."""
+    app.click(345, 25)
+    time.sleep(0.4)
+    app.click(318, 100)
+    time.sleep(0.4)
+    picture("custom")
+    for y, text in ((380, pr.url), (422, "fake")):
+        app.click(220, y)
+        time.sleep(0.2)
+        type_text(text)
+    press("enter")
+    wait_for(lambda: (CONFIG / ".env").exists(), 5, "saved settings")
+    time.sleep(0.4)
+    picture("saved")
+    assert (CONFIG / ".env").stat().st_mode & 0o777 == 0o600
+    app.click(173, 25)
+    time.sleep(0.4)
+    task(app, ed, pr)
+
+
+APP_ID = "io.github.kingpinisroot.bloody_stoopd.desktop"
+
+
+def launcher(app, ed, pr):
+    """Installed package only: BIN=/usr/bin. GNOME knows the window and names the app in its dialog."""
+    assert app.framed()["focus"], "a freshly started app gets the keyboard"
+    known = js("""const s = imports.gi.Shell; return global.get_window_actors().map(a => a.meta_window)
+      .filter(w => w.get_title() === 'bloody-stoop').map(w => s.WindowTracker.get_default().get_window_app(w).get_id());""")
+    assert known == [APP_ID], known
+    setup(app, ed, pr)
+
+
+def outdated(app, ed, pr):
+    """The service of the previous package (OLD=dir) still runs after an update."""
+    app.submit("type something")
+    time.sleep(1)
+    picture("refused")
+    assert not pr.requests and app.state() == "idle"
+    app.stop_everything()
+    wait_for(lambda: app.state() == "killed", 5, "stop reaches the old service too")
+
+
+def consent(app, ed, pr):
+    """No screenshot leaves without a yes for this host, and the yes can be taken back."""
+    file = CONFIG / "consent.json"
+    app.submit("type something")
+    time.sleep(2)
+    picture("asked")
+    app.click(253, 507)
+    time.sleep(1.5)
+    picture("declined")
+    assert not file.exists() and app.state() == "idle"
+    assert not any("portal" in (w["cls"] or "") for w in windows())
+    app.submit("type something")
+    time.sleep(2)
+    app.click(335, 507)
+    accept_share()
+    wait_for(lambda: file.exists(), 10, "stored consent")
+    assert [(r["provider"], r["host"]) for r in json.loads(file.read_text())["allowed"]] == [("custom", "one.example")]
+    wait_for(lambda: app.state() == "idle", 30, "unreachable provider ends the task")
+    time.sleep(0.5)
+    picture("unreachable")
+    assert ed.text() == ""
+    app.click(345, 25)
+    time.sleep(0.5)
+    picture("recipients")
+    app.click(337, 183)
+    wait_for(lambda: json.loads(file.read_text())["allowed"] == [], 5, "withdrawn consent")
+    time.sleep(0.4)
+    picture("withdrawn")
+    app.click(173, 25)
+    app.submit("type something")
+    time.sleep(2)
+    picture("asked-again")
+    assert not any("portal" in (w["cls"] or "") for w in windows())
+
+
+def look(app, ed, pr):
+    """Pictures of every tab, to be looked at."""
+    app.click(260, 25)
+    time.sleep(0.6)
+    picture("voice")
+    app.click(345, 25)
+    time.sleep(0.6)
+    picture("providers")
+
+
+def daemon_here(p):
+    try:
+        return b"bloody-stoop-desktop\0daemon" in (p / "cmdline").read_bytes() and \
+            f"NESTED_ROOT={ROOT}\0".encode() in (p / "environ").read_bytes()
+    except OSError:
+        return False
+
+
+settle_desktop()
+provider = Provider()
+editor = Editor()
+if NAME == "outdated":
+    old = subprocess.Popen([Path(os.environ["OLD"]) / "bloody-stoop-desktop", "daemon"])
+    time.sleep(1)
+window = App(provider)
+log("open")
+picture("open")
+try:
+    {"task": task, "deny": deny, "noshare": noshare, "stop": stop, "close": close, "lock": lock,
+     "setup": setup, "consent": consent, "look": look, "launcher": launcher, "outdated": outdated, "wait": wait, "instant": instant}[NAME](window, editor, provider)
+except BaseException:
+    picture("failed")
+    raise
+finally:
+    if window.p.poll() is None:
+        window.p.terminate()
+    editor.p.terminate()
+log("OK")

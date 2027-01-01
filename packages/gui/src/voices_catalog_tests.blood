@@ -23,7 +23,7 @@ test "voice_catalog_defaults_and_unknown_id_fallback" {
     assert resolve_voice_id(.En, "de_DE-kerstin-low") == 3u64
 
     // Per-language choose isolation
-    provide { bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, ModelBackend.Stub, VoiceBackend.Stub, ConfigStore.Fs } {
+    provide { bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, ModelBackend.Stub, ConfigStore.Fs } {
         let s = AppState {}
         let cmds = ui.Cmds.new<Msg>()
         on(mut s, .ChooseVoice { ix: 2u64 }, mut cmds)
@@ -73,25 +73,17 @@ test "local_model_discovery_readonly_status" {
         assert snap.voices[0u64].installed
         assert snap.voices[0u64].linked
         assert snap.voices[0u64].missing_bytes == 0u64
-        assert snap.voices[0u64].allows(.Verify)
-        assert !snap.voices[0u64].allows(.Repair)
-        assert !snap.voices[0u64].allows(.Download)
-        assert !snap.voices[0u64].allows(.Remove)
 
         // Ramona (1): not installed, exact MB = 63
         assert !snap.voices[1u64].installed
         assert !snap.voices[1u64].linked
         assert snap.voices[1u64].missing_bytes == 63_104_526u64 + 4_157u64
         assert voice_mb(snap.voices[1u64].missing_bytes) == 63u64
-        assert snap.voices[1u64].allows(.Download)
-        assert !snap.voices[1u64].allows(.Remove)
 
         // Amy (3): installed, not linked
         assert snap.voices[3u64].installed
         assert !snap.voices[3u64].linked
         assert snap.voices[3u64].missing_bytes == 0u64
-        assert snap.voices[3u64].allows(.Verify)
-        assert snap.voices[3u64].allows(.Remove)
     }
 }
 
@@ -115,9 +107,6 @@ test "g5_11_hardlinked_and_parent_symlinked_assets_marked_linked" {
         let snap = discover_local_models_in(models, piper_bin)
         assert snap.voices[3u64].installed
         assert snap.voices[3u64].linked
-        assert snap.voices[3u64].allows(.Verify)
-        assert !snap.voices[3u64].allows(.Repair)
-        assert !snap.voices[3u64].allows(.Remove)
 
         // 2. Parent-directory symlink containing regular Eva voice files
         std.sys.Fs.write("$models/de_DE-eva_k-x_low.onnx", dummy)?
@@ -128,9 +117,6 @@ test "g5_11_hardlinked_and_parent_symlinked_assets_marked_linked" {
         let snap2 = discover_local_models_in(sym_models, piper_bin)
         assert snap2.voices[2u64].installed
         assert snap2.voices[2u64].linked
-        assert snap2.voices[2u64].allows(.Verify)
-        assert !snap2.voices[2u64].allows(.Repair)
-        assert !snap2.voices[2u64].allows(.Remove)
     }
 }
 
@@ -147,30 +133,18 @@ test "r2_04_relative_and_invalid_home_fail_closed" {
         b_ctrl.push_str("/foo.onnx")
         assert has_symlink_ancestor(b_ctrl.to_str()?)
 
-        // Relative HOME in discover_default_models must fail closed with zero mutable entries
-        std.sys.Env.Test.set("HOME", "rel/home")
-        let snap = discover_default_models()
+        // Relative directories must fail closed with zero mutable entries
+        let snap = discover_local_models_in("rel/home", "rel/piper")
         assert snap.piper_entry.linked
-        assert !snap.piper_entry.allows(.Remove)
-        assert !snap.piper_entry.allows(.Repair)
-        assert !snap.piper_entry.allows(.Download)
         for v in snap.voices {
             assert v.linked
-            assert v.allows(.Verify)
-            assert !v.allows(.Remove)
-            assert !v.allows(.Repair)
-            assert !v.allows(.Download)
         }
 
-        // Empty HOME must also fail closed with zero mutable entries
-        std.sys.Env.Test.set("HOME", "")
-        let snap_empty = discover_default_models()
+        // Missing directories must also fail closed with zero mutable entries
+        let snap_empty = discover_local_models_in("", "")
         assert snap_empty.piper_entry.linked
         for v in snap_empty.voices {
             assert v.linked
-            assert !v.allows(.Remove)
-            assert !v.allows(.Repair)
-            assert !v.allows(.Download)
         }
     }
 }

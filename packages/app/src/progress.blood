@@ -1,0 +1,71 @@
+namespace bloody_stoop_app
+
+// What an observer of one task may learn while it runs. CLI, MCP and voice
+// keep the silent default and publish fixed host texts only. The control
+// center runs each task in a worker process (gui_worker.blood) whose layer
+// writes to a private pipe, so model text reaches the local window alone.
+
+@derive(Copy, Eq, Show)
+pub enum TaskPhase {
+    Starting,
+    Sharing,
+    Looking,
+    Thinking,
+    Asking,
+    Acting,
+}
+
+pub fn TaskPhase.id(p: TaskPhase) -> str {
+    match p {
+        .Starting => "starting",
+        .Sharing => "sharing",
+        .Looking => "looking",
+        .Thinking => "thinking",
+        .Asking => "asking",
+        .Acting => "acting",
+    }
+}
+
+pub service HostProgress default HostProgress.Silent {
+    // False means the observer is gone: nothing further may be captured or executed.
+    fn phase(p: TaskPhase) -> bool;
+    fn step(label: str, result: str);
+    // Free model text: an answer, a question or a reason for giving up.
+    fn said(text: str);
+}
+
+pub layer HostProgress.Silent: HostProgress {
+    fn phase(_p: TaskPhase) -> bool { true }
+    fn step(_label: str, _result: str) {}
+    fn said(_text: str) {}
+}
+
+priv const OBSERVER_GONE: str = "The control center closed. Nothing further was executed."
+priv const SAFE_TEXT_CHARS: u64 = 2_000u64
+
+priv fn hides_text(ch: u32) -> bool {
+    ch < 32u32 || (ch >= 127u32 && ch < 160u32) || ch == 0xADu32 || ch == 0x61Cu32 || ch == 0xFEFFu32 ||
+        (ch >= 0x200Bu32 && ch <= 0x200Fu32) || (ch >= 0x2028u32 && ch <= 0x202Eu32) ||
+        (ch >= 0x2060u32 && ch <= 0x206Fu32) || (ch >= 0xE0000u32 && ch <= 0xE007Fu32)
+}
+
+// Free text for the local window: no control, invisible or direction-changing
+// characters, no known secret, no inline image, bounded length.
+pub fn local_text(raw: str, secrets: [str]) -> str {
+    let clean = redact_sensitive(raw, secrets)
+    let out = ""
+    let n: u64 = 0
+    for ch in clean.chars() {
+        if n >= SAFE_TEXT_CHARS {
+            out.push(" …")
+            break
+        }
+        n += 1u64
+        if ch == 10u32 || ch == 9u32 || ch == 13u32 {
+            out.push(" ")
+        } else if !hides_text(ch) {
+            out.push_scalar(ch)
+        }
+    }
+    out.trim()
+}

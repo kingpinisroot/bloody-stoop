@@ -203,6 +203,9 @@ pub struct TaskRequest {
     monitor: Option<CliMonitor> = .None,
     window: bool = false,
     wait: bool = true,
+    // The user's last task and how it ended, for "it" and "there".
+    previous_task: str = "",
+    previous_outcome: str = "",
 }
 
 pub struct JobRecord {
@@ -268,6 +271,8 @@ pub struct JobManager {
     // Set by cancel()/kill(); checked by the host path before every
     // daemon descriptor. Voice and --yes never set it.
     cancel_requested: bool = false,
+    // Screenshot consent the user gave for exactly this provider and host.
+    consent_for: Option<(str, str)> = .None,
     home: str = "/home/user",
 }
 
@@ -295,7 +300,7 @@ priv fn collect_env_secrets() -> Vec<str> needs { std.sys.Env } {
 
 pub fn JobManager.run_task(mut m: JobManager, req: TaskRequest, scope: bloody_stoop_voice.Scope = .All)
     -> JobResult
-    needs { bloody_stoop.HardGuard, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, DaemonRpc, HostModel }
+    needs { bloody_stoop.HardGuard, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, DaemonRpc, HostModel, HostProgress, std.sys.Clock }
 {
     if m.active_id is .Some(aid) {
         return JobResult {
@@ -502,8 +507,12 @@ pub fn JobManager.run_task(mut m: JobManager, req: TaskRequest, scope: bloody_st
         m.last = .Some(move j)
         return JobResult { json: move out, is_error: true }
     }
+    let agreed_host: Option<str> = match (m.consent_for, host_opt) {
+        (.Some((p, h)), .Some(host)) => if p == wanted_name && h == host { .Some(host.clone()) } else { .None },
+        _ => .None,
+    }
     if host_opt is .Some(host) {
-        if !m.yes_screenshots && !consent_given {
+        if !m.yes_screenshots && !consent_given && agreed_host is .None {
             let j = JobRecord {
                 job_id: job_id.clone(),
                 state: "error",
@@ -541,7 +550,10 @@ pub fn JobManager.run_task(mut m: JobManager, req: TaskRequest, scope: bloody_st
     // safety.confirm as an approval.
     model.provider_name = wanted_name.clone()
     model.home_dir = m.home.clone()
-    model.screenshot_consent = m.yes_screenshots
+    model.screenshot_consent = m.yes_screenshots || agreed_host is .Some(_)
+    if !m.yes_screenshots { model.consent_host = move agreed_host }
+    model.previous_task = req.previous_task.clone()
+    model.previous_outcome = req.previous_outcome.clone()
     let host_outcome = run_host_model_task(mut m, mut conn, mut model, req.task.clone(), req.access == "full", monitor_json, req.window)
     host_consume_model(move model)
     DaemonRpc.close(move conn)
@@ -586,11 +598,11 @@ priv fn unsupported_async(mut m: JobManager, id: str, task: str, access: str, pr
 
 // A separate connection lets the desktop pump interrupt another session.
 // No task history is overwritten by a control request.
-priv fn control_rpc(method: str) -> Option<str> needs { DaemonRpc, std.sys.Env } {
+priv fn control_rpc(method: str, params: str = "{}") -> Option<str> needs { DaemonRpc, std.sys.Env } {
     let .Some(path) = host_daemon_path() else { return .None }
     let conn = DaemonConn.new()
     let reply: Result<str, HostRpcError> = if DaemonRpc.connect(mut conn, path) is .Ok(_) {
-        DaemonRpc.call(mut conn, method, "{}")
+        DaemonRpc.call(mut conn, method, params)
     } else { .Err(.NotConnected) }
     DaemonRpc.close(move conn)
     match reply { .Ok(s) => .Some(move s), .Err(_) => .None }

@@ -215,6 +215,7 @@ pub layer HostModel.Live: HostModel needs { bloody_stoop_providers.ModelBackend,
         if !host_live_consent_ok(status.host.clone(), status.consent_given, s.screenshot_consent) {
             return .Err(.Refused)
         }
+        if s.consent_host is .Some(_) && status.host != s.consent_host { return .Err(.Refused) }
         if !status.consent_given && status.host is .Some(_) {
             // The gate above passed only via the explicit operator
             // flag; persist that one-time choice before any network
@@ -222,6 +223,9 @@ pub layer HostModel.Live: HostModel needs { bloody_stoop_providers.ModelBackend,
             s.provider_approval_calls += 1u64
             let granted = try bloody_stoop_providers.ModelBackend.send_approval(chat, true)
             if granted is .Err(e) { return .Err(host_live_map_error(move e)) }
+        }
+        if !s.previous_task.is_empty() {
+            chat.previous = .Some(bloody_stoop_providers.Previous { task: s.previous_task.clone(), outcome: s.previous_outcome.clone() })
         }
         let home = s.home_dir.clone()
         s.provider_start_calls += 1u64

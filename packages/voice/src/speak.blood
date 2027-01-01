@@ -129,13 +129,15 @@ priv fn last_non_empty_line(text: str) -> Option<str> {
     .None
 }
 
+// Children stay in the caller's process group: stopping a worker or pressing Ctrl+C
+// stops Piper and the player with it.
 pub layer SpeechRunner.Live: SpeechRunner needs { std.sys.Process } {
     fn run_piper(cmd: std.sys.Command, stdin_line: str, timeout_ns: u64) -> Vec<u8> fails { SpeakError } {
         let opts = std.sys.SpawnOptions {
             stdin: .Pipe,
             stdout: .Capture,
             stderr: .Capture,
-            own_group: true,
+            own_group: false,
             reset_sigpipe: true,
         }
         let child = std.sys.spawn_io(cmd, opts) catch {
@@ -223,7 +225,7 @@ pub layer SpeechRunner.Live: SpeechRunner needs { std.sys.Process } {
             stdin: .Pipe,
             stdout: .Null,
             stderr: .Null,
-            own_group: true,
+            own_group: false,
             reset_sigpipe: true,
         }
         let child = std.sys.spawn_io(cmd, opts) catch {
@@ -253,7 +255,7 @@ pub layer SpeechRunner.Live: SpeechRunner needs { std.sys.Process } {
             stdin: .Null,
             stdout: .Null,
             stderr: .Null,
-            own_group: true,
+            own_group: false,
             reset_sigpipe: true,
         }
         let child = std.sys.spawn_io(cmd, opts) catch {
@@ -277,7 +279,7 @@ pub layer SpeechRunner.Live: SpeechRunner needs { std.sys.Process } {
             stdin: .Null,
             stdout: .Null,
             stderr: .Null,
-            own_group: true,
+            own_group: false,
             reset_sigpipe: true,
         }
         let child_res = try std.sys.spawn_io(cmd, opts)

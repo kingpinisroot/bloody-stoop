@@ -2519,6 +2519,29 @@ test "mic_slice_timeout_retries_until_deaf_gc" {
     assert classify_mic_slice(.Invalid) == .Failed
 }
 
+test "mic_recorder_pipe_holds_seconds_of_audio" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, TranscribeNativeRoot } {
+        // A recorder that nobody reads: it only has to stay alive.
+        let path = "/tmp/bst-recorder-${std.perf.now_ns()}"
+        let .Ok(f) = try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path.clone()), .ReadWriteCreateNew, 448u32) else { assert false; return }
+        let wrote = try std.sys.Fs.write_at(f, 0, str_utf8_8b("#!/bin/sh\nexec sleep 20\n").view_of())
+        std.sys.Fs.close_quiet(move f)
+        assert wrote is .Ok(_)
+        // A test that starts a process at the same moment can still hold the
+        // new file open for writing. Linux then answers "Text file busy".
+        let held: u64 = 0
+        let mic = loop {
+            let opened = try MicStream.open(path)
+            if move opened is .Ok(m) { break move m }
+            held += 1
+            assert held < 1000
+        }
+        assert mic.buffer_ns() >= 10_000_000_000
+        MicStream.stop(move mic)
+        let _ = try std.sys.Fs.remove_tree(path)
+    }
+}
+
 test "mic_stream_exited_child_is_eof_not_failed_gc" {
     provide { std.sys.SystemProcess } {
         // /bin/true ignores the pw-record argv and exits immediately:
@@ -2578,4 +2601,10 @@ test "silero_live_index_validated_gc" {
         assert VadOracle.probability(frame.view_of(), 9_223_372_036_854_775_808u64) is .Err(.Failed { detail: "silero vad failed" })
     }
     let VadHandles { model_h: _, vad_h: _ } = move zero_vad
+}
+
+priv fn str_utf8_8b(s: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_str(s)
+    b
 }

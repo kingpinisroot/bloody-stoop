@@ -205,14 +205,6 @@ pub fn voice_language_note(speech: Language, spoken: Language) -> str {
     }
 }
 
-@derive(Copy, Eq, Show)
-pub enum ManageAction {
-    Verify,
-    Repair,
-    Download,
-    Remove,
-}
-
 pub struct ModelEntry {
     id: str,
     name: str,
@@ -221,17 +213,6 @@ pub struct ModelEntry {
     linked: bool,
     bytes: u64,
     missing_bytes: u64,
-}
-
-pub fn ModelEntry.allows(e: ModelEntry, action: ManageAction) -> bool {
-    if e.linked {
-        return action == .Verify
-    }
-    if e.installed {
-        action == .Verify || action == .Repair || action == .Remove
-    } else {
-        action == .Download
-    }
 }
 
 pub struct DiscoverySnapshot {
@@ -347,7 +328,9 @@ priv fn probe_file_ro(path: str) -> FileProbe needs { std.sys.Fs } {
     FileProbe { exists: lst.kind == .File, linked: parent_linked || hard_linked, len: lst.len }
 }
 
-pub fn discover_local_models_in(models_dir: str, piper_bin: str) -> DiscoverySnapshot needs { std.sys.Fs } {
+pub fn discover_local_models_in(models: str, piper_bin: str) -> DiscoverySnapshot needs { std.sys.Fs } {
+    // Never probe the file system root for a missing setting.
+    let models_dir = if models.is_empty() { "." } else { models.clone() }
     let piper_probe = probe_file_ro(piper_bin)
     let speech: Vec<ModelEntry> = []
 
@@ -406,27 +389,5 @@ pub fn discover_local_models_in(models_dir: str, piper_bin: str) -> DiscoverySna
             missing_bytes: if piper_probe.exists { 0u64 } else { 1u64 },
         },
         voices: move voices,
-    }
-}
-
-priv fn fail_closed_discovery() -> DiscoverySnapshot {
-    let snap = DiscoverySnapshot.empty()
-    snap.piper_entry.linked = true
-    for i in 0u64..snap.voices.len() {
-        snap.voices[i].linked = true
-    }
-    snap
-}
-
-pub fn discover_default_models() -> DiscoverySnapshot needs { std.sys.Fs, std.sys.Env } {
-    let home_opt = std.sys.Env.var_strict("HOME") catch {
-        std.Malformed { .. } => return fail_closed_discovery(),
-    }
-    match home_opt {
-        .Some(home) => match validate_abs_dir_path(home) {
-            .Some(clean) => discover_local_models_in("$clean/.local/share/stoop/models", "$clean/.local/share/stoop/piper/piper"),
-            .None => fail_closed_discovery(),
-        },
-        .None => fail_closed_discovery(),
     }
 }

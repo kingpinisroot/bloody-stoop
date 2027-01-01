@@ -1,76 +1,107 @@
 namespace bloody_stoop_gui
 
-// Stage 2a Effect Service Boundaries (Blueprint §5.1).
-// Real Gate 6/7/8 layers plug in without changing draw/on signatures.
+// Service boundaries of the window. The app package provides the live layers;
+// nothing here may block, because every call runs on the window's own thread.
 
-pub struct ModelState {
-    active_run: bool = false,
-    last_task: str = "",
+pub struct TaskStart {
+    task: str,
+    full: bool = false,
+    turbo: bool = false,
+    window_only: bool = false,
+    // Provider and host the user just agreed to send screenshots to.
+    consent: Option<Recipient> = .None,
+    previous_task: str = "",
+    previous_outcome: str = "",
 }
 
-// Gate 6: http + http.tls SSE client. Gate 5: Stub = offline.
+@derive(Eq, Show)
+pub struct Recipient {
+    provider: str,
+    host: str,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Phase {
+    Starting,
+    Sharing,
+    Looking,
+    Thinking,
+    Asking,
+    Acting,
+}
+
+@derive(Copy, Eq, Show)
+pub enum ServiceState {
+    Starting,
+    Offline,
+    // A service from before an update still runs.
+    Outdated,
+    Idle,
+    Busy,
+    Killed,
+}
+
+// What the workers report, in order. A worker that was stopped reports nothing more.
+@derive(Eq, Show)
+pub enum HostEvent {
+    Service { state: ServiceState, killed_by: str, generation: Option<u64> },
+    Phase { phase: Phase },
+    Step { label: str, result: str },
+    Said { text: str },
+    Ended { state: str, text: str, consent: Option<Recipient> },
+    KillDone { confirmed: bool },
+    CancelDone { confirmed: bool },
+    UnlockDone { confirmed: bool },
+    SpeechDone { problem: str },
+}
+
+// Owned by AppState, passed to every call. `workers` belongs to the live layer.
+pub struct ModelState {
+    pub workers: Vec<u64> = [],
+    pub watch_pause: u64 = 0u64,
+    // Scripted layers in tests answer from `feed` and note their calls.
+    pub feed: Vec<HostEvent> = [],
+    pub calls: Vec<str> = [],
+}
+
+pub struct SpeechStart {
+    text: str = "",
+    voice_de: u64 = 0u64,
+    voice_en: u64 = 3u64,
+    system: bool = false,
+    lang: Language = .Auto,
+}
+
 pub service ModelBackend default ModelBackend.Stub {
-    fn ready() -> bool;
-    fn start_task(mut b: ModelState, task: str) -> bool;
-    fn send_approval(mut b: ModelState, yes: bool);
+    fn open(mut b: ModelState);
+    fn poll(mut b: ModelState) -> Vec<HostEvent>;
+    fn start_task(mut b: ModelState, req: TaskStart) -> bool;
+    // Ends the own task at once and asks the service to drop its session.
     fn cancel(mut b: ModelState);
     fn kill(mut b: ModelState);
+    // Lifts only the lock with this generation.
+    fn unlock(mut b: ModelState, generation: u64);
+    fn speak(mut b: ModelState, req: SpeechStart) -> bool;
+    fn hush(mut b: ModelState);
+    fn close(mut b: ModelState);
+    fn voices() -> DiscoverySnapshot;
+    fn recipients() -> Vec<Recipient>;
+    fn revoke(r: Recipient) -> bool;
 }
 
 pub layer ModelBackend.Stub: ModelBackend {
-    fn ready() -> bool { false }
-    fn start_task(mut b: ModelState, _task: str) -> bool {
-        b.active_run = false
-        false
-    }
-    fn send_approval(mut _b: ModelState, _yes: bool) {}
-    fn cancel(mut b: ModelState) {
-        b.active_run = false
-    }
-    fn kill(mut b: ModelState) {
-        b.active_run = false
-    }
-}
-
-// Gate 7: GNOME Wayland portals, PipeWire ScreenCast, RemoteDesktop/EIS/libei, clipboard.
-@derive(Copy, Eq, Show)
-pub enum DesktopError {
-    Unavailable,
-    Denied,
-}
-
-pub service DesktopBackend default DesktopBackend.Stub {
-    fn screenshot() -> str fails { DesktopError };
-    fn act(move action: str) -> bool;
-    fn clipboard_read() -> str fails { DesktopError };
-}
-
-// Stub MUST fail closed — never fake success.
-pub layer DesktopBackend.Stub: DesktopBackend {
-    fn screenshot() -> str fails { DesktopError } {
-        fail .Unavailable
-    }
-    fn act(move _action: str) -> bool { false }
-    fn clipboard_read() -> str fails { DesktopError } {
-        fail .Unavailable
-    }
-}
-
-// Gate 8: Parakeet/Whisper STT + Silero VAD + Piper TTS.
-pub service VoiceBackend default VoiceBackend.Stub {
-    fn backends() -> Vec<str>;
-    fn speak(text: str, voice_ix: u64) -> bool;
-    fn stop_speaking();
-    fn preview(sample: Sample) -> bool;
-    fn stop_preview();
-}
-
-pub layer VoiceBackend.Stub: VoiceBackend {
-    fn backends() -> Vec<str> { [] }
-    fn speak(_text: str, _voice_ix: u64) -> bool { false }
-    fn stop_speaking() {}
-    fn preview(_sample: Sample) -> bool { false }
-    fn stop_preview() {}
+    fn open(mut _b: ModelState) {}
+    fn poll(mut _b: ModelState) -> Vec<HostEvent> { [] }
+    fn start_task(mut _b: ModelState, _req: TaskStart) -> bool { false }
+    fn cancel(mut _b: ModelState) {}
+    fn kill(mut _b: ModelState) {}
+    fn unlock(mut _b: ModelState, _generation: u64) {}
+    fn speak(mut _b: ModelState, _req: SpeechStart) -> bool { false }
+    fn hush(mut _b: ModelState) {}
+    fn close(mut _b: ModelState) {}
+    fn voices() -> DiscoverySnapshot { DiscoverySnapshot.empty() }
+    fn recipients() -> Vec<Recipient> { [] }
+    fn revoke(_r: Recipient) -> bool { false }
 }
 
 // Gate 5 (real local store): ~/.config/bloody-stoop/.env (0700 dir, 0600 file, atomic rename).
@@ -117,7 +148,6 @@ pub service ConfigStore default ConfigStore.Fs {
     fn load_config() -> StoredConfig fails { ConfigError };
     fn save_provider(req: SaveRequest) -> SaveResult fails { ConfigError };
     fn clear_key(field: Field) -> ClearResult fails { ConfigError };
-    fn model_status() -> DiscoverySnapshot;
 }
 
 priv const PROVIDER_ENV_KEY: str = "BLOODY_STOOP_PROVIDER"
@@ -729,9 +759,5 @@ pub layer ConfigStore.Fs: ConfigStore needs { std.sys.Fs, std.sys.Env, std.os.Li
             "Key removed."
         }
         ClearResult { config: move cfg, feedback: move msg }
-    }
-
-    fn model_status() -> DiscoverySnapshot {
-        discover_default_models()
     }
 }

@@ -17,6 +17,13 @@ pub struct Chat {
     priv host: Option<str>,
     priv rpm: u64 = 0,
     priv silence_ms: u64 = 30_000,
+    // How the user's last task went, so a follow-up can say "it". Data for the core, never an instruction.
+    pub previous: Option<Previous> = .None,
+}
+
+pub struct Previous {
+    pub task: str,
+    pub outcome: str,
 }
 
 @derive(Copy)

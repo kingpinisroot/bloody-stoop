@@ -498,3 +498,26 @@ test "cancelled_task_is_terminal_before_http" {
         assert !run.prepared && http.ClientStubCtrl.request_count() == 0
     }
 }
+
+test "consent_is_listed_and_can_be_revoked_per_host" {
+    provide { std.sys.SystemFs, std.os.Libc, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Random.Live } {
+        let root = test_dir()?
+        defer discard_dir(root)
+        assert consent_entries()?.is_empty()
+        let one = fixture()
+        let two = fixture()
+        two.host = .Some("two.example")
+        consent(directory(false)?,one,true)?
+        consent(directory(false)?,two,true)?
+        assert consent_entries()?.len() == 2
+        // A name that does not match changes nothing.
+        revoke_consent(provider_name(two),"three.example")?
+        assert consent_entries()?.len() == 2
+        revoke_consent(provider_name(two),"two.example")?
+        let path = directory(false)?
+        let asked = try consent(path,two,false)
+        assert asked is .Err(.ConsentRequired)
+        consent(directory(false)?,one,false)?
+        assert consent_entries()?.len() == 1
+    }
+}

@@ -38,7 +38,7 @@ test "is_base_url_table" {
 }
 
 test "provider_save_validation_order_and_messages" {
-    provide { bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, ModelBackend.Stub, VoiceBackend.Stub, ConfigStore.Fs } {
+    provide { bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, ModelBackend.Stub, ConfigStore.Fs } {
         let root = mk_temp_root("prov-val")?
         defer { let _ = rm_temp_root(root) }
         std.sys.Env.Test.set("XDG_CONFIG_HOME", root)
@@ -128,7 +128,6 @@ priv layer ConfigStore.AlwaysFail: ConfigStore {
     fn load_config() -> StoredConfig fails { ConfigError } { fail .IoFailed }
     fn save_provider(_req: SaveRequest) -> SaveResult fails { ConfigError } { fail .IoFailed }
     fn clear_key(_field: Field) -> ClearResult fails { ConfigError } { fail .IoFailed }
-    fn model_status() -> DiscoverySnapshot { DiscoverySnapshot.empty() }
 }
 
 test "saved_key_never_in_state_debug_or_feedback" {
@@ -140,7 +139,7 @@ test "saved_key_never_in_state_debug_or_feedback" {
     assert !shown.contains(secret)
 
     // Failing store must NEVER echo secret in feedback or Show output
-    provide { bloody_stoop.HardGuard.Strict, ModelBackend.Stub, VoiceBackend.Stub, ConfigStore.AlwaysFail } {
+    provide { bloody_stoop.HardGuard.Strict, ModelBackend.Stub, ConfigStore.AlwaysFail } {
         let s = AppState {}
         let cmds = ui.Cmds.new<Msg>()
         on(mut s, .ProviderFieldChange { field: .Url, text: "http://localhost:11434/v1" }, mut cmds)
@@ -163,7 +162,7 @@ test "saved_key_never_in_state_debug_or_feedback" {
     }
 
     // Successful save clears typed secrets and preserves Url/Model
-    provide { bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, ModelBackend.Stub, VoiceBackend.Stub, ConfigStore.Fs } {
+    provide { bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, ModelBackend.Stub, ConfigStore.Fs } {
         let root = mk_temp_root("prov-redact")?
         defer { let _ = rm_temp_root(root) }
         std.sys.Env.Test.set("XDG_CONFIG_HOME", root)

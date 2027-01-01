@@ -123,8 +123,10 @@ priv fn attach(mut l: Loop, pic: Screenshot, tip: str) -> Vec<str> {
         if l.turns[i].image_id=="" { continue }
         count+=1
         if count>l.max_pictures {
-            pruned.push(std.mem.replace(mut l.turns[i].image_id,""))
+            let id=std.mem.replace(mut l.turns[i].image_id,"")
             l.turns[i].mime=""
+            // Equal screens share one id. The host drops the bytes of a listed id.
+            if !(l.turns.any { t => t.image_id==id }) { pruned.push(move id) }
         }
     }
     pruned.reverse()

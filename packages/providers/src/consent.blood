@@ -163,3 +163,27 @@ priv fn consent(path: str, chat: Chat, agree: bool) needs { std.os.Libc, std.sys
     store.allowed.push(Recipient { provider: provider_name(chat), host: host.clone(), at: std.time.format_rfc3339(std.sys.Clock.wall()) })
     replace_file(dir,"consent.json",std.json.encode(store))?
 }
+
+pub struct ConsentEntry { pub provider: str, pub host: str }
+
+// Every provider and host the user agreed to send screenshots to.
+pub fn consent_entries() -> Vec<ConsentEntry> needs { std.os.Libc, std.sys.Fs, std.sys.Env } fails { ProviderError } {
+    let store = allowed(read_file(directory(false)?,"consent.json")?)?
+    let out: Vec<ConsentEntry> = []
+    for item in store.allowed { out.push(ConsentEntry { provider: item.provider.clone(), host: item.host.clone() }) }
+    out
+}
+
+pub fn revoke_consent(provider: str, host: str) needs { std.os.Libc, std.sys.Fs, std.sys.Env } fails { ProviderError } {
+    let dir = locked(directory(false)?)?
+    defer dir.close_quiet()
+    let store = allowed(read_at(dir,"consent.json")?)?
+    let kept: Vec<Recipient> = []
+    for item in store.allowed {
+        if item.provider != provider || item.host != host {
+            kept.push(Recipient { provider: item.provider.clone(), host: item.host.clone(), at: item.at.clone() })
+        }
+    }
+    if kept.len() == store.allowed.len() { return }
+    replace_file(dir,"consent.json",std.json.encode(Consents { allowed: move kept }))?
+}

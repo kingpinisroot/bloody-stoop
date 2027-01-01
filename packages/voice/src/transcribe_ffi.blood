@@ -68,6 +68,7 @@ priv extern service TranscribeNative {
     fn vad_reset(vad: u64) -> i32 = "bst_vad_reset"
     fn abi_size(which: i32) -> u64 = "bst_abi_size"
     fn abi_align(which: i32) -> u64 = "bst_abi_align"
+    fn recorder_pipe(pid: i32) -> i32 = "bst_recorder_pipe"
 }
 
 // Root wiring bundle: a foreign root (app main/tests) provides this

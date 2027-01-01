@@ -1,0 +1,20 @@
+[Desktop Entry]
+Type=Application
+Name=bloody-stoop
+GenericName=Desktop Agent
+GenericName[de]=Desktop-Agent
+Comment=Give your GNOME desktop a task and watch it happen
+Comment[de]=Gib deinem GNOME-Desktop eine Aufgabe und schau zu
+Exec=bloody-stoop-app
+Icon=io.github.kingpinisroot.bloody_stoopd
+Terminal=false
+Categories=Utility;
+Keywords=agent;assistant;automation;ai;ki;
+StartupWMClass=Bloody-stoop-app
+StartupNotify=true
+Actions=stop;
+
+[Desktop Action stop]
+Name=Stop everything
+Name[de]=Alles stoppen
+Exec=bloody-stoop-app kill

@@ -311,7 +311,7 @@ priv fn start_devices(mut s: ActiveSession) needs { DesktopShim, DesktopIO } fai
     }
     for _ in s.streams {
         let handle = DesktopIO.portal_fd_begin(s.path.view_of(),false)
-        if handle == 0 { fail rpc_error(RPC_ERR_PORTAL, "Cannot open PipeWire remote") }
+        if handle == 0 { fail rpc_error(RPC_ERR_CAPTURE, "Cannot open PipeWire remote") }
         remotes.push((handle,-1))
     }
     let eis_deadline: u64 = 0
@@ -348,7 +348,7 @@ priv fn start_devices(mut s: ActiveSession) needs { DesktopShim, DesktopIO } fai
                 if remotes[i].1 >= 0 { continue }
                 let fd: i32 = -1
                 let result = DesktopIO.portal_fd_poll(remotes[i].0,mut fd)
-                if result < 0 { fail rpc_error(RPC_ERR_PORTAL, "Cannot open PipeWire remote") }
+                if result < 0 { fail rpc_error(RPC_ERR_CAPTURE, "Cannot open PipeWire remote") }
                 if result == 0 { all_open = false }
                 else { remotes[i].1 = fd }
             }

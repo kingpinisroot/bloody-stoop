@@ -231,7 +231,7 @@ priv fn make_tool_result(jr: JobResult) -> mcp.Tool.Result {
 }
 
 pub fn dispatch_mcp_call(mut session: mcp.Session, mut mgr: JobManager, move call: mcp.Tool.Call)
-    needs { bloody_stoop.HardGuard, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, DaemonRpc, HostModel }
+    needs { bloody_stoop.HardGuard, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, DaemonRpc, HostModel, HostProgress, std.sys.Clock }
 {
     // Defense-in-depth initialize gate: never execute tools unless session phase is Ready.
     if !(session.phase() is .Ready { .. }) {
@@ -307,7 +307,7 @@ pub fn dispatch_mcp_call(mut session: mcp.Session, mut mgr: JobManager, move cal
 }
 
 pub fn serve_mcp_stdio(yes_screenshots: bool) -> u8
-    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, bloody_stoop.HardGuard, DaemonRpc, HostModel }
+    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, bloody_stoop.HardGuard, DaemonRpc, HostModel, HostProgress, std.sys.Clock }
 {
     let session = new_mcp_session() catch {
         mcp.Error { .. } => {

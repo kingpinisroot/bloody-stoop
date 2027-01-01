@@ -4,6 +4,7 @@
 #include <poll.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -79,4 +80,14 @@ int64_t bsa_send(int32_t fd, const unsigned char *buf, size_t len, uint64_t end)
 int64_t bsa_recv(int32_t fd, unsigned char *buf, size_t len, uint64_t end) {
     if (!ready(fd, POLLIN, end)) return -1;
     return recv(fd, buf, len, MSG_DONTWAIT);
+}
+
+// GNOME draws no title bar for this toolkit on Wayland: no close button, no way
+// to move the window. Through XWayland it does. Runs before any other thread.
+int32_t bsa_prefer_x11(void) {
+    const char *x = getenv("DISPLAY");
+    if (!x || !*x) return 0;
+    unsetenv("WAYLAND_DISPLAY");
+    unsetenv("WAYLAND_SOCKET");
+    return 1;
 }

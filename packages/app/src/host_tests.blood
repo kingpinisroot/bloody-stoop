@@ -290,6 +290,9 @@ pub layer FakeHostModel: HostModel {
             if s.script == 7 {
                 return .Ok(.Steps(r#"{"status":"ask","ask_prompt":{"title":"Approval","text":"Also: abc"},"steps":[{"step_index":1,"ask":"confirm","hard_guard_blocked":false,"run":[["input.key",{"keys":"a"}]]},{"step_index":2,"hard_guard_blocked":false,"seconds":2}]}"#))
             }
+            if s.script == 16 {
+                return .Ok(.Steps(r#"{"status":"act","steps":[{"step_index":1,"hard_guard_blocked":false,"seconds":3},{"step_index":2,"hard_guard_blocked":false,"run":[["input.key",{"keys":"a"}]]}]}"#))
+            }
             if s.script == 8 {
                 return .Ok(.Steps(r#"{"status":"act","steps":[{"step_index":1,"hard_guard_blocked":false,"run":[["input.key",{"keys":"a"}],["shell.run",{}]]}]}"#))
             }
@@ -368,7 +371,7 @@ test "host_execute_run_allowlist_and_gating" {
 }
 
 test "instant_done_only_after_daemon_execution" {
-    provide { bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.os.Libc, FakeDaemonRpcOk, HostModel.Unavailable } {
+    provide { bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.os.Libc, FakeDaemonRpcOk, HostModel.Unavailable, HostProgress.Silent, std.sys.Clock.Test } {
         std.sys.Env.Test.set("XDG_RUNTIME_DIR", "/run/user/1000")
         let mgr = JobManager.new(false, "/home/user")
         let res = mgr.run_task(TaskRequest { task: "scroll down", wait: true }, .All)
@@ -408,7 +411,7 @@ test "gate8b_session_start_killed_ok_reply_is_not_a_confirmed_session" {
 // a broken connection leaves the execution state uncertain. The instant
 // job must report that honestly instead of claiming "Not executed".
 test "instant_connection_loss_after_send_is_unconfirmed_not_not_executed" {
-    provide { bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Process.Test, std.sys.Env.Test, std.os.Libc, FakeDaemonRpcIoAfterStart, HostModel.Unavailable } {
+    provide { bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Process.Test, std.sys.Env.Test, std.os.Libc, FakeDaemonRpcIoAfterStart, HostModel.Unavailable, HostProgress.Silent, std.sys.Clock.Test } {
         std.sys.Env.Test.set("XDG_RUNTIME_DIR", "/run/user/1000")
         let mgr = JobManager.new(false, "/home/user")
         let res = mgr.run_task(TaskRequest { task: "scroll down", wait: true }, .All)
@@ -423,7 +426,7 @@ test "instant_connection_loss_after_send_is_unconfirmed_not_not_executed" {
 }
 
 test "host_model_happy_path" {
-    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, FakeDaemonRpcOk, FakeHostModel } {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, FakeDaemonRpcOk, FakeHostModel, HostProgress.Silent, std.sys.Clock.Test } {
         std.sys.Env.Test.set("XDG_RUNTIME_DIR", "/run/user/1000")
         let mgr = JobManager.new(true, "/home/user")
         let conn = DaemonConn.new()
@@ -443,7 +446,7 @@ test "host_model_happy_path" {
 }
 
 test "host_model_rejects_first_step_index_two_before_approval_or_input" {
-    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, FakeDaemonRpcOk, FakeHostModel } {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, FakeDaemonRpcOk, FakeHostModel, HostProgress.Silent, std.sys.Clock.Test } {
         std.sys.Env.Test.set("XDG_RUNTIME_DIR", "/run/user/1000")
         let mgr = JobManager.new(true, "/home/user")
         let conn = DaemonConn.new()
@@ -460,7 +463,7 @@ test "host_model_rejects_first_step_index_two_before_approval_or_input" {
 }
 
 test "host_model_restarts_indexes_per_batch" {
-    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, FakeDaemonRpcOk, FakeHostModel } {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, FakeDaemonRpcOk, FakeHostModel, HostProgress.Silent, std.sys.Clock.Test } {
         std.sys.Env.Test.set("XDG_RUNTIME_DIR", "/run/user/1000")
         let mgr = JobManager.new(true, "/home/user")
         let conn = DaemonConn.new()
@@ -476,7 +479,7 @@ test "host_model_restarts_indexes_per_batch" {
 }
 
 test "host_model_refresh_then_two_batches" {
-    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, FakeDaemonRpcOk, FakeHostModel } {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, FakeDaemonRpcOk, FakeHostModel, HostProgress.Silent, std.sys.Clock.Test } {
         std.sys.Env.Test.set("XDG_RUNTIME_DIR", "/run/user/1000")
         let mgr = JobManager.new(true, "/home/user")
         let conn = DaemonConn.new()
@@ -494,7 +497,7 @@ test "host_model_refresh_then_two_batches" {
 }
 
 test "host_model_partial_failure_keeps_prefix_and_stops" {
-    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, FakeDaemonRpcPartialInput, FakeHostModel } {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, FakeDaemonRpcPartialInput, FakeHostModel, HostProgress.Silent, std.sys.Clock.Test } {
         std.sys.Env.Test.set("XDG_RUNTIME_DIR", "/run/user/1000")
         let mgr = JobManager.new(true, "/home/user")
         let conn = DaemonConn.new()
@@ -515,7 +518,7 @@ test "host_model_partial_failure_keeps_prefix_and_stops" {
 }
 
 test "host_model_final_feedback_error_preserves_input_warning" {
-    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, FakeDaemonRpcPartialInput, FakeHostModel } {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, FakeDaemonRpcPartialInput, FakeHostModel, HostProgress.Silent, std.sys.Clock.Test } {
         std.sys.Env.Test.set("XDG_RUNTIME_DIR", "/run/user/1000")
         let mgr = JobManager.new(true, "/home/user")
         let conn = DaemonConn.new()
@@ -538,7 +541,7 @@ test "host_model_final_feedback_error_preserves_input_warning" {
 }
 
 test "host_model_final_feedback_error_preserves_cancellation" {
-    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, FakeDaemonRpcPartialInput, FakeHostModel } {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, FakeDaemonRpcPartialInput, FakeHostModel, HostProgress.Silent, std.sys.Clock.Test } {
         std.sys.Env.Test.set("XDG_RUNTIME_DIR", "/run/user/1000")
         let mgr = JobManager.new(true, "/home/user")
         let conn = DaemonConn.new()
@@ -562,7 +565,7 @@ test "host_model_final_feedback_error_preserves_cancellation" {
 }
 
 test "host_model_final_feedback_error_preserves_decline" {
-    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, FakeDaemonRpcDeny, FakeHostModel } {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, FakeDaemonRpcDeny, FakeHostModel, HostProgress.Silent, std.sys.Clock.Test } {
         std.sys.Env.Test.set("XDG_RUNTIME_DIR", "/run/user/1000")
         let mgr = JobManager.new(true, "/home/user")
         let conn = DaemonConn.new()
@@ -584,7 +587,7 @@ test "host_model_final_feedback_error_preserves_decline" {
 }
 
 test "host_model_decline_then_final_feedback_cancelled_stays_stopped" {
-    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, FakeDaemonRpcDeny, FakeHostModel } {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, FakeDaemonRpcDeny, FakeHostModel, HostProgress.Silent, std.sys.Clock.Test } {
         std.sys.Env.Test.set("XDG_RUNTIME_DIR", "/run/user/1000")
         let mgr = JobManager.new(true, "/home/user")
         let conn = DaemonConn.new()
@@ -607,7 +610,7 @@ test "host_model_decline_then_final_feedback_cancelled_stays_stopped" {
 }
 
 test "host_model_changed_then_final_feedback_cancelled_becomes_cancelled" {
-    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, FakeDaemonRpcChanged, FakeHostModel } {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, FakeDaemonRpcChanged, FakeHostModel, HostProgress.Silent, std.sys.Clock.Test } {
         std.sys.Env.Test.set("XDG_RUNTIME_DIR", "/run/user/1000")
         let mgr = JobManager.new(true, "/home/user")
         let conn = DaemonConn.new()
@@ -630,7 +633,7 @@ test "host_model_changed_then_final_feedback_cancelled_becomes_cancelled" {
 }
 
 test "host_model_rejects_index_two_across_batches_before_input" {
-    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, FakeDaemonRpcOk, FakeHostModel } {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, FakeDaemonRpcOk, FakeHostModel, HostProgress.Silent, std.sys.Clock.Test } {
         std.sys.Env.Test.set("XDG_RUNTIME_DIR", "/run/user/1000")
         let mgr = JobManager.new(true, "/home/user")
         let conn = DaemonConn.new()
@@ -647,7 +650,7 @@ test "host_model_rejects_index_two_across_batches_before_input" {
 }
 
 test "host_model_rejects_index_gap_within_batch" {
-    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, FakeDaemonRpcOk, FakeHostModel } {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, FakeDaemonRpcOk, FakeHostModel, HostProgress.Silent, std.sys.Clock.Test } {
         std.sys.Env.Test.set("XDG_RUNTIME_DIR", "/run/user/1000")
         let mgr = JobManager.new(true, "/home/user")
         let conn = DaemonConn.new()
@@ -664,7 +667,7 @@ test "host_model_rejects_index_gap_within_batch" {
 }
 
 test "host_model_deny_never_executes" {
-    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, FakeDaemonRpcDeny, FakeHostModel } {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, FakeDaemonRpcDeny, FakeHostModel, HostProgress.Silent, std.sys.Clock.Test } {
         std.sys.Env.Test.set("XDG_RUNTIME_DIR", "/run/user/1000")
         let mgr = JobManager.new(true, "/home/user")
         let conn = DaemonConn.new()
@@ -683,7 +686,7 @@ test "host_model_deny_never_executes" {
 }
 
 test "host_model_blocked_never_executes" {
-    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, FakeDaemonRpcOk, FakeHostModel } {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, FakeDaemonRpcOk, FakeHostModel, HostProgress.Silent, std.sys.Clock.Test } {
         std.sys.Env.Test.set("XDG_RUNTIME_DIR", "/run/user/1000")
         let mgr = JobManager.new(true, "/home/user")
         let conn = DaemonConn.new()
@@ -700,7 +703,7 @@ test "host_model_blocked_never_executes" {
 }
 
 test "host_model_cancel_before_execution" {
-    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, FakeDaemonRpcOk, FakeHostModel } {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, FakeDaemonRpcOk, FakeHostModel, HostProgress.Silent, std.sys.Clock.Test } {
         std.sys.Env.Test.set("XDG_RUNTIME_DIR", "/run/user/1000")
         let mgr = JobManager.new(true, "/home/user")
         mgr.cancel_requested = true
@@ -718,7 +721,7 @@ test "host_model_cancel_before_execution" {
 }
 
 test "host_model_capture_error_fails_closed" {
-    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, FakeDaemonRpcNoShot, FakeHostModel } {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, FakeDaemonRpcNoShot, FakeHostModel, HostProgress.Silent, std.sys.Clock.Test } {
         std.sys.Env.Test.set("XDG_RUNTIME_DIR", "/run/user/1000")
         let mgr = JobManager.new(true, "/home/user")
         let conn = DaemonConn.new()
@@ -757,7 +760,7 @@ test "host_no_fake_control" {
 }
 
 test "host_async_rejected_before_input" {
-    provide { bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.os.Libc, FakeDaemonRpcOk, HostModel.Unavailable } {
+    provide { bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.os.Libc, FakeDaemonRpcOk, HostModel.Unavailable, HostProgress.Silent, std.sys.Clock.Test } {
         std.sys.Env.Test.set("XDG_RUNTIME_DIR", "/run/user/1000")
         let mgr = JobManager.new()
         for task in ["scroll down", "describe the desktop"] {
@@ -768,7 +771,7 @@ test "host_async_rejected_before_input" {
 }
 
 test "host_denied_core_instant" {
-    provide { bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.os.Libc, FakeDaemonRpcDeny, HostModel.Unavailable } {
+    provide { bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.os.Libc, FakeDaemonRpcDeny, HostModel.Unavailable, HostProgress.Silent, std.sys.Clock.Test } {
         std.sys.Env.Test.set("XDG_RUNTIME_DIR", "/run/user/1000")
         let mgr = JobManager.new(true)
         let res = mgr.run_task(TaskRequest { task: "press delete" })
@@ -776,15 +779,23 @@ test "host_denied_core_instant" {
     }
 }
 
-priv fn check_host_script(script: u64, expected: str) needs { std.sys.Env, std.sys.Process, DaemonRpc, HostModel } {
+priv fn check_host_script(script: u64, expected: str) needs { std.sys.Env, std.sys.Process, DaemonRpc, HostModel, HostProgress, std.sys.Clock } {
         let mgr = JobManager.new(true)
         let conn = DaemonConn.new()
         let model = ModelConn.new()
         model.script = script
         let out = run_host_model_task(mut mgr, mut conn, mut model, "test", false, "", false)
-        if script == 4 || script == 7 || script == 8 { assert conn.next_id == 2 }
+        if script == 4 || script == 8 { assert conn.next_id == 2 }
         assert out.state == expected
-        if expected == "done" { assert out.steps_done == 1 }
+        if script == 4 {
+            // Nothing was sent, and the model learns why instead of losing the task.
+            assert out.steps_done == 0 && model.submit_calls == 2
+            assert model.last_results.contains("Holding is not available here")
+            assert !model.last_results.contains("Done.")
+        } else if script == 7 {
+            assert out.steps_done == 2
+            assert model.last_results.contains(r#"{"step_index":2,"result":"Done."}"#)
+        } else if expected == "done" { assert out.steps_done == 1 }
         if script == 9 { assert out.text == "Done." && model.prepare_calls == 2 }
         if script == 5 {
             assert model.last_results.contains("Failed: Unconfirmed.")
@@ -796,21 +807,21 @@ priv fn check_host_script(script: u64, expected: str) needs { std.sys.Env, std.s
 }
 
 test "host_prompt_context" {
-    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, FakeDaemonRpcOk, FakeHostModel } {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, FakeDaemonRpcOk, FakeHostModel, HostProgress.Silent, std.sys.Clock.Test } {
         std.sys.Env.Test.set("XDG_RUNTIME_DIR", "/run/user/1000")
         check_host_script(2, "done")
     }
 }
 
 test "host_hold_boundary" {
-    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, FakeDaemonRpcOk, FakeHostModel } {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, FakeDaemonRpcOk, FakeHostModel, HostProgress.Silent, std.sys.Clock.Test } {
         std.sys.Env.Test.set("XDG_RUNTIME_DIR", "/run/user/1000")
-        check_host_script(4, "stopped")
+        check_host_script(4, "done")
     }
 }
 
 test "host_partial_failure" {
-    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, FakeDaemonRpcOk, FakeHostModel } {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, FakeDaemonRpcOk, FakeHostModel, HostProgress.Silent, std.sys.Clock.Test } {
         std.sys.Env.Test.set("XDG_RUNTIME_DIR", "/run/user/1000")
         check_host_script(5, "error")
     }
@@ -841,7 +852,7 @@ test "host_cancel_requires_daemon_ack" {
 }
 
 test "host_model_echo_redaction" {
-    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, FakeDaemonRpcOk, FakeHostModel } {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, FakeDaemonRpcOk, FakeHostModel, HostProgress.Silent, std.sys.Clock.Test } {
         std.sys.Env.Test.set("XDG_RUNTIME_DIR", "/run/user/1000")
         let mgr = JobManager.new(true)
         let conn = DaemonConn.new()
@@ -856,7 +867,7 @@ test "host_model_echo_redaction" {
 }
 
 test "host_unavailable_skips_session" {
-    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, FakeDaemonRpcOk, HostModel.Unavailable } {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, FakeDaemonRpcOk, HostModel.Unavailable, HostProgress.Silent, std.sys.Clock.Test } {
         std.sys.Env.Test.set("XDG_RUNTIME_DIR", "/run/user/1000")
         let mgr = JobManager.new(true)
         let conn = DaemonConn.new()
@@ -877,15 +888,28 @@ test "host_reject_confirm_held" {
     }
 }
 
-test "host_wait_preflight" {
-    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, FakeDaemonRpcOk, FakeHostModel } {
+test "host_timed_wait_runs_in_order" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Test, FakeDaemonRpcOk, FakeHostModel, HostProgress.Silent } {
         std.sys.Env.Test.set("XDG_RUNTIME_DIR", "/run/user/1000")
-        check_host_script(7, "stopped")
+        let before = std.sys.Clock.now()
+        check_host_script(7, "done")
+        assert std.sys.Clock.now() - before == 2_000_000_000
+    }
+}
+
+test "host_wait_preflight" {
+    for step in [r#"{"seconds":1}"#, r#"{"seconds":10}"#] {
+        let .Ok(doc) = try std.json.Doc.parse(step) else { assert false; return }
+        assert wait_ms(doc.root()) is .Some(_)
+    }
+    for step in [r#"{"seconds":0}"#, r#"{"seconds":-1}"#, r#"{"seconds":11}"#, r#"{"seconds":"2"}"#, r#"{"seconds":null}"#, r#"{}"#, r#"{"seconds":2,"run":[["input.key",{"keys":"a"}]]}"#] {
+        let .Ok(doc) = try std.json.Doc.parse(step) else { assert false; return }
+        assert wait_ms(doc.root()) is .None
     }
 }
 
 test "host_descriptor_preflight" {
-    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, FakeDaemonRpcOk, FakeHostModel } {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, FakeDaemonRpcOk, FakeHostModel, HostProgress.Silent, std.sys.Clock.Test } {
         std.sys.Env.Test.set("XDG_RUNTIME_DIR", "/run/user/1000")
         check_host_script(8, "stopped")
     }
@@ -909,7 +933,7 @@ test "host_invalid_late_params" {
 }
 
 test "host_old_screenshot_not_returned" {
-    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, FakeDaemonRpcOk, FakeHostModel } {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, FakeDaemonRpcOk, FakeHostModel, HostProgress.Silent, std.sys.Clock.Test } {
         std.sys.Env.Test.set("XDG_RUNTIME_DIR", "/run/user/1000")
         check_host_script(9, "done")
     }

@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -2699,6 +2700,18 @@ int32_t bs_unix_listen_anchored(const uint8_t *base_dir,
         g_free(sub);
         g_free(sname);
         return dirfd;
+    }
+
+    // Two starts at once must not both see a stale socket. Closing dirfd unlocks.
+    while (flock(dirfd, LOCK_EX) < 0) {
+        if (errno == EINTR) continue;
+        int e = errno;
+        close(dirfd);
+        g_free(base);
+        g_free(sub);
+        g_free(sname);
+        copy_err(err_buf, err_cap, "cannot lock socket directory");
+        return -e;
     }
 
     char full_path[256];

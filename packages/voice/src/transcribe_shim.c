@@ -702,6 +702,20 @@ uint64_t bst_abi_size(int which) {
     return (uint64_t)transcribe_abi_struct_size((transcribe_abi_struct)which);
 }
 
+/* Room for audio while the recorder's reader is busy. Our own child's
+ * stdout pipe; returns its real size in bytes, or 0. */
+int bst_recorder_pipe(int pid) {
+    char path[40];
+    if (pid <= 0) return 0;
+    snprintf(path, sizeof path, "/proc/%d/fd/1", pid);
+    int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) return 0;
+    (void)fcntl(fd, F_SETPIPE_SZ, 1 << 20);
+    int size = fcntl(fd, F_GETPIPE_SZ);
+    close(fd);
+    return size > 0 ? size : 0;
+}
+
 uint64_t bst_abi_align(int which) {
     if (which < 0 || which > 33) return 0;
     return (uint64_t)transcribe_abi_struct_align((transcribe_abi_struct)which);

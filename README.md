@@ -14,27 +14,28 @@ offline to see what it would do without moving your mouse.
   <a href="#which-program-do-i-run"><img alt="Desktop: GNOME Wayland" src="https://img.shields.io/badge/Desktop-GNOME%20Wayland-4A86CF?style=for-the-badge&amp;logo=gnome&amp;logoColor=white"></a>
   <a href="#quickstart"><img alt="Written in Blood" src="https://img.shields.io/badge/Written%20in-Blood-B91C35?style=for-the-badge"></a>
   <br>
-  <a href="#desktop-test-package"><img alt="App version: 0.1.0-blood" src="https://img.shields.io/badge/Version-0.1.0--blood-007EC6?style=for-the-badge"></a>
+  <a href="#desktop-test-package"><img alt="App version: 0.2.0-blood" src="https://img.shields.io/badge/Version-0.2.0--blood-007EC6?style=for-the-badge"></a>
   <a href="https://github.com/kingpinisroot/bloody-stoop/archive/refs/heads/main.zip"><img alt="Download source code as ZIP" src="https://img.shields.io/badge/Download-Source%20ZIP-238636?style=for-the-badge&amp;logo=github&amp;logoColor=white"></a>
   <a href="https://kingpinisroot.github.io/bloody-stoop/"><img alt="Website: bloody-stoop" src="https://img.shields.io/badge/Website-bloody--stoop-0F766E?style=for-the-badge&amp;logo=githubpages&amp;logoColor=white"></a>
 </p>
 
-> **Experimental.** Use the text CLI for live tasks. The GUI currently
-> simulates model and desktop interactions. The full path from GNOME portal
-> access through an external model to real input still needs verification.
+> **Experimental.** The control center runs real tasks. The whole path, from
+> GNOME's dialogs to typed text, passes in a private GNOME session with a
+> scripted local model. An external model on a real desktop still needs
+> verification.
 
 [Quickstart](#quickstart) · [Desktop setup](#desktop-test-package) ·
 [Security](#security) · [Protocol](#ndjson-v1-stdio-protocol) · [Tests](#tests)
 
-<p align="center"><img src="assets/control-center.png" alt="The control center in the browser demo, from ready to locked by the kill switch" width="820"></p>
-<p align="center"><em>The browser demo uses scripted replies and simulated input.</em></p>
+<p align="center"><img src="assets/native-app.png" alt="Left: the native control center after typing “Hello, penguin!” into a text editor. Right: a GNOME notification asks to allow or deny a step" width="820"></p>
+<p align="center"><em>The native app in a private GNOME test session with a scripted model. Left: a finished task. Right: a step waiting for approval.</em></p>
 
 ## Which program do I run?
 
 | Program | Role |
 | --- | --- |
 | [`bloody-stoop`](src/) | Headless NDJSON core. Reads model output, plans steps, applies the Hard Guard and tracks progress. It cannot move your mouse or contact a provider. |
-| [`bloody-stoop-app`](packages/app/) | CLI, MCP server and voice sessions. Coordinates the [provider](packages/providers/), the core and the daemon. Keep the core executable beside the app. |
+| [`bloody-stoop-app`](packages/app/) | Control center, CLI, MCP server and voice sessions. Without arguments it opens the window. Coordinates the [provider](packages/providers/), the core and the daemon. Keep the core executable beside the app. |
 | [`bloody-stoop-desktop`](packages/desktop/) | GNOME Wayland daemon. Handles portal sessions, PipeWire capture, EIS input, clipboard, approvals and the kill switch over a private Unix socket. |
 
 The workspace also includes the [control center](packages/gui/) and
@@ -92,7 +93,7 @@ printf '%s\n' \
 
 ## Desktop test package
 
-The local **Ubuntu 26.04 amd64** package reports app version `0.1.0-blood`.
+The local **Ubuntu 26.04 amd64** package reports app version `0.2.0-blood`.
 It is specific to the development machine. Even CLI commands require the
 matching `/usr/local/lib/libwgpu_native.so`. The installer checks its hash
 once. The library remains user-writable outside the package, and its
@@ -103,16 +104,21 @@ Read the [package guide](packaging/deb/README.md) for prerequisites,
 installation and removal. To rebuild locally, run `packaging/deb/build.sh`
 from the repository root. It takes the build lock, checks the extracted
 package and writes
-`target/bloody-stoop_0.1.0~blood+gate8b.20261231.1_amd64.deb`
+`target/bloody-stoop_0.2.0~blood+local.20261231.1_amd64.deb`
 without installing it. No models, credentials or configuration are bundled.
 
-After installation, start the daemon manually in a GNOME Wayland terminal.
+After installation, open **bloody-stoop** from the app menu.
 
-```sh
-bloody-stoop-desktop daemon
-```
+1. The window starts the daemon, or uses the one already running.
+2. Set up a provider under **Providers**. Keys stay in
+   `~/.config/bloody-stoop/.env`.
+3. Type a task. Before the first screenshot goes to a remote provider, the
+   window names the recipient and asks. You can withdraw that under Providers.
+4. In GNOME's dialog, switch on **Allow Remote Interaction**, choose a screen
+   and press Share.
 
-In a second terminal in the same session, check the connection.
+The text CLI talks to the same daemon. Without the window, start it yourself
+with `bloody-stoop-desktop daemon`.
 
 ```sh
 bloody-stoop-app status --json
@@ -121,26 +127,33 @@ bloody-stoop-app --help
 
 Expect `idle` (exit 0) when ready for requests. `unavailable` (exit 1) means
 the app could not reach the daemon. Neither status nor `doctor` verifies
-portal access. Use the full `bloody-stoop-app` name even where help shortens
-it to `bloody-stoop`. Ctrl+C stops the foreground daemon.
+portal access.
 
 ### Before a live task
 
 - **Screen privacy.** A remote model may receive screenshots. Close sensitive
   windows first. `--yes` can persist consent for that provider and canonical
   host even if desktop startup later fails. Action approvals remain separate.
-- **Execution.** Jobs run synchronously. The host checks a complete batch
-  before dispatch. Background jobs (`wait:false`), timed waits and continuing
-  with held input are unsupported. Refusal or failure ends the batch.
+- **Execution.** One task at a time. The host checks a complete batch
+  before dispatch. Background jobs (`wait:false`) and holding keys across
+  steps are unsupported. The model is told so, and nothing from that batch is
+  sent. Refusal or failure ends the task.
   `Unconfirmed` means input may already have occurred. Inspect the desktop
   before repeating an action.
-- **Emergency stop.** Run `bloody-stoop-app kill` from another terminal.
-  Check for `killed`. A failed request leaves the state uncertain. Use
-  `bloody-stoop-app unlock` interactively to confirm the current lock.
-  A blocked provider call may still be in progress.
-- **Voice.** Microphone capture needs `pw-record` from `pipewire-bin`.
-  Check the transcription backend before recording. HTTP transcription
-  can send audio off the machine.
+- **Screen sharing hangs.** `xdg-desktop-portal` 1.21.1 can block itself if
+  another program leaves D-Bus while a session starts. The window then says
+  that GNOME’s screen sharing service did not respond. No input is sent. Try
+  again, and if it keeps happening, log out and back in.
+- **Emergency stop.** Press **Stop everything** or Ctrl+K in the window, or
+  run `bloody-stoop-app kill` and check for `killed`. The lock outlives the
+  window and the daemon. Lift it in the window or with
+  `bloody-stoop-app unlock`. A failed request leaves the state uncertain.
+  `bloody-stoop kill` does nothing: that program is the core.
+- **Voice.** The window reads replies aloud but does not listen. Speak to
+  `bloody-stoop-app voice` instead and start with the name: “Stoop, scroll
+  down”. It recognises speech locally and needs `pw-record` plus models you
+  place in `~/.local/share/bloody-stoop/models` yourself. See the
+  [package guide](packaging/deb/README.md).
 
 ## NDJSON v1 stdio protocol
 
@@ -180,7 +193,7 @@ With no remembered focus and no lock, omitting `target` allows typing at the cur
 
 **Guard limitations.** The guard cannot inspect a script file, shell history or encoded text. A host that executes input is part of the trust boundary.
 
-**Prompt injection and secrets.** The prompt treats instructions in screenshots, mail and files as untrusted content. A model can still be fooled. Keep credentials and payment details out of the conversation, let the user enter them directly and keep raw screenshots, typed text and protocol bodies out of logs.
+**Prompt injection and secrets.** The prompt treats instructions in screenshots, mail and files as untrusted content. A model can still be fooled. Keep credentials and payment details out of the conversation, let the user enter them directly and keep raw screenshots, typed text and protocol bodies out of logs. Free model text appears only in the local window, without control characters and never in a log. The CLI, MCP and voice print fixed messages.
 
 ## How a task moves through the core
 
@@ -210,15 +223,20 @@ flock /tmp/bloody-stoop-build.lock bash -ec '
   blood test --show-output
   blood lint
   python3 packages/app/tests/host_socket.py -v
+  python3 packages/app/tests/daemon_lock.py -v
 '
+packages/app/tests/nested/session.sh python3 packages/app/tests/nested/window.py task
 ```
 
 ### What has been verified
 
 | Scope | Recorded result and limits |
 | --- | --- |
-| Workspace | A full run passed 744 tests and skipped 3 voice integrations. Lint exited successfully with advice. Later changes received targeted checks. |
-| Host | 17/17 [socket tests](packages/app/tests/host_socket.py) passed against a synthetic server. Separate isolated runs verified real app-to-daemon status and kill without a desktop session. |
+| Workspace | A full run passed 780 tests and skipped 3 voice integrations. Those 3 passed separately with the real speech models. Lint exited successfully with advice. |
+| Host | 17/17 [socket tests](packages/app/tests/host_socket.py) passed against a synthetic server, and 3/3 [lock tests](packages/app/tests/daemon_lock.py) against the real daemon. |
+| Control center | [Scenarios](packages/app/tests/nested/window.py) in a private headless GNOME session passed with the real window, daemon and GNOME dialogs: task, timed wait, instant command, denial, missing permission, emergency stop, closing mid-task, restart, setup and consent. The model was a scripted local server. |
+| Package | Upgrade from 0.1.0, removal, fresh install and start from the app menu passed in a disposable copy of the system. |
+| Voice | Synthetic German and English speech ran a command through the real recognition models. No microphone was used. |
 | Core vs [stoop](https://github.com/kingpinisroot/stoop) at `b74bb2e` | [823 replays](harness/replay_results.json) produced 813 identical and 10 stricter results. No looser decisions in 800,000 fuzz sequences across 4,257,359 operations. |
 | Earlier [DeepSeek streaming checks](harness/smoke_results.json) | 25/25 runs passed with recorded screenshots and mock input. These measured model replies through the core, leaving the live desktop path untested. |
 

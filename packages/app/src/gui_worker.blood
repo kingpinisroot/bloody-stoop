@@ -1,0 +1,266 @@
+namespace bloody_stoop_app
+
+// Worker processes of the control center (bloody-stoop-app --gui-worker WHAT).
+// The window never blocks: every daemon, portal and provider call runs in one
+// of these, and stopping a task means ending its process. Each writes one JSON
+// object per line to a private pipe. A task arrives on stdin, never in argv.
+
+pub const WORKER_FLAG: str = "--gui-worker"
+// DAEMON_VERSION of the desktop package this app ships with.
+priv const SERVICE_VERSION: str = "0.2.0"
+priv const WORKER_LINE_MAX: u64 = 262_144u64
+priv const WATCH_EVERY_MS: i64 = 200
+priv const WATCH_BEAT: u64 = 5u64
+priv const DAEMON_START_TRIES: u64 = 3u64
+priv const DAEMON_START_ROUNDS: u64 = 25u64
+
+@derive(Copy, Eq, Show)
+pub enum WorkerKind {
+    Watch,
+    Job,
+    Kill,
+    Cancel,
+    Unlock(u64),
+    Speak,
+    Hush,
+}
+
+pub fn parse_worker(args: [str]) -> Option<WorkerKind> {
+    if args.len() < 2u64 || args[0u64] != WORKER_FLAG { return .None }
+    if args.len() == 3u64 && args[1u64] == "unlock" {
+        let n: Option<u64> = try std.num.parse_u64(args[2u64])
+        return match n { .Some(gen) => .Some(.Unlock(gen)), .None => .None }
+    }
+    if args.len() != 2u64 { return .None }
+    match args[1u64] {
+        "watch" => .Some(.Watch),
+        "job" => .Some(.Job),
+        "kill" => .Some(.Kill),
+        "cancel" => .Some(.Cancel),
+        "speak" => .Some(.Speak),
+        "hush" => .Some(.Hush),
+        _ => .None,
+    }
+}
+
+priv fn emit(line: str) -> bool needs { std.sys.Stdio } {
+    let written = try std.sys.Stdio.write_out_no_sigpipe("$line\n")
+    written is .Ok(_)
+}
+
+// The only layer that lets model text out, and only into the control center's pipe.
+pub layer HostProgress.Pipe: HostProgress needs { std.sys.Stdio, std.sys.Env } {
+    fn phase(p: TaskPhase) -> bool { emit("{\"ev\":\"phase\",\"id\":\"${p.id()}\"}") }
+    fn step(label: str, result: str) {
+        let secrets = collect_env_secrets()
+        let _ = emit("{\"ev\":\"step\",\"label\":${escape_json(local_text(label, secrets.view_of()))},\"result\":${escape_json(result)}}")
+    }
+    fn said(text: str) {
+        let secrets = collect_env_secrets()
+        let _ = emit("{\"ev\":\"said\",\"text\":${escape_json(local_text(text, secrets.view_of()))}}")
+    }
+}
+
+priv fn read_request() -> Option<str> needs { std.sys.Stdio } {
+    let reader = std.io.StdinLineReader.new(std.io.Options.bounded(WORKER_LINE_MAX))
+    let line: Option<Option<str>> = try reader.next_line()
+    let .Some(.Some(raw)) = move line else { return .None }
+    .Some(move raw)
+}
+
+priv fn text_field(root: std.json.DocNode, name: str) -> str {
+    match root.get(name) { .Some(n) => n.as_str() ?? "", .None => "" }
+}
+
+priv fn flag_field(root: std.json.DocNode, name: str) -> bool {
+    match root.get(name) { .Some(n) => n.as_bool() ?? false, .None => false }
+}
+
+// "window" shares one window, "all" every monitor, a number that monitor;
+// anything else leaves the choice to GNOME's dialog.
+pub fn job_request(root: std.json.DocNode) -> TaskRequest {
+    let share = text_field(root, "share")
+    TaskRequest {
+        task: text_field(root, "task"),
+        access: if text_field(root, "access") == "full" { "full" } else { "safe" },
+        turbo: flag_field(root, "turbo"),
+        monitor: parse_monitor_value(share),
+        window: share == "window",
+        previous_task: text_field(root, "previous_task"),
+        previous_outcome: text_field(root, "previous_outcome"),
+    }
+}
+
+priv fn job_end_line(job_json: str) -> str {
+    let failed = "{\"ev\":\"end\",\"state\":\"error\",\"text\":\"The task failed.\"}"
+    let .Ok(doc) = try std.json.Doc.parse(job_json) else { return failed }
+    let root = doc.root()
+    let state = text_field(root, "state")
+    if state.is_empty() { return failed }
+    let text = text_field(root, "error")
+    if root.get("outcome") is .Some(oc) && oc.is_object() { text = text_field(oc, "text") }
+    let out = "{\"ev\":\"end\",\"state\":${escape_json(state)},\"text\":${escape_json(text)}"
+    if root.get("consent_required") is .Some(c) && c.is_object() {
+        out.push(",\"consent\":{\"provider\":${escape_json(text_field(c, "provider"))},\"host\":${escape_json(text_field(c, "host"))}}")
+    }
+    out.push("}")
+    out
+}
+
+priv fn run_job_worker() -> u8
+    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, bloody_stoop.HardGuard, DaemonRpc, HostModel, std.sys.Clock }
+{
+    let .Some(raw) = read_request() else { return 1u8 }
+    let .Ok(doc) = try std.json.Doc.parse(raw) else { return 1u8 }
+    let root = doc.root()
+    let req = job_request(root)
+    if req.task.trim().is_empty() { return 1u8 }
+    let mgr = JobManager.new(false, std.sys.Env.var_non_empty("HOME") ?? "/home/user")
+    if root.get("consent") is .Some(c) && c.is_object() {
+        mgr.consent_for = .Some((text_field(c, "provider"), text_field(c, "host")))
+    }
+    // Instant key chords would hit the control center itself, so only scrolling runs at once.
+    let res = provide { HostProgress.Pipe } { mgr.run_task(req, .Scroll) }
+    if emit(job_end_line(res.json)) { 0u8 } else { 1u8 }
+}
+
+priv fn result_worker(ok: bool) -> u8 needs { std.sys.Stdio } {
+    let _ = emit("{\"ev\":\"result\",\"ok\":${std.json.encode(ok)}}")
+    if ok { 0u8 } else { 1u8 }
+}
+
+// Bound to the lock generation the user saw. A newer lock refuses it.
+priv fn unlock_bound(generation: u64) -> bool needs { DaemonRpc, std.sys.Env } {
+    let .Some(reply) = control_rpc("daemon.reset", "{\"expect\":$generation}") else { return false }
+    let .Ok(doc) = try std.json.Doc.parse(reply) else { return false }
+    doc.root().len() == 1u64 && text_field(doc.root(), "state") == "idle"
+}
+
+priv fn desktop_program() -> Option<str> needs { std.sys.Process } {
+    let .Ok(exe) = try std.sys.Process.self_path() else { return .None }
+    let .Ok(dir) = try std.path.parent(exe) else { return .None }
+    .Some("$dir/bloody-stoop-desktop")
+}
+
+// The daemon outlives the window: it holds the kill lock. It refuses to
+// start twice, so an unneeded attempt ends by itself.
+priv fn start_daemon() -> bool needs { std.sys.Process } {
+    let .Some(program) = desktop_program() else { return false }
+    let cmd = std.sys.command(program)
+    cmd.args = ["daemon"]
+    cmd.cwd = "/"
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Null,
+        stderr: .Null,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: true,
+    }
+    let child = std.sys.spawn_io(cmd, opts) catch { std.sys.IoError { .. } => return false }
+    match move child.detach() {
+        .Ok(_) => true,
+        .Err(e) => {
+            let std.sys.IoDetachError { child: left, .. } = move e
+            left.abort()
+            false
+        },
+    }
+}
+
+// One status line for the window, from the daemon's own answer.
+pub fn watch_line(status: Option<str>) -> str {
+    let off = "{\"ev\":\"daemon\",\"state\":\"unavailable\"}"
+    let .Some(raw) = status else { return off }
+    let .Ok(doc) = try std.json.Doc.parse(raw) else { return off }
+    let root = doc.root()
+    let state = text_field(root, "state")
+    if state != "idle" && state != "active" && state != "busy" && state != "killed" { return off }
+    // After an update the old service keeps running, and with it perhaps a lock.
+    // It is never ended from here: an older one would forget that lock.
+    if state != "killed" && text_field(root, "version") != SERVICE_VERSION { return "{\"ev\":\"daemon\",\"state\":\"outdated\"}" }
+    let gen = match root.get("kill_generation") {
+        .Some(n) => match n.as_u64() { .Some(g) => std.json.encode(g), .None => "null" },
+        .None => "null",
+    }
+    "{\"ev\":\"daemon\",\"state\":\"$state\",\"by\":${escape_json(text_field(root, "killed_by"))},\"gen\":$gen}"
+}
+
+// Reports changes at once and a heartbeat every second, so a closed window ends it.
+priv fn run_watch_worker() -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Env, DaemonRpc } {
+    let last = ""
+    let quiet: u64 = 0
+    let tries: u64 = 0
+    let missing: u64 = 0
+    loop {
+        let status = control_rpc("daemon.status")
+        let line = watch_line(status)
+        if status is .Some(_) {
+            tries = 0
+            missing = 0
+        } else {
+            if missing % DAEMON_START_ROUNDS == 0u64 && tries < DAEMON_START_TRIES {
+                tries += 1u64
+                let _ = start_daemon()
+            }
+            missing += 1u64
+            line = if tries < DAEMON_START_TRIES || missing < tries * DAEMON_START_ROUNDS {
+                "{\"ev\":\"daemon\",\"state\":\"starting\"}"
+            } else {
+                line
+            }
+        }
+        if line != last || quiet >= WATCH_BEAT {
+            if !emit(line) { return 0u8 }
+            last = move line
+            quiet = 0
+        } else {
+            quiet += 1u64
+        }
+        std.sys.Clock.sleep(std.time.millis(WATCH_EVERY_MS))
+    }
+}
+
+priv fn run_speak_worker() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let .Some(raw) = read_request() else { return 1u8 }
+    let .Ok(doc) = try std.json.Doc.parse(raw) else { return 1u8 }
+    let root = doc.root()
+    let german = match root.get("de") { .Some(n) => n.as_u64() ?? 0u64, .None => 0u64 }
+    let english = match root.get("en") { .Some(n) => n.as_u64() ?? 3u64, .None => 3u64 }
+    let system = flag_field(root, "system")
+    let lang: bloody_stoop_voice.Language = match text_field(root, "lang") { "de" => .De, "en" => .En, _ => .Auto }
+    let text = text_field(root, "text")
+    if text.is_empty() {
+        text = if system {
+            bloody_stoop_voice.preview_text_for_system(lang)
+        } else {
+            bloody_stoop_voice.preview_text_for_voice(bloody_stoop_voice.voice_by_index(if lang == .En { english } else { german }))
+        }
+    }
+    let cfg = build_live_speaker_config(german, english, system, lang)
+    let problem = provide { bloody_stoop_voice.SpeechRunner.Live } { bloody_stoop_voice.speak_utterance(cfg, text) }
+    let ok = problem is .None
+    let _ = emit("{\"ev\":\"result\",\"ok\":${std.json.encode(ok)},\"text\":${escape_json(problem ?? "")}}")
+    if ok { 0u8 } else { 1u8 }
+}
+
+pub fn run_worker(kind: WorkerKind) -> u8
+    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Process, bloody_stoop.HardGuard, DaemonRpc, HostModel }
+{
+    match kind {
+        .Watch => run_watch_worker(),
+        .Job => run_job_worker(),
+        .Kill => {
+            let mgr = JobManager.new()
+            result_worker(!mgr.kill().is_error)
+        },
+        .Cancel => result_worker(control_rpc("safety.cancel") is .Some(_)),
+        .Unlock(generation) => result_worker(unlock_bound(generation)),
+        .Speak => run_speak_worker(),
+        .Hush => {
+            let cfg = bloody_stoop_voice.SpeakerConfig { system_bin: bloody_stoop_voice.discover_system_speaker() }
+            provide { bloody_stoop_voice.SpeechRunner.Live } { bloody_stoop_voice.stop_system_speech(cfg) }
+            0u8
+        },
+    }
+}

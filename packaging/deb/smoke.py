@@ -18,6 +18,13 @@ assert not any(p.is_symlink() for p in root.rglob("*"))
 for path in binary.iterdir():
     assert path.is_file() and stat.S_IMODE(path.stat().st_mode) == 0o755
 
+app_id = "io.github.kingpinisroot.bloody_stoopd"
+launcher = (root / f"usr/share/applications/{app_id}.desktop").read_text().splitlines()
+assert "Exec=bloody-stoop-app" in launcher and f"Icon={app_id}" in launcher
+for size in (64, 128):
+    icon = root / f"usr/share/icons/hicolor/{size}x{size}/apps/{app_id}.png"
+    assert icon.read_bytes()[16:24] == size.to_bytes(4, "big") * 2
+
 with tempfile.TemporaryDirectory(dir=root.parent) as tmp:
     home = Path(tmp)
     env = dict(HOME=tmp, XDG_RUNTIME_DIR=tmp, XDG_CONFIG_HOME=tmp + "/config",

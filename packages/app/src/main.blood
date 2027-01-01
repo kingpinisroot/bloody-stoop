@@ -3,7 +3,7 @@ namespace bloody_stoop_app
 // Unified bloody-stoop-app entry point.
 // ALWAYS enforces bloody_stoop.HardGuard.Strict (NEVER provides any weaker HardGuard layer).
 // Routes:
-//   (none)        -> GUI default via bloody_stoop_gui.run_app() with VoiceBackendLive
+//   (none)        -> GUI default via bloody_stoop_gui.run_app() with GuiHostLive
 //   --stdio       -> byte-identical Etappe-1 NDJSON core via bloody_stoop.serve_stdio()
 //   mcp [--yes]   -> 6-tool MCP server on stdio (--yes = screenshots only, NO unlock tool)
 //   doctor/status/providers/kill/unlock/demo/--help/--version/<task...>
@@ -28,7 +28,7 @@ priv fn write_line(text: str) needs { std.sys.Stdio } {
 }
 
 pub fn run_cli_args(args: [str]) -> u8
-    needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, ui.WindowHost, bloody_stoop.HardGuard, bloody_stoop_voice.TranscribeNativeRoot, DaemonRpc, HostModel }
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, ui.WindowHost, bloody_stoop.HardGuard, bloody_stoop_voice.TranscribeNativeRoot, DaemonRpc, HostModel, HostProgress, std.sys.Clock }
 {
     let cmd = parse_cli(args) catch {
         CliUsageError { message } => {
@@ -38,7 +38,7 @@ pub fn run_cli_args(args: [str]) -> u8
     }
     match cmd.kind {
         .Gui => {
-            provide { bloody_stoop_gui.ModelBackend.Stub, bloody_stoop_gui.DesktopBackend.Stub, VoiceBackendLive, bloody_stoop_gui.ConfigStore.Fs } {
+            provide { GuiHostLive, bloody_stoop_gui.ConfigStore.Fs } {
                 bloody_stoop_gui.run_app()
             }
         },
@@ -64,8 +64,8 @@ pub fn run_cli_args(args: [str]) -> u8
             0u8
         },
         .Demo => {
-            write_line("bloody-stoop demo: dry run ready (no key, no network, no mouse, no screenshot).")
-            0u8
+            std.sys.Stdio.eprintln("There is no demo in this version. Nothing was started.")
+            1u8
         },
         .Doctor => {
             let rep = control_doctor(cmd.json)
@@ -143,7 +143,12 @@ pub fn main() -> u8
     needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process }
 {
     let args = collect_args()
-    provide { bloody_stoop.HardGuard.Strict, std.os.Libc, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Dns.Live, http.DnsLookup, std.sys.Random.Live, std.sys.TlsRoots.Live, std.tasks.PoolTasks, ui.WindowHost, bloody_stoop_voice.TranscribeNativeRoot, DaemonRpc.Live, HostModel.Live, bloody_stoop_providers.EarlyAction.Defer, bloody_stoop_providers.Transport.Live, bloody_stoop_providers.ModelBackend.Live, bloody_stoop_providers.ModelProvider.Live, HostSocket } {
+    provide { bloody_stoop.HardGuard.Strict, std.os.Libc, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Dns.Live, http.DnsLookup, std.sys.Random.Live, std.sys.TlsRoots.Live, std.tasks.PoolTasks, ui.WindowHost, bloody_stoop_voice.TranscribeNativeRoot, DaemonRpc.Live, HostModel.Live, HostProgress.Silent, bloody_stoop_providers.EarlyAction.Defer, bloody_stoop_providers.Transport.Live, bloody_stoop_providers.ModelBackend.Live, bloody_stoop_providers.ModelProvider.Live, HostSocket } {
+        if !args.is_empty() && args[0u64] == WORKER_FLAG {
+            let .Some(kind) = parse_worker(args.view_of()) else { return 1u8 }
+            return run_worker(kind)
+        }
+        if args.is_empty() { let _ = HostSocket.prefer_x11() }
         run_cli_args(args.view_of())
     }
 }

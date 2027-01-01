@@ -2,7 +2,7 @@ Package {
     name: "bloody_stoop_app"
     entry: "bloody_stoop_app.main"
     ffi: Ffi {
-        symbols: ["bsa_connect", "bsa_now", "bsa_send", "bsa_recv"]
+        symbols: ["bsa_connect", "bsa_now", "bsa_send", "bsa_recv", "bsa_prefer_x11"]
         linux: Link { c_sources: ["src/host_socket.c"] }
     }
     caps: [.Stdio, .Env, .Clock, .Fs, .Net, .Process, .Random, .Scheduler]

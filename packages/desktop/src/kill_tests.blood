@@ -128,3 +128,47 @@ test "kill_error_codes_are_busy" {
         .Ok(_) => assert false,
     }
 }
+
+priv fn lock_restart(root: str, now: u64) -> KillLatch needs { DesktopShim } {
+    let k = KillLatch.new()
+    let _ = load_kill_lock(mut k, root, now)
+    k
+}
+
+test "kill_lock_file_roundtrip_generation_and_exhaustion" {
+    let root = "/tmp/bloody-stoop-lock-${std.perf.now_ns()}"
+    provide { std.sys.Host, DesktopShim } {
+        std.sys.Fs.create_dir_mode(root, 448u32)?
+        let k = KillLatch.new()
+        let saved = load_kill_lock(mut k, root, 0u64)
+        let retry: u64 = 0
+        save_kill_lock(k, root, mut saved, mut retry, 0u64)
+        // Never killed: nothing is written.
+        assert (secure_token_read(root, DAEMON_SOCK_DIR, KILL_LOCK_FILE)? is .None)
+
+        let _ = k.trigger("GNOME ended the session", 10u64)
+        save_kill_lock(k, root, mut saved, mut retry, 10u64)
+        let again = lock_restart(root, 5_000u64)
+        assert again.killed_by() == .Some("GNOME ended the session")
+        assert again.kill_generation() == 1u64
+        // A restart starts a fresh hold.
+        assert (try again.reset_bound(6_499u64, 1u64)) is .Err(.UnlockHold(_))
+        again.reset_bound(6_500u64, 1u64)?
+        save_kill_lock(again, root, mut saved, mut retry, 6_500u64)
+        let open = lock_restart(root, 9_000u64)
+        assert !open.is_killed()
+        let _ = open.trigger("safety.kill", 9_000u64)
+        assert open.kill_generation() == 2u64
+
+        // MAX was usable once; a restart must not make it usable again.
+        secure_token_write(root, DAEMON_SOCK_DIR, KILL_LOCK_FILE, "locked ${std.u64.MAX} safety.kill")?
+        let last = lock_restart(root, 0u64)
+        assert last.is_killed() && last.generation_exhausted
+
+        for junk in ["locked 0 x", "locked 3", "open", "open x", "open 1 more", "nothing"] {
+            secure_token_write(root, DAEMON_SOCK_DIR, KILL_LOCK_FILE, junk)?
+            assert lock_restart(root, 0u64).is_killed()
+        }
+        let _ = try std.sys.Fs.remove_tree(root)
+    }
+}

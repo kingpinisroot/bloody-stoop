@@ -6,7 +6,7 @@ Package {
             "bst_model_free", "bst_session_init", "bst_session_free", "bst_run_text",
             "bst_text_len", "bst_text_copy", "bst_release_text", "bst_load_count",
             "bst_vad_session_init", "bst_vad_session_free", "bst_vad_feed_batch",
-            "bst_vad_flush_batch", "bst_vad_reset", "bst_abi_size", "bst_abi_align"
+            "bst_vad_flush_batch", "bst_vad_reset", "bst_abi_size", "bst_abi_align", "bst_recorder_pipe"
         ]
         linux: Link {
             libs: ["transcribe", "ggml", "ggml-cpu", "ggml-base", "stdc++", "m", "pthread", "dl"]

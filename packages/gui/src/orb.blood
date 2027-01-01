@@ -182,9 +182,9 @@ priv fn near_f32(from: f32, to: f32, rest: f32) -> f32 {
     if std.f32.abs(from - to) < 0.004 { to } else { to + (from - to) * rest }
 }
 
+// Per channel in floats: an 8-bit mix rounds small steps away and never arrives.
 priv fn near_color(from: ui.Color, to: ui.Color, rest: f32) -> ui.Color {
-    if color_close(from, to) { to }
-    else { ui.Color.mix_srgb(to, from, rest) }
+    ui.Color { r: near_f32(from.r, to.r, rest), g: near_f32(from.g, to.g, rest), b: near_f32(from.b, to.b, rest), a: to.a }
 }
 
 pub fn OrbState.snap_settled(mut o: OrbState) {
@@ -228,17 +228,6 @@ pub fn OrbState.set_calm(mut o: OrbState, calm: bool) {
     o.calm = calm
     if calm {
         o.snap_settled()
-    }
-}
-
-pub fn OrbState.set_loudness(mut o: OrbState, lv: f32) {
-    // Freeze ALL rendered fields while still (e.g. Acting) so screenshots never drift.
-    if o.still {
-        return
-    }
-    o.loudness = std.f32.clamp(lv, 0.0, 1.0)
-    if o.calm {
-        o.level = o.loudness
     }
 }
 

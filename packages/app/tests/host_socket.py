@@ -96,7 +96,7 @@ class SocketTest(unittest.TestCase):
                 self.assertIn(b"declined", proc.stdout)
                 self.assertNotIn(b'"done":true', proc.stdout)
             if reject_start:
-                self.assertIn(b"session start was not confirmed", proc.stdout)
+                self.assertIn(b"Allow Remote Interaction", proc.stdout)
                 self.assertNotIn(b"synthetic-private", proc.stdout + proc.stderr)
                 self.assertNotIn(b"approval unavailable", proc.stdout)
             if invalid_start:
@@ -304,7 +304,7 @@ class SocketTest(unittest.TestCase):
                 self.assertEqual(text.returncode, 1, text)
                 self.assertEqual(
                     text.stdout.strip(),
-                    'unavailable: daemon is not reachable. If it is not running, start it manually with "bloody-stoop-desktop daemon".',
+                    'unavailable: daemon is not reachable. If it is not running, open bloody-stoop from the app menu, or run "bloody-stoop-desktop daemon".',
                 )
                 as_json = subprocess.run([APP, "status", "--json"], timeout=5,
                                          capture_output=True, text=True,

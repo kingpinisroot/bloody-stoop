@@ -9,6 +9,7 @@ priv extern service HostSocket {
     fn now() -> u64 = "bsa_now"
     fn send(fd: i32, buf: [u8], deadline: u64) -> i64 = "bsa_send"
     fn recv(fd: i32, mut buf: [u8], deadline: u64) -> i64 = "bsa_recv"
+    fn prefer_x11() -> i32 = "bsa_prefer_x11"
 }
 
 priv const HOST_REPLY_MAX: u64 = 33_554_432

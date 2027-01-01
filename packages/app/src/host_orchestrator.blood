@@ -19,13 +19,17 @@ namespace bloody_stoop_app
 // HostModel.Live (host_model_live.blood) wires this port to the
 // providers ModelBackend/Run session. Remaining gaps stay explicit
 // there: eager early execution is deferred (batch path only),
-// hold/wait batches stop before dispatch, and a blocked in-process
+// a batch that holds a key or button is never sent and the model is told
+// why, and a blocked in-process
 // provider call cannot consume a new cancellation request.
 
 pub const HOST_DECLINED: str = "Not executed because the user declined. The same goes for everything after it in this reply. Do not try to reach the same effect another way. Go on only with parts of the task that do not need it, otherwise stop and explain."
 priv const HOST_MAX_DESCRIPTORS: u64 = 64u64
 priv const HOST_MAX_TURNS: u64 = 50u64
 priv const HOST_FAILED_RESULT: str = "Failed: input failed."
+// The daemon could hold keys, but this host does not track them between steps.
+priv const HOST_NO_HOLD: str = "Not executed. Holding is not available here. Use click with modifiers, or drag."
+priv const HOST_BESIDE_HOLD: str = "Not executed because another action in this reply is invalid."
 priv const HOST_INVALID_RESULT: str = "Failed: invalid action."
 
 @derive(Eq, Show)
@@ -164,6 +168,15 @@ priv fn preflight_run(run: std.json.DocNode) -> bool {
     true
 }
 
+// A step that only waits: one to ten seconds and nothing to run.
+priv fn wait_ms(step: std.json.DocNode) -> Option<i64> {
+    let .Some(n) = step.get("seconds") else { return .None }
+    if step.get("run") is .Some(_) { return .None }
+    let seconds = n.as_f64() ?? std.f64.NAN
+    if !(seconds >= 1.0 && seconds <= 10.0) { return .None }
+    .Some(std.f64.round(seconds * 1000.0).to_i64())
+}
+
 priv fn numeric_pair(params: std.json.DocNode, x: str, y: str) -> bool {
     let .Some(a) = params.get(x) else { return false }
     let .Some(b) = params.get(y) else { return false }
@@ -288,6 +301,23 @@ pub fn host_daemon_path() -> Option<str> needs { std.sys.Env } {
 
 priv const DAEMON_UNAVAILABLE: str = "Desktop daemon unavailable. No input was sent."
 priv const SESSION_UNCONFIRMED: str = "Desktop session start was not confirmed. No input was sent."
+priv const SESSION_NOT_SHARED: str = "GNOME did not share the desktop. In its dialog, switch on Allow Remote Interaction, choose a screen and press Share. No input was sent."
+// The user agreed, but the portal or its streams did not answer.
+priv const SESSION_NO_ANSWER: str = "GNOME's screen sharing service did not respond. No input was sent. Try again. If it happens again, log out and back in."
+priv const SESSION_LOCKED: str = "Locked by the kill switch. No input was sent."
+priv const SESSION_BUSY: str = "Another task is using the desktop. No input was sent."
+
+// The daemon's error codes, never its message.
+priv fn session_refused(code: i64) -> str {
+    match code {
+        -32003 => SESSION_NOT_SHARED,
+        -32004 => SESSION_NO_ANSWER,
+        -32005 => SESSION_NO_ANSWER,
+        -32006 => SESSION_LOCKED,
+        -32007 => SESSION_BUSY,
+        _ => SESSION_UNCONFIRMED,
+    }
+}
 
 priv fn start_info_u32(node: std.json.DocNode) -> Option<u64> {
     match node.as_u64() {
@@ -384,6 +414,7 @@ pub fn host_ensure_session(mut conn: DaemonConn, capture: bool, input: bool, mon
     params.push("}")
     match DaemonRpc.call(mut conn, "session.start", params) {
         .Ok(result) => if start_info_valid(result, capture) { .Ok(()) } else { .Err(SESSION_UNCONFIRMED) },
+        .Err(.Denied(code, _)) => .Err(session_refused(code)),
         .Err(_) => .Err(SESSION_UNCONFIRMED),
     }
 }
@@ -438,6 +469,10 @@ pub linear struct ModelConn {
     pub provider_name: str = "",
     pub home_dir: str = "/home/user",
     pub screenshot_consent: bool = false,
+    // Set when the consent names one host: it covers no other.
+    pub consent_host: Option<str> = .None,
+    pub previous_task: str = "",
+    pub previous_outcome: str = "",
     pub live_grid: Option<u64> = .None,
     pub live_chat: Option<bloody_stoop_providers.Chat> = .None,
     pub live_run: Option<bloody_stoop_providers.Run> = .None,
@@ -508,7 +543,7 @@ pub fn run_host_model_task(
     full: bool,
     monitor_json: str,
     window: bool,
-) -> HostTaskOutcome needs { DaemonRpc, HostModel, std.sys.Env } {
+) -> HostTaskOutcome needs { DaemonRpc, HostModel, HostProgress, std.sys.Env, std.sys.Clock } {
     let capture_params = "{\"max_pixels\":2073600,\"quality\":80}"
     let state = "error"
     let text = "Model task was not started."
@@ -516,6 +551,7 @@ pub fn run_host_model_task(
     let results_json = "[]"
     let explicitly_denied = false
     // Opening the model port must precede any desktop or portal contact.
+    let _ = HostProgress.phase(.Starting)
     let opened = HostModel.open(mut model, task, full)
     if opened is .Err(_) {
         HostModel.kill(mut model)
@@ -523,6 +559,10 @@ pub fn run_host_model_task(
             return HostTaskOutcome { state: "cancelled", text: "Cancelled.", steps_done }
         }
         return HostTaskOutcome { state: "error", text: "Model backend unavailable. Execution stopped.", steps_done }
+    }
+    if !HostProgress.phase(.Sharing) {
+        HostModel.kill(mut model)
+        return HostTaskOutcome { state: "stopped", text: OBSERVER_GONE, steps_done }
     }
     if host_ensure_session(mut conn, true, true, monitor_json, window) is .Err(reason) {
         HostModel.kill(mut model)
@@ -539,6 +579,12 @@ pub fn run_host_model_task(
             } else {
                 text = "Daemon cancellation not confirmed."
             }
+            finished = true
+            break
+        }
+        if !HostProgress.phase(.Looking) {
+            state = "stopped"
+            text = OBSERVER_GONE
             finished = true
             break
         }
@@ -621,6 +667,7 @@ pub fn run_host_model_task(
             finished = true
             break
         }
+        let _ = HostProgress.phase(.Thinking)
         let submit_reply = HostModel.submit(mut model, turn_raw)
         if submit_reply is .Err(.Cancelled) {
             state = "cancelled"
@@ -667,6 +714,14 @@ pub fn run_host_model_task(
             finished = true
             break
         }
+        if status == "done" || status == "failed" || status == "question" {
+            let said = match (proot.get("question"), proot.get("outcome")) {
+                (.Some(q), _) => q.as_str() ?? "",
+                (.None, .Some(oc)) => match oc.get("text") { .Some(t) => t.as_str() ?? "", .None => "" },
+                _ => "",
+            }
+            HostProgress.said(said)
+        }
         if status == "done" || status == "failed" {
             // Free-form model text may contain any fragment of any
             // screenshot. Publish only locally authored outcome categories.
@@ -707,28 +762,27 @@ pub fn run_host_model_task(
         // Validate the entire batch before asking or dispatching.
         let has_ask = false
         let unsafe_batch = false
+        let hold_index: u64 = 0u64
         let check = steps_node.elems()
         while true {
             let .Some(step) = check.next(steps_node) else { break }
             let blocked = match step.get("hard_guard_blocked") {
                 .Some(n) => n.as_bool() ?? true, .None => true,
             }
-            let waits = match step.get("waits") {
-                .Some(n) => n.as_bool() ?? true, .None => false,
-            }
-            if blocked || waits {
+            if blocked {
                 unsafe_batch = true
-                text = if blocked { "Blocked by the hard guard." } else { "Held input is unsupported. No action in this batch was executed." }
+                text = "Blocked by the hard guard."
                 break
             }
             let index = match step.get("step_index") { .Some(n) => json_u64(n), .None => 0u64 }
-            let valid_run = match step.get("run") { .Some(run) => preflight_run(run), .None => false }
-            if index != next_step_index || !valid_run ||
-                step.get("seconds") is .Some(_) || step.get("error") is .Some(_) {
+            let holds = match step.get("waits") { .Some(n) => n.as_bool() ?? true, .None => false }
+            let valid_run = holds || wait_ms(step) is .Some(_) || (step.get("seconds") is .None && match step.get("run") { .Some(run) => preflight_run(run), .None => false })
+            if index != next_step_index || !valid_run || step.get("error") is .Some(_) {
                 unsafe_batch = true
                 text = "Invalid or unsupported action. No action in this batch was executed."
                 break
             }
+            if holds && hold_index == 0 { hold_index = index }
             next_step_index += 1u64
             if step.get("ask") is .Some(n) {
                 if !n.is_str() { unsafe_batch = true }
@@ -740,7 +794,23 @@ pub fn run_host_model_task(
             finished = true
             break
         }
+        if hold_index > 0 {
+            // Nothing was sent, so the model may plan this reply again.
+            let refused: Vec<str> = []
+            for i in 1u64..hold_index + 1 {
+                refused.push("{\"step_index\":$i,\"result\":${escape_json(if i == hold_index { HOST_NO_HOLD } else { HOST_BESIDE_HOLD })}}")
+            }
+            results_json = "[${std.text.join(refused,",")}]"
+            continue
+        }
+        if has_ask { let _ = HostProgress.phase(.Asking) }
         let approval = if has_ask { confirm_batch(mut conn, proot) } else { Approval.Allowed }
+        if approval == .Allowed && !HostProgress.phase(.Acting) {
+            state = "stopped"
+            text = OBSERVER_GONE
+            finished = true
+            break
+        }
         let stop_after_feedback = false
         let results: Vec<str> = []
         let sit = steps_node.elems()
@@ -766,6 +836,16 @@ pub fn run_host_model_task(
                 text = "Target changed. No action was executed."
             } else if approval == .Unavailable {
                 text = "Approval unavailable. No action was executed."
+            } else if wait_ms(step) is .Some(ms) {
+                std.sys.Clock.sleep(std.time.millis(ms))
+                if !HostProgress.phase(.Acting) {
+                    state = "stopped"
+                    text = OBSERVER_GONE
+                    finished = true
+                    break
+                }
+                steps_done += 1
+                result = "Done."
             } else {
                 let run = match step.get("run") { .Some(n) => n.encode(), .None => "" }
                 let invalid = match step.get("error") { .Some(n) => (n.as_str() ?? "?") != "", .None => false }
@@ -792,6 +872,7 @@ pub fn run_host_model_task(
                     },
                 }
             }
+            HostProgress.step(match step.get("label") { .Some(n) => n.as_str() ?? "", .None => "" }, if result == HOST_DECLINED { "Declined." } else { result })
             results.push("{\"step_index\":$step_index,\"result\":${escape_json(result)}}")
             if result != "Done." {
                 stop_after_feedback = true

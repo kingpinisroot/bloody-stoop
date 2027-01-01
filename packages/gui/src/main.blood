@@ -195,7 +195,7 @@ priv fn collect_cli_args() -> Vec<str> needs { std.sys.Env } {
 }
 
 priv fn render_headless_preview_in(parent_dfd: std.os.DirFd, parent_dir: str, target_leaf: str) -> u8
-    needs { ui.WindowHost, ModelBackend, VoiceBackend, ConfigStore, std.sys.Env, std.sys.Stdio, std.os.Libc }
+    needs { ui.WindowHost, ModelBackend, ConfigStore, std.sys.Env, std.sys.Stdio, std.os.Libc }
 {
     let leaf_b = str_to_bytes(target_leaf)
     check_preview_target_at(parent_dfd, leaf_b.view_of()) catch {
@@ -232,7 +232,7 @@ priv fn render_headless_preview_in(parent_dfd: std.os.DirFd, parent_dir: str, ta
         return 2u8
     }
     let state = AppState.boot()
-    state.backend_ready = true
+    state.service = .Idle
     state.orb = OrbState.new(.Idle)
     state.push_line(.Task, "Check local voice models and keep Hard Guard active")
     state.push_line(.Answer, "Ready in crimson Control Center (400x700)")
@@ -263,7 +263,7 @@ priv fn render_headless_preview_in(parent_dfd: std.os.DirFd, parent_dir: str, ta
 }
 
 priv fn render_headless_preview(out_path: str) -> u8
-    needs { ui.WindowHost, ModelBackend, VoiceBackend, ConfigStore, std.sys.Env, std.sys.Stdio, std.os.Libc }
+    needs { ui.WindowHost, ModelBackend, ConfigStore, std.sys.Env, std.sys.Stdio, std.os.Libc }
 {
     let (parent_dir, target_leaf) = split_preview_path(out_path)
     let parent_res = try open_preview_parent_dir(parent_dir)
@@ -279,22 +279,38 @@ priv fn render_headless_preview(out_path: str) -> u8
     code
 }
 
+// One window. The poll timer drives everything that arrives from the workers and
+// also bounds how long the toolkit may leave input lying in the X11 queue
+// (Vulkan drains that socket behind its back, and it would sleep for up to 2 s).
 pub fn run_app() -> u8
-    needs { ui.WindowHost, ModelBackend, VoiceBackend, ConfigStore, std.sys.Env, bloody_stoop.HardGuard }
+    needs { ui.WindowHost, ModelBackend, ConfigStore, std.sys.Env, bloody_stoop.HardGuard }
 {
-    let initial = AppState.boot()
-    ui.app.run(
-        "bloody-stoop",
-        400.0,
-        700.0,
-        move initial,
-        draw,
+    let state = AppState.boot()
+    let r = ui.app.Runner.open<ui.app.Main, Msg>()
+    defer r.close()
+    let opened = false
+    ModelBackend.open(mut state.model_state)
+    while r.next(
+        mut state,
+        { _s, mut sh =>
+            sh.window(ui.app.MAIN, "bloody-stoop", 400.0, 700.0)
+            sh.every("poll", std.time.millis(POLL_MS), .Poll)
+        },
+        { _id, s, mut v => draw(s, mut v) },
         { mut s, move msg, mut cmds => on(mut s, move msg, mut cmds) },
-    )
+    ) {
+        if !opened {
+            if !r.is_open(ui.app.MAIN) { break }
+            opened = true
+        }
+    }
+    // Ends an own task and its session; a kill lock stays.
+    ModelBackend.close(mut state.model_state)
+    if opened { 0u8 } else { 2u8 }
 }
 
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, ui.WindowHost, bloody_stoop.HardGuard } {
-    provide { ModelBackend.Stub, DesktopBackend.Stub, VoiceBackend.Stub, ConfigStore.Fs } {
+    provide { ModelBackend.Stub, ConfigStore.Fs } {
         let args = collect_cli_args()
         match parse_preview_cli(args.view_of()) {
             .Preview { path } => return render_headless_preview(path),

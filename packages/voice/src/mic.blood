@@ -163,6 +163,14 @@ pub fn MicStream.read_frame(mut m: MicStream, timeout_ns: u64 = MIC_DEAF_NS) -> 
     }
 }
 
+// Enlarge the pipe behind the recorder and tell how many nanoseconds of
+// audio it really holds while nobody reads.
+pub fn MicStream.buffer_ns(m: MicStream) -> u64 needs { TranscribeNative } {
+    let size = TranscribeNative.recorder_pipe(m.child.pid().to_i32())
+    if size <= 0 { return 0 }
+    size.to_u64() / (MIC_RATE.to_u64() * 4) * 1_000_000_000
+}
+
 pub fn MicStream.stop(move m: MicStream) needs { std.sys.Process } {
     let MicStream { child, carry: _ } = move m
     child.abort()

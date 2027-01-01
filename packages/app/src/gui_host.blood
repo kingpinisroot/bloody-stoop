@@ -1,0 +1,345 @@
+namespace bloody_stoop_app
+
+// The window's live backend. Every slow or risky call is a child process of
+// this binary (gui_worker.blood); the window only reads their pipes, without
+// waiting. Ending a task means ending its process group.
+
+priv const HOST_LINE_MAX: u64 = 1_048_576u64
+priv const HOST_READS_PER_POLL: u64 = 16u64
+priv const WATCH_RESTART_POLLS: u64 = 20u64
+
+priv linear struct GuiWorker {
+    child: std.sys.IoChild,
+    kind: WorkerKind,
+    buf: std.bytes.Bytes,
+    // The line that ends this worker's work was seen.
+    done: bool,
+}
+
+priv fn worker_args(kind: WorkerKind) -> Vec<str> {
+    match kind {
+        .Watch => [WORKER_FLAG, "watch"],
+        .Job => [WORKER_FLAG, "job"],
+        .Kill => [WORKER_FLAG, "kill"],
+        .Cancel => [WORKER_FLAG, "cancel"],
+        .Unlock(n) => [WORKER_FLAG, "unlock", "$n"],
+        .Speak => [WORKER_FLAG, "speak"],
+        .Hush => [WORKER_FLAG, "hush"],
+    }
+}
+
+priv fn spawn_worker(mut b: bloody_stoop_gui.ModelState, kind: WorkerKind, request: str) -> bool needs { std.sys.Process } {
+    let .Ok(program) = try std.sys.Process.self_path() else { return false }
+    let cmd = std.sys.command(program)
+    cmd.args = worker_args(kind)
+    cmd.cwd = "/"
+    let opts = std.sys.SpawnOptions {
+        stdin: .Pipe,
+        stdout: .Capture,
+        stderr: .Null,
+        own_group: true,
+        reset_sigpipe: true,
+    }
+    let child = std.sys.spawn_io(cmd, opts) catch { std.sys.IoError { .. } => return false }
+    if !request.is_empty() {
+        let sent = try child.write_all(std.bytes.of_str("$request\n").view_of())
+        if sent is .Err(_) {
+            child.abort()
+            return false
+        }
+    }
+    child.close_stdin()
+    let w = GuiWorker { child: move child, kind, buf: std.bytes.Bytes.new(), done: false }
+    match move std.hot.try_box_new(move w) {
+        .Ok(h) => {
+            b.workers.push(h)
+            true
+        },
+        .Err(left) => {
+            end_worker(move left)
+            false
+        },
+    }
+}
+
+priv fn end_worker(move w: GuiWorker) needs { std.sys.Process } {
+    let GuiWorker { child, .. } = move w
+    child.abort()
+}
+
+// Ends every worker of this kind; true if there was one.
+priv fn stop_workers(mut b: bloody_stoop_gui.ModelState, kind: WorkerKind) -> bool needs { std.sys.Process } {
+    let kept: Vec<u64> = []
+    let found = false
+    for h in b.workers {
+        let taken: Option<GuiWorker> = std.hot.try_box_into_inner<GuiWorker>(h)
+        match move taken {
+            .Some(w) => {
+                if w.kind == kind {
+                    found = true
+                    end_worker(move w)
+                } else {
+                    keep_worker(mut kept, move w)
+                }
+            },
+            .None => {},
+        }
+    }
+    b.workers = move kept
+    found
+}
+
+priv fn keep_worker(mut into: Vec<u64>, move w: GuiWorker) needs { std.sys.Process } {
+    match move std.hot.try_box_new(move w) {
+        .Ok(h) => into.push(h),
+        .Err(left) => end_worker(move left),
+    }
+}
+
+priv fn phase_named(id: str) -> Option<bloody_stoop_gui.Phase> {
+    match id {
+        "starting" => .Some(.Starting),
+        "sharing" => .Some(.Sharing),
+        "looking" => .Some(.Looking),
+        "thinking" => .Some(.Thinking),
+        "asking" => .Some(.Asking),
+        "acting" => .Some(.Acting),
+        _ => .None,
+    }
+}
+
+priv fn service_named(state: str) -> bloody_stoop_gui.ServiceState {
+    match state {
+        "idle" => .Idle,
+        "active" | "busy" => .Busy,
+        "killed" => .Killed,
+        "starting" => .Starting,
+        "outdated" => .Outdated,
+        _ => .Offline,
+    }
+}
+
+// One worker line as the window's event. A line that does not fit its worker says nothing.
+pub fn host_event(kind: WorkerKind, line: str) -> Option<bloody_stoop_gui.HostEvent> {
+    let .Ok(doc) = try std.json.Doc.parse(line) else { return .None }
+    let root = doc.root()
+    if !root.is_object() { return .None }
+    let ev = text_field(root, "ev")
+    match kind {
+        .Watch => {
+            if ev != "daemon" { return .None }
+            let gen: Option<u64> = match root.get("gen") { .Some(n) => n.as_u64(), .None => .None }
+            .Some(.Service { state: service_named(text_field(root, "state")), killed_by: text_field(root, "by"), generation: gen })
+        },
+        .Job => match ev {
+            "phase" => match phase_named(text_field(root, "id")) {
+                .Some(p) => .Some(.Phase { phase: p }),
+                .None => .None,
+            },
+            "step" => .Some(.Step { label: text_field(root, "label"), result: text_field(root, "result") }),
+            "said" => .Some(.Said { text: text_field(root, "text") }),
+            "end" => {
+                let ask: Option<bloody_stoop_gui.Recipient> = .None
+                if root.get("consent") is .Some(c) && c.is_object() {
+                    ask = .Some(bloody_stoop_gui.Recipient { provider: text_field(c, "provider"), host: text_field(c, "host") })
+                }
+                .Some(.Ended { state: text_field(root, "state"), text: text_field(root, "text"), consent: move ask })
+            },
+            _ => .None,
+        },
+        _ => if ev == "result" { result_event(kind, flag_field(root, "ok"), text_field(root, "text")) } else { .None },
+    }
+}
+
+priv fn result_event(kind: WorkerKind, ok: bool, text: str) -> Option<bloody_stoop_gui.HostEvent> {
+    match kind {
+        .Kill => .Some(.KillDone { confirmed: ok }),
+        .Cancel => .Some(.CancelDone { confirmed: ok }),
+        .Unlock(_) => .Some(.UnlockDone { confirmed: ok }),
+        .Speak => .Some(.SpeechDone { problem: text.clone() }),
+        .Watch | .Job | .Hush => .None,
+    }
+}
+
+priv fn is_final(ev: bloody_stoop_gui.HostEvent) -> bool {
+    match ev {
+        .Service { .. } | .Phase { .. } | .Step { .. } | .Said { .. } => false,
+        _ => true,
+    }
+}
+
+// A worker that went away without its last line counts as failed, never as done.
+pub fn lost_event(kind: WorkerKind) -> Option<bloody_stoop_gui.HostEvent> {
+    match kind {
+        .Watch => .Some(.Service { state: .Offline, killed_by: "", generation: .None }),
+        .Job => .Some(.Ended {
+            state: "error",
+            text: "The task ended unexpectedly. It may have acted already, so check before you start it again.",
+            consent: .None,
+        }),
+        .Speak => .Some(.SpeechDone { problem: "The speech output ended unexpectedly." }),
+        _ => result_event(kind, false, ""),
+    }
+}
+
+// Whole lines out of the buffer; an unfinished one stays.
+priv fn take_lines(mut buf: std.bytes.Bytes) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0u64
+    let all = buf.view_of()
+    for i in 0u64..all.len() {
+        if all[i] == 10u8 {
+            let whole = std.bytes.Bytes.new()
+            whole.push_bytes(all[from..i])
+            out.push(std.bytes.Bytes.into_str_lossy(move whole))
+            from = i + 1u64
+        }
+    }
+    if from > 0u64 {
+        buf.consume(from)
+    }
+    out
+}
+
+// Reads what is there. False once the pipe is closed or broken.
+priv fn read_worker(mut w: GuiWorker, mut out: Vec<bloody_stoop_gui.HostEvent>) -> bool {
+    let open = true
+    let n: u64 = 0u64
+    while open && n < HOST_READS_PER_POLL {
+        n += 1u64
+        match try w.child.read_stdout_within(mut w.buf, 0u64) {
+            .Ok(got) => if got == 0u64 { open = false },
+            .Err(e) => {
+                if e.kind == .TimedOut || e.kind == .WouldBlock { break }
+                open = false
+            },
+        }
+        if w.buf.len() > HOST_LINE_MAX { open = false }
+    }
+    for line in take_lines(mut w.buf) {
+        if w.done { break }
+        if host_event(w.kind, line) is .Some(ev) {
+            w.done = is_final(ev)
+            out.push(ev.clone())
+        }
+    }
+    open && !w.done
+}
+
+pub fn task_line(req: bloody_stoop_gui.TaskStart) -> str {
+    let out = "{\"task\":${escape_json(req.task)},\"access\":\"${if req.full { "full" } else { "safe" }}\",\"turbo\":${std.json.encode(req.turbo)}"
+    if req.window_only { out.push(",\"share\":\"window\"") }
+    if req.consent is .Some(c) {
+        out.push(",\"consent\":{\"provider\":${escape_json(c.provider)},\"host\":${escape_json(c.host)}}")
+    }
+    if !req.previous_task.is_empty() {
+        out.push(",\"previous_task\":${escape_json(req.previous_task)},\"previous_outcome\":${escape_json(req.previous_outcome)}")
+    }
+    out.push("}")
+    out
+}
+
+priv fn speech_line(req: bloody_stoop_gui.SpeechStart) -> str {
+    let lang = match req.lang { .De => "de", .En => "en", .Auto => "" }
+    "{\"text\":${escape_json(req.text)},\"de\":${req.voice_de},\"en\":${req.voice_en},\"system\":${std.json.encode(req.system)},\"lang\":\"$lang\"}"
+}
+
+pub layer GuiHostLive: bloody_stoop_gui.ModelBackend
+    needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.os.Libc, DaemonRpc }
+{
+    fn open(mut b: bloody_stoop_gui.ModelState) {
+        let _ = spawn_worker(mut b, .Watch, "")
+    }
+
+    fn poll(mut b: bloody_stoop_gui.ModelState) -> Vec<bloody_stoop_gui.HostEvent> {
+        let out: Vec<bloody_stoop_gui.HostEvent> = []
+        let kept: Vec<u64> = []
+        let watching = false
+        for h in b.workers {
+            let taken: Option<GuiWorker> = std.hot.try_box_into_inner<GuiWorker>(h)
+            match move taken {
+                .Some(w) => {
+                    if read_worker(mut w, mut out) {
+                        if w.kind == .Watch { watching = true }
+                        keep_worker(mut kept, move w)
+                    } else {
+                        if !w.done && lost_event(w.kind) is .Some(ev) { out.push(ev.clone()) }
+                        end_worker(move w)
+                    }
+                },
+                .None => {},
+            }
+        }
+        b.workers = move kept
+        if watching {
+            b.watch_pause = 0u64
+        } else {
+            b.watch_pause += 1u64
+            if b.watch_pause % WATCH_RESTART_POLLS == 0u64 { let _ = spawn_worker(mut b, .Watch, "") }
+        }
+        out
+    }
+
+    fn start_task(mut b: bloody_stoop_gui.ModelState, req: bloody_stoop_gui.TaskStart) -> bool {
+        let _ = stop_workers(mut b, .Job)
+        spawn_worker(mut b, .Job, task_line(req))
+    }
+
+    fn cancel(mut b: bloody_stoop_gui.ModelState) {
+        let _ = stop_workers(mut b, .Job)
+        if !spawn_worker(mut b, .Cancel, "") { let _ = control_rpc("safety.cancel") }
+    }
+
+    fn kill(mut b: bloody_stoop_gui.ModelState) {
+        // The lock first, then the own task: neither waits for the other.
+        let sent = spawn_worker(mut b, .Kill, "")
+        let _ = stop_workers(mut b, .Job)
+        if !sent { let _ = control_rpc("safety.kill") }
+    }
+
+    fn unlock(mut b: bloody_stoop_gui.ModelState, generation: u64) {
+        let _ = spawn_worker(mut b, .Unlock(generation), "")
+    }
+
+    fn speak(mut b: bloody_stoop_gui.ModelState, req: bloody_stoop_gui.SpeechStart) -> bool {
+        let _ = stop_workers(mut b, .Speak)
+        spawn_worker(mut b, .Speak, speech_line(req))
+    }
+
+    fn hush(mut b: bloody_stoop_gui.ModelState) {
+        // The speech service keeps talking without its client, so it gets its own stop.
+        if stop_workers(mut b, .Speak) { let _ = spawn_worker(mut b, .Hush, "") }
+    }
+
+    fn close(mut b: bloody_stoop_gui.ModelState) {
+        let ran = stop_workers(mut b, .Job)
+        if ran { let _ = control_rpc("safety.cancel") }
+        for h in b.workers {
+            let taken: Option<GuiWorker> = std.hot.try_box_into_inner<GuiWorker>(h)
+            match move taken { .Some(w) => finish_worker(move w), .None => {} }
+        }
+        b.workers = []
+    }
+
+    fn voices() -> bloody_stoop_gui.DiscoverySnapshot { live_voices() }
+
+    fn recipients() -> Vec<bloody_stoop_gui.Recipient> {
+        let out: Vec<bloody_stoop_gui.Recipient> = []
+        let .Ok(all) = try bloody_stoop_providers.consent_entries() else { return out }
+        for e in all { out.push(bloody_stoop_gui.Recipient { provider: e.provider.clone(), host: e.host.clone() }) }
+        out
+    }
+
+    fn revoke(r: bloody_stoop_gui.Recipient) -> bool {
+        let done = try bloody_stoop_providers.revoke_consent(r.provider, r.host)
+        done is .Ok(_)
+    }
+}
+
+// A stop that is still on its way must arrive even when the window closes.
+priv fn finish_worker(move w: GuiWorker) needs { std.sys.Process } {
+    if w.kind == .Kill || w.kind == .Cancel || w.kind == .Hush {
+        let _ = try w.child.wait_within(3_000_000_000u64)
+    }
+    end_worker(move w)
+}

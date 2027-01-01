@@ -53,6 +53,14 @@ pub const SESSION_BATCH: u64 = 8u64
 // or claim loss-free capture. pw-record's own internal buffering
 // during one slow batch remains unmeasurable from here.
 pub const SESSION_GAP_ABORT_NS: u64 = 2_000_000_000u64
+// Recognition alone takes 2 to 3 s on a small CPU. If the recorder's pipe
+// holds at least twice as much audio, nothing gets lost within 6 s. More
+// would run a command long after it was spoken.
+pub const SESSION_GAP_BUFFERED_NS: u64 = 6_000_000_000u64
+
+pub fn gap_limit_ns(buffer_ns: u64) -> u64 {
+    if buffer_ns >= 2 * SESSION_GAP_BUFFERED_NS { SESSION_GAP_BUFFERED_NS } else { SESSION_GAP_ABORT_NS }
+}
 
 pub struct VoiceSession {
     engine: bloody_stoop_voice.VoiceEngine,
@@ -342,7 +350,7 @@ pub fn VoiceSession.route_events(
     mut mgr: JobManager,
     move events: Vec<bloody_stoop_voice.VoiceEvent>,
 ) -> RouteReport
-    needs { bloody_stoop.HardGuard, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, DaemonRpc, HostModel }
+    needs { bloody_stoop.HardGuard, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, DaemonRpc, HostModel, HostProgress, std.sys.Clock }
 {
     let rep = RouteReport {
         results: [],
@@ -490,7 +498,7 @@ priv fn route_batch(
     mut mgr: JobManager,
     move events: Vec<bloody_stoop_voice.VoiceEvent>,
 ) -> RouteReport
-    needs { bloody_stoop.HardGuard, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, DaemonRpc, HostModel }
+    needs { bloody_stoop.HardGuard, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, DaemonRpc, HostModel, HostProgress, std.sys.Clock }
 {
     s.set_busy(.Agent)
     let rep = s.route_events(mut mgr, move events)
@@ -533,7 +541,7 @@ pub fn VoiceSession.route_guarded(
     mut s: VoiceSession, mut mgr: JobManager, t0_ns: u64,
     move events: Vec<bloody_stoop_voice.VoiceEvent>,
 ) -> RouteReport
-    needs { bloody_stoop.HardGuard, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, DaemonRpc, HostModel }
+    needs { bloody_stoop.HardGuard, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, DaemonRpc, HostModel, HostProgress, std.sys.Clock }
 {
     if s.gap_aborted {
         s.unrouted_events += events.len()
@@ -594,7 +602,7 @@ pub fn terminal_end(was: VoiceEnd, state: VoiceSessionState, gap_aborted: bool) 
 pub fn VoiceSession.pump_if_ready(
     mut s: VoiceSession, mut mgr: JobManager
 ) -> RouteReport
-    needs { bloody_stoop_voice.Transcriber, bloody_stoop_voice.VadOracle, bloody_stoop.HardGuard, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, DaemonRpc, HostModel }
+    needs { bloody_stoop_voice.Transcriber, bloody_stoop_voice.VadOracle, bloody_stoop.HardGuard, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, DaemonRpc, HostModel, HostProgress, std.sys.Clock }
 {
     if s.queued_frames() < SESSION_BATCH {
         return empty_route_report()
@@ -609,7 +617,7 @@ pub fn VoiceSession.pump_if_ready(
 pub fn VoiceSession.drain_and_route(
     mut s: VoiceSession, mut mgr: JobManager
 ) -> RouteReport
-    needs { bloody_stoop_voice.Transcriber, bloody_stoop_voice.VadOracle, bloody_stoop.HardGuard, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, DaemonRpc, HostModel }
+    needs { bloody_stoop_voice.Transcriber, bloody_stoop_voice.VadOracle, bloody_stoop.HardGuard, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, DaemonRpc, HostModel, HostProgress, std.sys.Clock }
 {
     let t0 = std.perf.now_ns()
     let evs = s.process_queued()
@@ -635,7 +643,7 @@ pub fn run_voice_session_live(
     max_frames: u64,
     access: str,
 ) -> Result<VoiceCommandSummary, bloody_stoop_voice.LocalSttError>
-    needs { bloody_stoop.HardGuard, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, bloody_stoop_voice.TranscribeNativeRoot, DaemonRpc, HostModel }
+    needs { bloody_stoop.HardGuard, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Process, bloody_stoop_voice.TranscribeNativeRoot, DaemonRpc, HostModel, HostProgress, std.sys.Clock }
 {
     let stt = match try bloody_stoop_voice.open_local_stt_pin(models_dir, stt_model_id) {
         .Ok(s) => move s,
@@ -675,6 +683,7 @@ pub fn run_voice_session_live(
         match try bloody_stoop_voice.MicStream.open(mic_program) {
             .Ok(opened) => {
                 let mic = move opened
+                session.gap_abort_ns = gap_limit_ns(mic.buffer_ns())
                 if session.start() {
                     let stop = false
                     while !stop && session.is_running() {

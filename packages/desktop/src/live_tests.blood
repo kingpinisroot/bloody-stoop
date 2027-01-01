@@ -149,7 +149,7 @@ priv layer OfflineDesktop(f: FakeDesktop): DesktopIO needs { DesktopShim } {
             "oversized_start" => return 2,
             "invalid_start" => "{",
             "failed_start" => return -1,
-            "window" | "crop_calm" | "marker" | "late_frame" => r#"{"streams":[{"node":1,"source_type":2}]}"#,
+            "window" | "crop_calm" | "marker" | "late_frame" | "no_remote" => r#"{"streams":[{"node":1,"source_type":2}]}"#,
             "startup_closed" => {
                 f.closed.store(1,.Release)
                 return -1
@@ -167,6 +167,7 @@ priv layer OfflineDesktop(f: FakeDesktop): DesktopIO needs { DesktopShim } {
     }
     fn portal_fd_poll(handle: u64, mut fd: i32) -> i32 {
         let elapsed = clock_ms()-f.startup_ms.load(.Acquire)
+        if f.mode == "no_remote" && handle == 2 { return -1 }
         if f.mode == "slow_ei" && handle == 1 && elapsed < 1700 { return 0 }
         if f.mode == "slow_pw" && handle == 2 && elapsed < 1600 { return 0 }
         if f.mode == "control" && handle == 2 && f.keymap_fd >= 0 && f.ei_step.load(.Acquire) < 3 { return 0 }
@@ -1207,6 +1208,13 @@ test "live_marker_extends_screenshots_until_calm_or_deadline" {
 test "live_first_frame_after_deadline_is_refused" {
     provide { DesktopShim, bloody_stoop.HardGuard.Strict } {
         verify_startup_edge(fake_desktop("late_frame",-1,0))
+    }
+}
+
+// xdg-desktop-portal can hang before it hands out the stream. That is no refusal by the user.
+test "live_missing_pipewire_remote_is_a_capture_error" {
+    provide { DesktopShim, bloody_stoop.HardGuard.Strict } {
+        verify_startup_edge(fake_desktop("no_remote",-1,0))
     }
 }
 

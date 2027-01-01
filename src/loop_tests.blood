@@ -86,6 +86,22 @@ test "loop T2 pictures fallback clamp and oldest first pruning" {
     }
 }
 
+// The host drops the bytes of every listed id. Equal screens share one id,
+// so an id that a kept turn still shows must not be listed.
+test "loop T2 a picture that is still shown is not pruned" {
+    let s=new_run("")
+    let shots=["A","B","A","A","B","C"]
+    let gone=["[]","[]","[]","[\"B\"]","[]","[\"A\"]"]
+    for i in 0u64..shots.len() {
+        let v=std.json.Value.parse(prepare(mut s,shots[i],if i==0 { "" } else { one_done() }))?
+        assert raw(v,"pruned_image_ids")==gone[i]
+        let count: u64=0
+        for t in s.r#loop.turns { if t.image_id!="" { count+=1 } }
+        assert count==std.num.min(i+1,2)
+        assert ingest(mut s,"[${key_call("k","Down")}]","").contains("\"status\":\"act\"")
+    }
+}
+
 test "loop T3 stable turn history and opaque assistant" {
     let s=new_run("")
     assert prepare(mut s,"Bild1","").contains("Bild1")

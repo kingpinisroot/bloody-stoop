@@ -847,6 +847,8 @@ pub fn run_daemon_server(runtime_dir: str, home: str, state_dir: str) -> u8 need
     }
     let pool = ServerPump { listen_fd: fd, signal_fd: sigfd, clients: [], next_id: 1 }
     let state = daemon_state_new(home, state_dir)
+    let saved_lock = load_kill_lock(mut state.kill, state_dir, clock_ms())
+    let retry_lock_at: u64 = 0
     while pool.listen_fd >= 0 {
         let now = clock_ms()
         let sig = poll_kill_signal(mut state.kill, watcher, now) catch {
@@ -858,8 +860,11 @@ pub fn run_daemon_server(runtime_dir: str, home: str, state_dir: str) -> u8 need
         if sig is .ShutdownTerm || sig is .ShutdownInt { break }
         if sig is .KilledByUsr1 { let _ = stop_session(mut state) }
         pool = serve_round(mut state, move pool)
+        save_kill_lock(state.kill, state_dir, mut saved_lock, mut retry_lock_at, clock_ms())
     }
     let _ = stop_session(mut state)
+    retry_lock_at = 0
+    save_kill_lock(state.kill, state_dir, mut saved_lock, mut retry_lock_at, clock_ms())
     for c in pool.clients { let _ = DesktopShim.fd_close(c.fd) }
     let _ = DesktopShim.fd_close(fd)
     if (try std.sys.Signals.close(move watcher)) is .Err(_) { return 1u8 }

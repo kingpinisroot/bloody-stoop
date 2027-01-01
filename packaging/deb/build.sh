@@ -12,11 +12,13 @@ source /etc/os-release
     { echo "Requires Ubuntu 26.04 amd64" >&2; exit 1; }
 blood --version | grep -F 'blood 0.0.26 (#9278c48e,'
 toolchain=$(dirname "$(realpath "$(command -v blood)")")
-version=0.1.0~blood+gate8b.20261231.1
+version=0.2.0~blood+local.20261231.1
+id=io.github.kingpinisroot.bloody_stoopd
 vendor=packages/voice/vendor
 grep -Fx 'mode: generic-baseline' "$vendor/PROVENANCE.txt"
 (cd "$vendor/lib" && sha256sum -c ../SHA256SUMS)
 sh packaging/deb/preinst install
+desktop-file-validate "packaging/deb/files/$id.desktop"
 
 mkdir -p target
 work=$(mktemp -d target/deb.XXXXXX)
@@ -34,6 +36,11 @@ done
 readelf -d "$bin/bloody-stoop-app" | grep -F '[libwgpu_native.so]'
 readelf -d "$bin/bloody-stoop-app" | grep -F 'Library runpath: [/usr/local/lib]'
 install -m755 packaging/deb/preinst "$pkg/DEBIAN/"
+# The file name is the daemon's portal app ID: GNOME's dialogs then name the app.
+install -Dm644 "packaging/deb/files/$id.desktop" "$pkg/usr/share/applications/$id.desktop"
+for size in 64 128; do
+    install -Dm644 "site/assets/icon-$size.png" "$pkg/usr/share/icons/hicolor/${size}x$size/apps/$id.png"
+done
 test -s packaging/deb/README.md
 install -m644 packaging/deb/README.md "$doc/"
 install -m644 "$vendor/licenses/LICENSE" "$doc/transcribe-LICENSE"
@@ -53,11 +60,11 @@ Priority: optional
 Maintainer: bloody-stoop local builds <build@localhost.invalid>
 Installed-Size: $(du -sk "$pkg/usr" | cut -f1)
 Depends: ${deps#shlibs:Depends=}, ca-certificates
-Suggests: pipewire-bin, xdg-desktop-portal-gnome, pipewire, xwayland
-Description: Private Gate 8b test build for Ubuntu 26.04
- Includes the NDJSON core, app and manually started desktop daemon.
+Recommends: xdg-desktop-portal-gnome, pipewire, xwayland
+Suggests: pipewire-bin, speech-dispatcher
+Description: Desktop agent for GNOME, local test build for Ubuntu 26.04
+ Includes the control center, the NDJSON core and the desktop daemon.
  Requires the exact local wgpu-native v29.0.1.1 build in /usr/local/lib.
- The GUI uses simulated backends.
 CONTROL
 (cd "$pkg" && find usr -type f -print0 | sort -z | xargs -0 md5sum > DEBIAN/md5sums)
 deb=bloody-stoop_${version}_amd64.deb

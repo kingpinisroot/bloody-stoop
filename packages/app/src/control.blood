@@ -274,9 +274,9 @@ pub fn control_status(json: bool, daemon_state: str = "not running", killed_by: 
         let who = killed_by ?? "kill switch"
         "killed ($who). Run \"bloody-stoop-app unlock\" to lift the lock."
     } else if daemon_state == "not running" {
-        "not running. Start it manually with \"bloody-stoop-desktop daemon\"."
+        "not running. Open bloody-stoop from the app menu, or run \"bloody-stoop-desktop daemon\"."
     } else if daemon_state == "unavailable" {
-        "unavailable: daemon is not reachable. If it is not running, start it manually with \"bloody-stoop-desktop daemon\"."
+        "unavailable: daemon is not reachable. If it is not running, open bloody-stoop from the app menu, or run \"bloody-stoop-desktop daemon\"."
     } else {
         daemon_state.clone()
     }

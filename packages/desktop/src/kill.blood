@@ -205,3 +205,62 @@ pub fn poll_kill_signal(
         _ => .None,
     }
 }
+
+// ---------------------------------------------------------------------------
+// Persistent kill lock: a daemon restart or crash never lifts an active lock,
+// and generations never repeat, so an old confirmation stays stale.
+// Stored beside the restore tokens (0700 dir, 0600 file) as "locked GEN REASON"
+// or "open GEN".
+// ---------------------------------------------------------------------------
+
+pub const KILL_LOCK_FILE: str = "kill-lock"
+priv const KILL_LOCK_RETRY_MS: u64 = 1_000
+priv const KILL_LOCK_UNREADABLE: str = "saved kill lock unreadable"
+
+priv fn kill_lock_line(k: KillLatch) -> str {
+    match k.reason {
+        .Some(r) => "locked ${k.generation} $r",
+        .None => "open ${k.generation}",
+    }
+}
+
+// Fail closed: anything but a missing file or a well-formed line locks.
+pub fn load_kill_lock(mut k: KillLatch, state_dir: str, now_ms: u64) -> str needs { DesktopShim } {
+    let raw = match try secure_token_read(state_dir, DAEMON_SOCK_DIR, KILL_LOCK_FILE) {
+        .Ok(.Some(text)) => text,
+        .Ok(.None) => return kill_lock_line(k),
+        .Err(_) => {
+            let _ = k.trigger(KILL_LOCK_UNREADABLE, now_ms)
+            return ""
+        },
+    }
+    let words = raw.split(" ")
+    let gen: Option<u64> = if words.len() >= 2u64 { try std.num.parse_u64(words[1u64]) } else { .None }
+    if gen is .Some(g) && words[0u64] == "open" && words.len() == 2u64 {
+        k.generation = g
+        return raw
+    }
+    if gen is .Some(g) && words[0u64] == "locked" && words.len() >= 3u64 && g > 0u64 {
+        // Trigger advances once, which lands on the saved generation.
+        // MAX stays put, so the restored lock counts as exhausted.
+        k.generation = if g == std.u64.MAX { g } else { g - 1u64 }
+        let prefix = "locked $g "
+        let _ = k.trigger(raw[prefix.len()..raw.len()].clone(), now_ms)
+        return raw
+    }
+    let _ = k.trigger(KILL_LOCK_UNREADABLE, now_ms)
+    ""
+}
+
+// Saves only changes. A failed write is retried once per second; until then
+// the lock holds in memory and a failed unlock write relocks on restart.
+pub fn save_kill_lock(k: KillLatch, state_dir: str, mut saved: str, mut retry_at: u64, now_ms: u64) needs { DesktopShim } {
+    if now_ms < retry_at { return }
+    let line = kill_lock_line(k)
+    if line == saved { return }
+    if (try secure_token_write(state_dir, DAEMON_SOCK_DIR, KILL_LOCK_FILE, line)) is .Ok(_) {
+        saved = move line
+    } else {
+        retry_at = sat_add_u64(now_ms, KILL_LOCK_RETRY_MS)
+    }
+}

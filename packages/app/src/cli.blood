@@ -3,9 +3,9 @@ namespace bloody_stoop_app
 // Exact port of oracle agent/src/cli.ts extended with --stdio (Etappe 1 NDJSON)
 // and empty-argv GUI default for the unified bloody-stoop-app binary.
 
-pub const APP_VERSION: str = "0.1.0-blood"
+pub const APP_VERSION: str = "0.2.0-blood"
 
-pub const HELP_TEXT: str = "bloody-stoop: a computer-use agent for GNOME Wayland (Blood native)\n\nUsage: bloody-stoop [options] \"Open the calculator\"\n       bloody-stoop <command>\n       bloody-stoop                    (GUI uses simulated model and desktop backends)\n       bloody-stoop --stdio            (Etappe-1 NDJSON core protocol)\n\nCommands:\n  demo                  watch a dry run: no key, no network, no mouse, no screenshot\n  doctor [--json]       check this computer: GNOME, portal, PipeWire, tools, models, keys\n  status [--json]       is bloody-stoopd ready, busy, killed or not running?\n  providers [--json]    model providers, which one is active, what is missing\n  mcp [--yes]           local MCP server on stdio. --yes permits provider screenshots only\n  voice                 listen with the local models until EOF, or 3 seconds\n                        without audio data from the microphone; heard commands run\n                        through the same planner and Hard Guard. --yes permits\n                        provider screenshots only. A spoken yes never answers\n                        an approval prompt\n  kill                  kill switch: stop all input at once and lock bloody-stoopd\n  unlock                lift that lock again, asks in the terminal\n\nOptions for a task:\n  --turbo               the fastest model (Gemini 3.5 Flash-Lite)\n  --provider <name>     deepseek, gemini or custom, for this task only\n  --access <mode>       safe (default) asks before anything critical,\n                        full only before deleting, paying and risky commands\n  --monitor <n|all>     share monitor 1, 2 ... from left to right, or all of them.\n                        Without it, the one you pick in GNOME's dialog\n  --window              share one window only. If GNOME gives anything else,\n                        nothing starts. Keys still go to the focused window\n  --yes                 save screenshot consent for this provider and host\n                        for future tasks, before the desktop session starts.\n                        Applies to tasks, MCP and voice. Never approves actions.\n  --                    everything after it is the task\n\n  -h, --help            show this help\n  -V, --version         show the version\n\nSafety: every step sends a screenshot to the model provider, so close what it\nshould not see. Ctrl+C, \"bloody-stoop kill\" or the GNOME sharing icon stop everything.\nCatastrophic commands are blocked by Hard Guard, whatever you allow.\n\nYour keys belong in ~/.config/bloody-stoop/.env."
+pub const HELP_TEXT: str = "bloody-stoop: a computer-use agent for GNOME Wayland (Blood native)\n\nUsage: bloody-stoop-app [options] \"Open the calculator\"\n       bloody-stoop-app <command>\n       bloody-stoop-app                (opens the control center)\n       bloody-stoop-app --stdio        (NDJSON core protocol)\n\nCommands:\n  doctor [--json]       check this computer: GNOME, portal, PipeWire, tools, models, keys\n  status [--json]       is bloody-stoopd ready, busy, killed or not running?\n  providers [--json]    model providers, which one is active, what is missing\n  mcp [--yes]           local MCP server on stdio. --yes permits provider screenshots only\n  voice                 listen with the local models: \"Stoop, scroll down\".\n                        Only sentences that call it by name count. Commands run\n                        through the same planner and Hard Guard. Ends after\n                        3 seconds without audio data from the microphone, or\n                        when a command took longer than 6 seconds. --yes permits\n                        provider screenshots only. A spoken yes never answers\n                        an approval prompt\n  kill                  kill switch: stop all input at once and lock bloody-stoopd\n  unlock                lift that lock again, asks in the terminal\n\nOptions for a task:\n  --turbo               the fastest model (Gemini 3.5 Flash-Lite)\n  --provider <name>     deepseek, gemini or custom, for this task only\n  --access <mode>       safe (default) asks before anything critical,\n                        full only before deleting, paying and risky commands\n  --monitor <n|all>     share monitor 1, 2 ... from left to right, or all of them.\n                        Without it, the one you pick in GNOME's dialog\n  --window              share one window only. If GNOME gives anything else,\n                        nothing starts. Keys still go to the focused window\n  --yes                 save screenshot consent for this provider and host\n                        for future tasks, before the desktop session starts.\n                        Applies to tasks, MCP and voice. Never approves actions.\n  --                    everything after it is the task\n\n  -h, --help            show this help\n  -V, --version         show the version\n\nSafety: every step sends a screenshot to the model provider, so close what it\nshould not see. Ctrl+C, \"bloody-stoop-app kill\" or the GNOME sharing icon stop everything.\nCatastrophic commands are blocked by Hard Guard, whatever you allow.\n\nYour keys belong in ~/.config/bloody-stoop/.env."
 
 @derive(Copy, Eq, Show)
 pub enum CliKind {
@@ -49,7 +49,7 @@ pub struct CliUsageError {
 }
 
 priv fn usage_err(msg: str) -> CliUsageError {
-    CliUsageError { message: "$msg\nRun \"bloody-stoop --help\" for all options." }
+    CliUsageError { message: "$msg\nRun \"bloody-stoop-app --help\" for all options." }
 }
 
 // A minus sign in front of a number or whitespace belongs to the task.
@@ -239,7 +239,7 @@ pub fn parse_cli(argv: [str]) -> CliCommand fails { CliUsageError } {
                 all_words.push(words[wi].clone())
             }
             let joined = std.text.join(all_words, " ")
-            fail usage_err("\"bloody-stoop $cmd\" takes no task. If you meant one, put it in quotes: bloody-stoop \"$joined\"")
+            fail usage_err("\"bloody-stoop-app $cmd\" takes no task. If you meant one, put it in quotes: bloody-stoop-app \"$joined\"")
         }
         if cmd == "kill" {
             found.kind = .Kill
@@ -250,7 +250,7 @@ pub fn parse_cli(argv: [str]) -> CliCommand fails { CliUsageError } {
             let opt = given[gi]
             let allowed = opt == "--demo" || (opt == "--json" && reports) || (opt == "--yes" && (cmd == "mcp" || cmd == "voice"))
             if !allowed {
-                fail usage_err("\"bloody-stoop $cmd\" does not know $opt.")
+                fail usage_err("\"bloody-stoop-app $cmd\" does not know $opt.")
             }
         }
         found.kind = kind_for_command(cmd)

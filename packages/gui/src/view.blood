@@ -75,16 +75,13 @@ priv fn draw_control_tab(s: AppState, mut v: ui.View<Msg>) {
                 paint_orb_front(orb_snap, mut ctx, t)
             }
         }
-        if s.is_talkable() {
-            v.on_click(.Talk { active: !s.listening })
-        }
     }
 
     // 2. State block (mood title 20pt semibold + compact hint box).
     let mood_st = v.style(text_style(20.0, true, m.tone(), .Center))
     let hint_st = v.style(text_style(12.5, false, color_muted(), .Center))
     v.col("state-block", ui.Box { w: .Fill, h: .Hug, gap: 2.0, align: .Center }) { mut v =>
-        v.text("mood-title", m.title(), mood_st)
+        v.text("mood-title", s.title(), mood_st)
         v.col("hint-box", ui.Box { w: .Fill, h: .Fixed { pt: 22.0 }, align: .Center, justify: .Center }) { mut v =>
             v.text("mood-hint", s.hint(), hint_st)
         }
@@ -114,6 +111,7 @@ priv fn draw_control_tab(s: AppState, mut v: ui.View<Msg>) {
         }) { mut v =>
             v.text("access-blurb", s.access_blurb(), blurb_st)
             v.spacer("mode-sp", .Fill, .Fixed { pt: 1.0 })
+            draw_crimson_switch(mut v, "speak-sw", "Read aloud", s.speak_results, s.can_speak(), .Speak { on: !s.speak_results })
             draw_crimson_switch(mut v, "turbo-sw", "Turbo", s.turbo, !locked, .Turbo { on: !s.turbo })
         }
         // Permanent Hard Guard indicator — present in every mood incl. Safe, Full Access, Locked, Offline.
@@ -126,49 +124,13 @@ priv fn draw_control_tab(s: AppState, mut v: ui.View<Msg>) {
         }) { mut v =>
             v.text("hard-guard-indicator", HARD_GUARD_LABEL, guard_st)
             v.spacer("guard-sp", .Fill, .Fixed { pt: 1.0 })
-            draw_crimson_switch(mut v, "marker-sw", "Marker", s.marker, !locked, .Marker { on: !s.marker })
-        }
-    }
-
-    v.spacer("gap-voice", .Fixed { pt: 1.0 }, .Fixed { pt: 8.0 })
-
-    // 4. Voice card (backend picker + Local/Cloud badge + Auto/DE/EN + 3 custom crimson switches).
-    let voice_card_st = v.style(card_style(ui.Insets.all(10.0)))
-    let pick_st = v.style(picker_style(!locked))
-    let local_badge_st = v.style(badge_style(color_green()))
-    let auto_st = v.style(segment_choice_style(s.speech_lang == .Auto, false, !locked, true))
-    let de_st = v.style(segment_choice_style(s.speech_lang == .De, false, !locked, true))
-    let en_st = v.style(segment_choice_style(s.speech_lang == .En, false, !locked, true))
-    let backend_label: view str = match s.selected_backend {
-        .Some(ix) => s.voice_backends.get_view(ix) ?? "No speech model",
-        .None => "No speech model",
-    }
-
-    v.col("voice-card", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: voice_card_st }) { mut v =>
-        v.row("voice-top", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
-            v.button_box("backend-pick", backend_label, .Fixed { pt: 128.0 }, .Hug, pick_st, .BackendToggle)
-            v.text("backend-place", "Local", local_badge_st)
-            v.spacer("vc-sp", .Fill, .Fixed { pt: 1.0 })
-            v.row("lang-mini", ui.Box { w: .Hug, h: .Hug, gap: 2.0 }) { mut v =>
-                v.button_box("lang-auto", "Auto", .Hug, .Hug, auto_st, .LanguagePick { lang: .Auto })
-                v.button_box("lang-de", "DE", .Hug, .Hug, de_st, .LanguagePick { lang: .De })
-                v.button_box("lang-en", "EN", .Hug, .Hug, en_st, .LanguagePick { lang: .En })
-            }
-        }
-        v.row("voice-switches", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
-            draw_crimson_switch(mut v, "sw-handsfree", "Hands-free", s.hands_free, !locked || s.hands_free, .HandsFree { on: !s.hands_free })
-            v.spacer("vs-1", .Fill, .Fixed { pt: 1.0 })
-            let orb_lbl = if s.orb_floating { "Orb On" } else { "Orb Off" }
-            draw_crimson_switch(mut v, "sw-orb", orb_lbl, s.orb_floating, true, .OrbToggle { on: !s.orb_floating })
-            v.spacer("vs-2", .Fill, .Fixed { pt: 1.0 })
-            let read_checked = s.speak_results && s.can_speak()
-            draw_crimson_switch(mut v, "sw-speak", "Read results", read_checked, !locked, .Speak { on: !s.speak_results })
+            draw_crimson_switch(mut v, "window-sw", "One window only", s.window_only, !locked, .WindowOnly { on: !s.window_only })
         }
     }
 
     v.spacer("gap-ticker", .Fixed { pt: 1.0 }, .Fixed { pt: 8.0 })
 
-    // 5. Ticker card (fills remaining vertical space cleanly, 12-line cap, wide non-wrapping role column).
+    // 4. Ticker card (fills remaining vertical space cleanly, 12-line cap, wide non-wrapping role column).
     let ticker_card_st = v.style(ui.Style {
         bg: .Some(color_surface()),
         radius: 14.0,
@@ -178,6 +140,8 @@ priv fn draw_control_tab(s: AppState, mut v: ui.View<Msg>) {
     let empty_st = v.style(text_style(12.5, false, color_muted(), .Center))
     let body_norm_st = v.style(ui.Style { color: .Some(color_text()), font: font_line(12.5, 19.0, false) })
     let body_muted_st = v.style(ui.Style { color: .Some(color_muted()), font: font_line(12.5, 19.0, false) })
+
+    if s.consent_ask is .Some(r) { draw_consent_card(mut v, r) }
 
     v.scroll("ticker-scroll", ui.Box { w: .Fill, h: .Fill, style: ticker_card_st }) { mut v =>
         if s.ticker.is_empty() {
@@ -205,11 +169,10 @@ priv fn draw_control_tab(s: AppState, mut v: ui.View<Msg>) {
 
     v.spacer("gap-cmd", .Fixed { pt: 1.0 }, .Fixed { pt: 8.0 })
 
-    // 6. Command row (Type a task field + optional Pause/Resume + crimson Send arrow / Cancel).
-    let running = s.run_active || s.run_pending
-    let can_submit = !locked && !s.draft.trim().is_empty()
+    // 5. Command row: task field, then Send or Stop.
+    let running = s.run_active || s.foreign_run
+    let can_submit = !locked && s.is_ready() && !s.draft.trim().is_empty()
     let field_st = v.style(input_style(false, !locked))
-    let pause_st = v.style(fill_button_style(color_raised(), color_hover(), color_text(), 12.0, ui.Insets.xy(10.0, 8.0), 13.0, !s.is_down()))
     let send_bg = if running || can_submit { color_accent() } else { ui.Color.over_srgb(color_raised(), color_accent(), 0.25) }
     let send_fg = if running || can_submit { color_base() } else { color_text() }
     let send_st = v.style(fill_button_style(
@@ -232,16 +195,37 @@ priv fn draw_control_tab(s: AppState, mut v: ui.View<Msg>) {
             { move text => .DraftChanged { text: move text } },
         )
         v.on_key(.Enter, ui.Mods {}, .Submit)
-        if running || s.paused {
-            let p_lbl = if s.paused { "Resume" } else { "Pause" }
-            v.button_box("btn-pause", p_lbl, .Hug, .Fixed { pt: 38.0 }, pause_st, .Pause { paused: !s.paused })
-        }
         if running {
             v.button_box("btn-cancel", "Stop", .Fixed { pt: 52.0 }, .Fixed { pt: 38.0 }, send_st, .Cancel)
         } else {
             v.button_box("btn-send", "↑", .Fixed { pt: 40.0 }, .Fixed { pt: 38.0 }, send_st, .Submit)
         }
     }
+}
+
+priv fn task_field() -> ui.Id { ui.key("root").child("tab-body").child("cmd-row").child("task-draft") }
+
+// What leaves the computer, where it goes and how long the answer is kept.
+priv fn draw_consent_card(mut v: ui.View<Msg>, r: Recipient) {
+    let card_st = v.style(card_style(ui.Insets.all(12.0)))
+    let title_st = v.style(text_style(14.0, true, color_text()))
+    let body_st = v.style(ui.Style { color: .Some(color_muted()), font: font_line(12.0, 17.0, false) })
+    let allow_st = v.style(fill_button_style(color_accent(), color_text(), color_base(), 10.0, ui.Insets.xy(16.0, 8.0), 13.0, true))
+    let deny_st = v.style(fill_button_style(color_raised(), color_hover(), color_text(), 10.0, ui.Insets.xy(16.0, 8.0), 13.0, true))
+    v.col("consent", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: card_st }) { mut v =>
+        v.text("consent-title", "Send screenshots to ${r.host}?", title_st)
+        v.text(
+            "consent-body",
+            "Every step of a task sends a picture of what you share to ${r.host} (${Provider.from_id(r.provider).name()}). Your answer is stored in ~/.config/bloody-stoop/consent.json until you withdraw it under Providers. How long ${r.host} keeps the pictures is up to that provider. Your answer allows no actions: risky ones still ask you each time.",
+            body_st,
+        )
+        v.row("consent-row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            v.spacer("consent-sp", .Fill, .Fixed { pt: 1.0 })
+            v.button_box("consent-no", "Not now", .Hug, .Hug, deny_st, .Consent { allow: false })
+            v.button_box("consent-yes", "Allow", .Hug, .Hug, allow_st, .Consent { allow: true })
+        }
+    }
+    v.spacer("gap-consent", .Fixed { pt: 1.0 }, .Fixed { pt: 8.0 })
 }
 
 priv fn provider_footer_text(s: AppState) -> (view str, ui.Color) from { s } {
@@ -310,6 +294,24 @@ priv fn draw_providers_tab(s: AppState, mut v: ui.View<Msg>) {
                 v.button_box("prov-deepseek", "DeepSeek", .Fill, .Hug, ds_st, .SelectProvider { provider: .DeepSeek })
                 v.button_box("prov-gemini", "Gemini", .Fill, .Hug, gm_st, .SelectProvider { provider: .Gemini })
                 v.button_box("prov-custom", "Custom", .Fill, .Hug, cu_st, .SelectProvider { provider: .Custom })
+            }
+
+            if !s.recipients.is_empty() {
+                let body_st = v.style(text_style(13.0, false, color_text()))
+                v.col("card-consents", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: card_st }) { mut v =>
+                    v.text("consents-title", "May receive screenshots", title_st)
+                    for i in 0u64..s.recipients.len() {
+                        if s.recipients.get_view(i) is .Some(r) {
+                            v.row_ix(i, ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                                v.text("host", r.host, body_st)
+                                v.spacer("sp", .Fill, .Fixed { pt: 1.0 })
+                                if !locked {
+                                    v.button_box("revoke", "Withdraw", .Hug, .Hug, clear_st, .Revoke { ix: i })
+                                }
+                            }
+                        }
+                    }
+                }
             }
 
             draw_key_card(s, mut v, "card-deepseek", "DeepSeek", .DeepSeek, s.providers.key_deepseek, s.providers.typed_deepseek)
@@ -386,16 +388,13 @@ priv fn voice_footer_text(s: AppState) -> (view str, ui.Color) from { s } {
         .Some(.Ok { text }) => (text, color_green()),
         .Some(.Err { text }) => (text, color_danger_text()),
         .None => {
-            if s.management_open {
-                return ("Local assets under ~/.local/share/stoop (read-only)", color_muted())
-            }
             if s.voice_engine == .System {
                 return ("Spoken on this computer by Speech Dispatcher", color_muted())
             }
             if !s.discovery.has_piper {
-                return ("First voice download fetches Piper from github.com and voice models from huggingface.co.", color_muted())
+                return ("Piper is not installed. The README says where its files go.", color_muted())
             }
-            ("Spoken on this computer. Voices come from huggingface.co when you click Download.", color_muted())
+            ("Spoken on this computer.", color_muted())
         },
     }
 }
@@ -440,8 +439,6 @@ priv fn draw_voice_section(s: AppState, mut v: ui.View<Msg>, key: str, title: st
                     _ => false,
                 }
                 let prev_st = v.style(fill_button_style(color_raised(), color_hover(), color_text(), 7.0, ui.Insets.xy(0.0, 6.0), 12.0, is_prev || !locked))
-                let act_col = if installed { color_danger_text() } else { color_text() }
-                let act_st = v.style(fill_button_style(color_raised(), color_hover(), act_col, 7.0, ui.Insets.xy(0.0, 6.0), 12.0, !locked))
 
                 v.row_ix(i, ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
                     v.col("pick", ui.Box { w: .Fill, h: .Hug, gap: 2.0, style: row_st }) { mut v =>
@@ -454,12 +451,11 @@ priv fn draw_voice_section(s: AppState, mut v: ui.View<Msg>, key: str, title: st
                         v.text("st", status_txt, if installed { inst_st } else { miss_st })
                     }
                     v.on_click(.ChooseVoice { ix: i })
-                    let p_lbl = if is_prev { "Stop" } else { "Preview" }
-                    let p_msg = if is_prev { Msg.Preview { sample: .None } } else { Msg.Preview { sample: .Some(.Voice { ix: i }) } }
-                    v.button_box("prev", p_lbl, .Fixed { pt: 72.0 }, .Hug, prev_st, move p_msg)
-                    let a_lbl = if installed { "Remove" } else { "Download" }
-                    let a_act = if installed { ManageAction.Remove } else { ManageAction.Download }
-                    v.button_box("act", a_lbl, .Fixed { pt: 72.0 }, .Hug, act_st, .Manage { ix: i, action: a_act })
+                    if installed {
+                        let p_lbl = if is_prev { "Stop" } else { "Preview" }
+                        let p_msg = if is_prev { Msg.Preview { sample: .None } } else { Msg.Preview { sample: .Some(.Voice { ix: i }) } }
+                        v.button_box("prev", p_lbl, .Fixed { pt: 72.0 }, .Hug, prev_st, move p_msg)
+                    }
                 }
             }
         }
@@ -498,27 +494,11 @@ priv fn draw_management_page(s: AppState, mut v: ui.View<Msg>) {
             v.text("st", p_txt, if s.discovery.piper_entry.installed { inst_st } else { miss_st })
         }
     }
-
-    v.col("mgmt-voices", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: card_st }) { mut v =>
-        v.text("mv-hdr", "Voices (German & English)", sec_st)
-        for i in 0u64..s.discovery.voices.len() {
-            if s.discovery.voices.get_view(i) is .Some(e) {
-                let st_txt = voice_status_label(i, e.installed)
-                v.row_ix(i, ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
-                    v.text("n", e.name, sec_st)
-                    if e.linked { v.text("lnk", "Linked", link_st) }
-                    v.spacer("s", .Fill, .Fixed { pt: 1.0 })
-                    v.text("st", st_txt, if e.installed { inst_st } else { miss_st })
-                }
-            }
-        }
-    }
 }
 
 priv fn draw_voice_tab(s: AppState, mut v: ui.View<Msg>) {
     let locked = s.is_locked()
     let lbl_st = v.style(text_style(12.0, false, color_muted()))
-    let mgmt_st = v.style(text_action_style(color_accent(), !locked || s.management_open))
     let seg_card_st = v.style(card_style(ui.Insets.all(4.0)))
     let piper_st = v.style(segment_choice_style(s.voice_engine == .Piper, false, !locked, false))
     let sys_st = v.style(segment_choice_style(s.voice_engine == .System, false, !locked && s.discovery.has_system_speaker, false))
@@ -528,31 +508,22 @@ priv fn draw_voice_tab(s: AppState, mut v: ui.View<Msg>) {
 
     v.scroll("voice-scroll", ui.Box { w: .Fill, h: .Fill, gap: 8.0, pad: ui.Insets { top: 8.0 } }) { mut v =>
         v.col("voice-body", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
-            v.row("voice-hdr", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
-                v.text("read-lbl", "Read results with", lbl_st)
-                v.spacer("vh-sp", .Fill, .Fixed { pt: 1.0 })
-                let m_lbl = if s.management_open { "Back to voices" } else { "Model management" }
-                v.button_box("btn-mgmt", m_lbl, .Hug, .Hug, mgmt_st, .Management { open: !s.management_open })
+            v.text("read-lbl", "Read results with", lbl_st)
+            v.row("engine-seg", ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: seg_card_st }) { mut v =>
+                v.button_box("eng-piper", "Piper (neural)", .Fill, .Hug, piper_st, .SelectEngine { engine: .Piper })
+                v.button_box("eng-sys", "System (spd-say)", .Fill, .Hug, sys_st, .SelectEngine { engine: .System })
             }
 
-            if s.management_open {
-                draw_management_page(s, mut v)
-            } else {
-                v.row("engine-seg", ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: seg_card_st }) { mut v =>
-                    v.button_box("eng-piper", "Piper (neural)", .Fill, .Hug, piper_st, .SelectEngine { engine: .Piper })
-                    v.button_box("eng-sys", "System (spd-say)", .Fill, .Hug, sys_st, .SelectEngine { engine: .System })
-                }
-
-                v.row("sp-lang-seg", ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: seg_card_st }) { mut v =>
-                    v.button_box("sl-auto", "Auto", .Fill, .Hug, la_st, .SpokenLanguagePick { lang: .Auto })
-                    v.button_box("sl-de", "German", .Fill, .Hug, ld_st, .SpokenLanguagePick { lang: .De })
-                    v.button_box("sl-en", "English", .Fill, .Hug, le_st, .SpokenLanguagePick { lang: .En })
-                }
-                v.text("sp-lang-note", voice_language_note(s.speech_lang, s.spoken_lang), lbl_st)
-
-                draw_voice_section(s, mut v, "de-voices", "German voice", .De)
-                draw_voice_section(s, mut v, "en-voices", "English voice", .En)
+            v.row("sp-lang-seg", ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: seg_card_st }) { mut v =>
+                v.button_box("sl-auto", "Auto", .Fill, .Hug, la_st, .SpokenLanguagePick { lang: .Auto })
+                v.button_box("sl-de", "German", .Fill, .Hug, ld_st, .SpokenLanguagePick { lang: .De })
+                v.button_box("sl-en", "English", .Fill, .Hug, le_st, .SpokenLanguagePick { lang: .En })
             }
+            v.text("sp-lang-note", voice_language_note(.Auto, s.spoken_lang), lbl_st)
+
+            draw_voice_section(s, mut v, "de-voices", "German voice", .De)
+            draw_voice_section(s, mut v, "en-voices", "English voice", .En)
+            draw_management_page(s, mut v)
         }
     }
 
@@ -567,7 +538,7 @@ priv fn draw_kill_footer(s: AppState, mut v: ui.View<Msg>) {
     let down = s.is_down()
     let unlockable = s.can_unlock()
     let kill_st = v.style(kill_button_style(down, unlockable))
-    let label = if !down { "Stop everything" } else if unlockable { "Unlock" } else { "Locked" }
+    let label = if !down { "Stop everything" } else if s.killing { "Stopping" } else if unlockable { "Unlock" } else { "Locked" }
     let msg = if down { Msg.Unlock } else { Msg.Kill }
 
     v.col("kill-footer", ui.Box {
@@ -582,31 +553,11 @@ priv fn draw_kill_footer(s: AppState, mut v: ui.View<Msg>) {
 pub fn draw(s: AppState, mut v: ui.View<Msg>) {
     let win_st = v.style(window_style())
     let body_st = v.style(ui.Style { clip_children: true })
-    let text_focused = s.text_focused
-    let snap_tab = s.tab
-
     v.col("root", ui.Box { w: .Fill, h: .Fill, style: win_st }) { mut v =>
-        // Window-level shortcuts (Ctrl+K works from any tab/focus; Esc cancels; Space talks when not typing).
-        v.key(.Char { ch: 107u32 }, ui.Mods { ctrl: true }, .Kill)
+        // Ctrl+K stops everything from any tab and focus; Esc cancels.
+        // The toolkit reports the Linux Ctrl key as `cmd`, its primary modifier.
+        v.key(.Char { ch: 107u32 }, ui.Mods { cmd: true }, .Kill)
         v.key(.Escape, ui.Mods {}, .Cancel)
-        v.on_input_masked(ui.InputMask.keys()) { move ev =>
-            match ev.kind {
-                .Key { key, repeat } => {
-                    if repeat { return .Pass }
-                    match handle_window_key(snap_tab, key, ev.mods, false, text_focused) {
-                        .Some(m) => .Send(move m),
-                        .None => .Pass,
-                    }
-                },
-                .KeyUp { key } => {
-                    match handle_window_key(snap_tab, key, ev.mods, true, text_focused) {
-                        .Some(m) => .Send(move m),
-                        .None => .Pass,
-                    }
-                },
-                _ => .Pass,
-            }
-        }
 
         draw_header(s, mut v)
 

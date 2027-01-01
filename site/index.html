@@ -43,7 +43,7 @@
     <p class="lead">A GNOME Wayland agent written in <strong>Blood</strong>. A model suggests where to click and what to type. The core checks the plan before the desktop daemon acts.</p>
     <code class="ask"><i>$</i> bloody-stoop-app <b>status --json</b></code>
     <div class="go"><a class="button" href="#demo" id="watch">Try the demo</a><a class="button quiet" href="#install">Get started</a></div>
-    <p class="facts">Experimental · Gate 8b is open. The app and daemon can exchange status and stop requests. A full desktop task with a live provider still needs testing.</p>
+    <p class="facts">Experimental. The native control center completes tasks in a private GNOME session with a scripted model. A real desktop with an external provider still needs testing.</p>
   </div>
 </section>
 
@@ -175,7 +175,20 @@
       </div>
     </div>
 
-    <p class="fine">The browser uses a JavaScript version of the planner’s approval rules. The native GUI also uses simulated model and desktop backends. The text CLI is the entry point for live testing.</p>
+    <p class="fine">The browser uses a JavaScript version of the planner’s approval rules. The native control center is a separate program with slightly different controls. It talks to the real daemon.</p>
+
+    <h3 class="gap">The native window</h3>
+    <p class="narrow">Both pictures come from a private GNOME test session with a scripted model.</p>
+    <div class="two shots">
+      <figure>
+        <img src="assets/native-task.webp" width="918" height="760" loading="lazy" alt="The control center lists a finished task. The text editor beside it contains “Hello, penguin!”.">
+        <figcaption>A finished task. The text landed in the editor once.</figcaption>
+      </figure>
+      <figure>
+        <img src="assets/native-approval.webp" width="918" height="760" loading="lazy" alt="A GNOME notification asks “Allow the agent to do this?” with the buttons Allow and Deny. The control center shows Confirm.">
+        <figcaption>A step marked as critical waits for your answer in GNOME.</figcaption>
+      </figure>
+    </div>
   </div>
 </section>
 
@@ -216,7 +229,7 @@
       <div>
         <h3>How to stop a run</h3>
         <p>In the demo, click Stop everything or press <kbd>Ctrl</kbd> <kbd>K</kbd> in the simulated desktop.</p>
-        <p>For a native job, open a second terminal and run <code>bloody-stoop-app kill</code>. Look for <code>killed</code>. If the request fails, the daemon’s state is uncertain. Use <code>bloody-stoop-app unlock</code> in a terminal to confirm the current lock.</p>
+        <p>In the native app, press Stop everything or <kbd>Ctrl</kbd> <kbd>K</kbd>, or run <code>bloody-stoop-app kill</code> and look for <code>killed</code>. If the request fails, the daemon’s state is uncertain. Lift the lock in the window or with <code>bloody-stoop-app unlock</code>.</p>
       </div>
     </div>
 
@@ -252,10 +265,11 @@
       <div>
         <h3>From microphone to text</h3>
         <p>The native voice tools use <code>pw-record</code> for microphone capture. Choose the transcription backend carefully. Local recognition runs on your machine, while HTTP recognition can send audio to a server.</p>
+        <p>The window does not listen. Run <code>bloody-stoop-app voice</code> and start with the name: “Stoop, scroll down”.</p>
       </div>
       <div>
         <h3>Spoken replies</h3>
-        <p>The voice package includes Piper support. The local Ubuntu test package ships without models. Three voice integration tests were skipped in the recorded workspace run, so the demo cannot establish microphone or playback readiness.</p>
+        <p>The app reads replies aloud with Piper. The Ubuntu test package ships without models, so you add them yourself. Synthetic German and English speech ran a command through the real recognition models. A real microphone is still untested.</p>
       </div>
     </div>
   </div>
@@ -274,7 +288,7 @@
       <span class="link"><b>NDJSON</b></span>
       <article>
         <h3>App</h3><p class="made">bloody-stoop-app</p>
-        <p>Handles CLI, MCP and voice requests. It manages provider consent, starts the adjacent core and checks each batch before dispatch.</p>
+        <p>Opens the control center and handles CLI, MCP and voice requests. It manages provider consent, starts the adjacent core and checks each batch before dispatch.</p>
       </article>
       <span class="link"><b>socket</b></span>
       <article>
@@ -292,7 +306,7 @@
     <div class="two">
       <div>
         <h3>One batch at a time</h3>
-        <p>A model can suggest a click, text and Enter together. The host waits for the entire plan and checks all steps before sending input. Jobs are synchronous. Background jobs, timed waits and continuing with held input are unsupported.</p>
+        <p>A model can suggest a click, text and Enter together. The host waits for the entire plan and checks all steps before sending input. One task runs at a time. Background jobs and holding keys across steps are unsupported.</p>
       </div>
       <div>
         <h3>When a reply goes missing</h3>
@@ -320,7 +334,7 @@
 <section class="day" id="measured">
   <div class="wrap">
     <h2>What the tests cover</h2>
-    <p class="intro">The real app and daemon exchanged status and kill requests in isolation. Another 17 socket tests passed with a simulated server. A full GNOME portal session with real input and a live provider remains unverified.</p>
+    <p class="intro">The real window, daemon and GNOME dialogs passed task, denial and emergency stop scenarios in a private headless session with a scripted model. Another 17 socket tests passed with a simulated server. An external provider on a real desktop remains unverified.</p>
 
     <h3 class="gap">Earlier model response times</h3>
     <p class="narrow">The core harness sent recorded screenshots to DeepSeek and mocked every desktop action. The bars show model response times including network delays. They exclude desktop latency.</p>
@@ -338,10 +352,10 @@
     <div class="hits" id="hits"></div>
 
     <h3 class="gap">Recorded results</h3>
-    <p class="narrow">The workspace figures come from a full run before later targeted fixes. The replay and fuzz results compare the headless core with stoop.</p>
+    <p class="narrow">The workspace figures come from the last full run. The replay and fuzz results compare the headless core with stoop.</p>
     <div class="scroll"><table class="numbers">
       <tbody>
-        <tr><th scope="row">Blood workspace</th><td><b>744</b> passed, <b>3</b> voice integrations skipped</td></tr>
+        <tr><th scope="row">Blood workspace</th><td><b>780</b> passed. <b>3</b> voice integrations were skipped and passed separately with real models</td></tr>
         <tr><th scope="row">Reference replays (stoop @ b74bb2e)</th><td><b>823/823</b> cases — 813 identical, 10 stricter, <b>0 looser</b></td></tr>
         <tr><th scope="row">Differential fuzzing (seed 20261230)</th><td><b>800,000</b> sequences / <b>4,257,359</b> ops, <b>0 looser</b> in all 5 categories</td></tr>
         <tr><th scope="row">Unicode claims vs V8</th><td><b>3,656/3,656</b> differential cases matched b74bb2e</td></tr>
@@ -386,12 +400,12 @@ flock /tmp/bloody-stoop-build.lock node harness/fuzz.mjs --seqs 800000 --seed 20
       <p>Build the core first. The comparison harness needs Node.js 24, rustc and a read-only stoop checkout at <code>b74bb2e</code>. Check the local paths before running. Results are overwritten.</p>
     </div>
     <div class="way" id="way-desktop" role="tabpanel" aria-labelledby="t-desktop" hidden>
-      <p>The local Gate 8b package requires a specific external WebGPU library even for CLI use. It includes no models or credentials. On the prepared machine, run as a regular user after installation.</p>
+      <p>The local package requires a specific external WebGPU library even for CLI use. It includes no models or credentials. On the prepared machine, open bloody-stoop from the app menu. The window starts the daemon. For the command line alone, start it yourself.</p>
       <div class="code"><button class="copy">Copy</button><pre>bloody-stoop-desktop daemon</pre></div>
       <p>Leave the daemon running. In another terminal in the same GNOME Wayland session, check the connection.</p>
       <div class="code"><button class="copy">Copy</button><pre>bloody-stoop-app status --json
 bloody-stoop-app --help</pre></div>
-      <p><code>idle</code> confirms the daemon is reachable. Portal permissions still need testing. If you see <code>unavailable</code>, check that you started the daemon in this session.</p>
+      <p><code>idle</code> confirms the daemon is reachable. GNOME asks for its permission when a task starts. If you see <code>unavailable</code>, check that you started the daemon in this session.</p>
     </div>
   </div>
 </section>
