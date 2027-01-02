@@ -8,7 +8,7 @@ namespace bloody_stoop_app
 pub const WORKER_FLAG: str = "--gui-worker"
 // DAEMON_VERSION of the desktop package this app ships with. Raise both with every change to the service:
 // after an update the old one keeps running until the user logs out, and only this tells.
-priv const SERVICE_VERSION: str = "0.2.1"
+priv const SERVICE_VERSION: str = "0.2.2"
 priv const WORKER_LINE_MAX: u64 = 262_144u64
 priv const WATCH_EVERY_MS: i64 = 200
 priv const WATCH_BEAT: u64 = 5u64
@@ -25,6 +25,8 @@ pub enum WorkerKind {
     Speak,
     Hush,
     Notify,
+    // The floating orb of this window. Not a worker of this binary: the service's program draws it.
+    Orb,
 }
 
 pub fn parse_worker(args: [str]) -> Option<WorkerKind> {
@@ -298,5 +300,6 @@ pub fn run_worker(kind: WorkerKind) -> u8
             provide { bloody_stoop_voice.SpeechRunner.Live } { bloody_stoop_voice.stop_system_speech(cfg) }
             0u8
         },
+        .Orb => 2u8,
     }
 }

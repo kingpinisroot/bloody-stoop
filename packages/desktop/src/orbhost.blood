@@ -33,6 +33,12 @@ pub const CRIMSON_BASE_RGB: u32 = 0x170C10u32
 
 pub const ORB_MAX_LINE: u64 = 1_048_576u64
 
+// Where the user put the orb: "x y" of its middle, next to the kill lock.
+priv const ORB_PLACE_FILE: str = "orb-place"
+priv const ORB_SCREENS_MS: u64 = 2000u64
+// An orb that only waits wakes up rarely: clicks still arrive at once, a new look within this time.
+priv const ORB_CALM_MS: i32 = 100
+
 @derive(Copy, Eq, Show)
 pub struct MarkerArea {
     pub x: f64,
@@ -454,6 +460,8 @@ pub fn stop_orb_host(mut proc: OrbSubprocess) needs { DesktopShim } {
 }
 
 pub service OrbHostIO {
+    fn load_place() -> Option<(i32,i32)>;
+    fn save_place(x: i32, y: i32);
     fn x11_label(handle: u64, win: u64, x: i32, y: i32, w: i32, h: i32, caption: bool, text: [u8]);
     fn orb_render(size: u32, mood: i32, level: f64, mut out: [u8]) -> i32;
     fn read_line(fd: i32, mut carry: Vec<u8>) -> Option<str> fails { RpcLineError };
@@ -497,7 +505,28 @@ pub service OrbHostIO {
     fn fd_poll_read(fd: i32, timeout_ms: i32) -> i32;
 }
 
-pub layer OrbHostIO.Live: OrbHostIO needs { DesktopShim } {
+priv fn orb_state_dir() -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("XDG_STATE_HOME") is .Some(dir) { return .Some(dir) }
+    let home = std.sys.Env.var_non_empty("HOME")?
+    .Some("$home/.local/state")
+}
+
+priv fn parse_orb_place(text: str) -> Option<(i32,i32)> {
+    let parts = text.split(" ")
+    if parts.len() != 2 { return .None }
+    orb_arg_position(["orb",parts[0].clone(),parts[1].clone()])
+}
+
+pub layer OrbHostIO.Live: OrbHostIO needs { DesktopShim, std.sys.Env } {
+    fn load_place() -> Option<(i32,i32)> {
+        let dir = orb_state_dir()?
+        let .Ok(.Some(text)) = try secure_token_read(dir,DAEMON_SOCK_DIR,ORB_PLACE_FILE) else { return .None }
+        parse_orb_place(text)
+    }
+    fn save_place(x: i32, y: i32) {
+        let .Some(dir) = orb_state_dir() else { return }
+        let _ = try secure_token_write(dir,DAEMON_SOCK_DIR,ORB_PLACE_FILE,"$x $y")
+    }
     fn x11_label(handle: u64, win: u64, x: i32, y: i32, w: i32, h: i32, caption: bool, text: [u8]) {
         DesktopShim.x11_label(handle,win,x,y,w,h,if caption { 1 } else { 0 },text)
     }
@@ -695,7 +724,10 @@ pub fn run_orb_subprocess(initial: Option<(i32,i32)>) -> u8 needs { OrbHostIO, s
     }
     let reach: i32 = 34
     let monitors = orb_monitors(x11)
-    let (orb_x,orb_y) = orb_start_center(monitors.view_of(),initial)
+    let place = if initial is .Some(_) { initial } else { OrbHostIO.load_place() }
+    let (orb_x,orb_y) = orb_start_center(monitors.view_of(),place)
+    let screens_at = sat_add_u64(orb_clock_ms(),ORB_SCREENS_MS)
+    let shown = false
     let half_w = ORB_WIDTH.to_i32()/2
     let half_h = ORB_HEIGHT.to_i32()/2
     let orb_win = OrbHostIO.x11_make_window(x11,orb_x-half_w,orb_y-half_h,ORB_WIDTH,ORB_HEIGHT,1,CRIMSON_BASE_RGB,1,1)
@@ -734,7 +766,8 @@ pub fn run_orb_subprocess(initial: Option<(i32,i32)>) -> u8 needs { OrbHostIO, s
 
     while running {
         let has_buffered_nl = carry.any { b => b == 10u8 }
-        let ready = if has_buffered_nl { 1 } else { OrbHostIO.fd_poll_read(0, 8) }
+        let calm = shown && !stop_visible && !pressed && caption_until == 0 && marker is .None
+        let ready = if has_buffered_nl { 1 } else { OrbHostIO.fd_poll_read(0, if calm { 0 } else { 8 }) }
         if ready < 0 { break }
         if ready > 0 {
             for read_step in 0u64..16u64 {
@@ -761,6 +794,7 @@ pub fn run_orb_subprocess(initial: Option<(i32,i32)>) -> u8 needs { OrbHostIO, s
                             if marker is .None { acknowledge_marker(x11,mark_win,mid,false) }
                         } else if kind == "look" {
                             let .Some(next_look) = decode_orb_look(line) else { continue }
+                            shown = true
                             stop_visible = orb_mood_active(next_look.mood)
                             if next_look.text != look.text { caption_until = sat_add_u64(orb_clock_ms(),6000) }
                             if next_look.answer is .Some(next) && look.answer is .Some(prior) && next.id == prior.id {
@@ -794,13 +828,30 @@ pub fn run_orb_subprocess(initial: Option<(i32,i32)>) -> u8 needs { OrbHostIO, s
             caption_until = 0
             orb_paint(x11,orb_win,look,current_rgba.view_of(),answer_area,monitors.view_of(),orb_x,orb_y,false)
         }
+        if !pressed && now >= screens_at {
+            // Screens come and go while the orb stays: keep it on one, near its place.
+            screens_at = sat_add_u64(now,ORB_SCREENS_MS)
+            let found = orb_monitors(x11)
+            if !found.is_empty() && found != monitors {
+                monitors = move found
+                let (x,y) = orb_start_center(monitors.view_of(),place)
+                orb_x = x
+                orb_y = y
+                OrbHostIO.x11_configure(x11,orb_win,x-half_w,y-half_h,ORB_WIDTH,ORB_HEIGHT,1)
+                OrbHostIO.x11_configure(x11,handle_win,x-reach,y-reach,ORB_SIZE,ORB_SIZE,1)
+                answer_area = orb_answer_area(look,monitors.view_of(),x,y,answer_far)
+                orb_input_shape(x11,orb_win,answer_area)
+                orb_paint(x11,orb_win,look,current_rgba.view_of(),answer_area,monitors.view_of(),
+                    x,y,now < caption_until)
+            }
+        }
         if pressed && !held && !dragging && now >= hold_at {
             held = true
             let _ = report_orb_event("\"hold\"")
         }
 
         for ev_step in 0u64..32u64 {
-            let ev_timeout = if ev_step == 0u64 { 8 } else { 0 }
+            let ev_timeout = if ev_step != 0u64 { 0 } else if calm && !stop_visible && caption_until == 0 { ORB_CALM_MS } else { 8 }
             let kind: i32 = 0
             let ev_win: u64 = 0
             let detail: i32 = 0
@@ -867,6 +918,8 @@ pub fn run_orb_subprocess(initial: Option<(i32,i32)>) -> u8 needs { OrbHostIO, s
                 if dragging {
                     OrbHostIO.x11_configure(x11,handle_win,orb_x-reach,orb_y-reach,ORB_SIZE,ORB_SIZE,1)
                     OrbHostIO.x11_flush(x11)
+                    place = .Some((orb_x,orb_y))
+                    OrbHostIO.save_place(orb_x,orb_y)
                     let _ = report_orb_event(encode_orb_moved(orb_x,orb_y))
                 } else {
                     let _ = report_orb_event(if held { "\"release\"" } else { "\"tap\"" })

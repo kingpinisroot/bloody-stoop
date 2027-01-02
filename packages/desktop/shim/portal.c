@@ -2941,9 +2941,9 @@ int32_t bs_spawn_orb_subprocess(const uint8_t *exe_path,
     }
 
     // GLib and PipeWire may have helper threads. Keep allocation and all
-    // environment processing in the parent and pass only X11 settings.
+    // environment processing in the parent and pass only X11 settings and where its place is kept.
     char **env = g_new0(char *, 1);
-    const char *names[] = { "HOME", "DISPLAY", "XAUTHORITY", "LANG", "LC_ALL" };
+    const char *names[] = { "HOME", "XDG_STATE_HOME", "DISPLAY", "XAUTHORITY", "LANG", "LC_ALL" };
     for (size_t i = 0; i < G_N_ELEMENTS(names); ++i) {
         const char *value = g_getenv(names[i]);
         if (value) env = g_environ_setenv(env, names[i], value, TRUE);

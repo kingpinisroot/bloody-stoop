@@ -55,6 +55,20 @@ def click(x, y):
     time.sleep(0.15)
 
 
+def button(down, number=1):
+    js(SETUP + f"global._drv.p.notify_button(now(), {number}, C.ButtonState.{'PRESSED' if down else 'RELEASED'});")
+    time.sleep(0.05)
+
+
+def drag(x, y, to_x, to_y):
+    move(x, y)
+    button(True)
+    for i in range(1, 6):
+        move(x + (to_x - x) * i // 5, y + (to_y - y) * i // 5)
+    button(False)
+    time.sleep(0.15)
+
+
 def scroll_down(x, y, notches):
     move(x, y)
     for _ in range(notches):

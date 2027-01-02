@@ -126,6 +126,7 @@ priv fn draw_control_tab(s: AppState, mut v: ui.View<Msg>) {
         }) { mut v =>
             v.text("hard-guard-indicator", HARD_GUARD_LABEL, guard_st)
             v.spacer("guard-sp", .Fill, .Fixed { pt: 1.0 })
+            draw_crimson_switch(mut v, "orb-sw", "Orb", s.show_orb, true, .ShowOrb { on: !s.show_orb })
             draw_crimson_switch(mut v, "window-sw", "One window only", s.window_only, !locked, .WindowOnly { on: !s.window_only })
         }
     }

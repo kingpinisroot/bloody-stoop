@@ -49,6 +49,20 @@ test "gui_the_orb_counts_as_shown_only_when_the_service_says_so" {
     assert host_event(.Watch, r#"{"ev":"aside"}"#) is .None
 }
 
+test "gui_the_own_orb_reports_clicks_its_stop_and_its_end" {
+    assert host_event(.Orb, r#""tap""#) == .Some(.OrbTap)
+    assert host_event(.Orb, r#""release""#) == .Some(.OrbTap)
+    assert host_event(.Orb, r#""stop""#) == .Some(.OrbStop)
+    assert host_event(.Orb, r#"{"gone":"no X11 display"}"#) == .Some(.OrbLost)
+    assert lost_event(.Orb) == .Some(.OrbLost)
+    for quiet in [r#""hold""#, r#""drag""#, r#"{"moved":[1,2]}"#, r#"{"ev":"result","ok":true}"#, "stop"] {
+        assert host_event(.Orb, quiet) is .None
+    }
+    // Only the orb speaks like this, and it is no worker anybody could start.
+    assert host_event(.Watch, r#""stop""#) is .None
+    assert parse_worker([WORKER_FLAG, "orb"]) is .None
+}
+
 test "gui_job_result_reaches_the_window_unchanged" {
     let done = job_end_line(r#"{"state":"done","outcome":{"done":true,"text":"Done."}}"#)
     assert host_event(.Job, done) == .Some(.Ended { state: "done", text: "Done.", consent: .None })

@@ -488,9 +488,65 @@ def timing(app, ed, pr):
         assert rows[0]["picture"] == [1600, 900], rows[0]["picture"]
 
 
-def orb_window():
-    """The floating orb is an override-redirect window without a title."""
-    return next((w for w in windows() if w["w"] < 200 and w["h"] < 200 and not w["title"]), None)
+def orbs():
+    """A floating orb is an override-redirect window without a title. Its middle is where it was put."""
+    return [(w["x"] + 34, w["y"] + 34) for w in windows() if w["w"] < 200 and w["h"] < 200 and not w["title"]]
+
+
+def orb_process(app):
+    """The orb of the window, not the one of the service."""
+    out = subprocess.run(["pgrep", "-P", str(app.p.pid), "-f", "bloody-stoop-desktop orb"], capture_output=True, text=True)
+    return [int(p) for p in out.stdout.split()]
+
+
+def float_(app, ed, pr):
+    """The orb stays on the desktop as long as the window runs, where the user put it, unless it is switched off."""
+    off = CONFIG / "orb-off"
+    assert orbs() == [(1280 - 88, 800 - 88)], orbs()
+    js("global.get_window_actors().map(a => a.meta_window).find(w => w.get_title() === 'bloody-stoop').minimize();")
+    time.sleep(0.5)
+    picture("minimised")
+    assert app.away() and len(orbs()) == 1
+    click(1192, 712)
+    wait_for(lambda: not app.away() and app.framed()["focus"], 5, "a click on the orb opens the window")
+    drag(1192, 712, 700, 640)
+    time.sleep(0.3)
+    assert orbs() == [(700, 640)], orbs()
+    assert not app.away()
+    app.click(*ORB_SWITCH)
+    wait_for(lambda: not orbs(), 3, "orb gone")
+    assert off.exists() and off.stat().st_size == 0 and not orb_process(app)
+    picture("off")
+    app.click(*ORB_SWITCH)
+    wait_for(lambda: orbs() == [(700, 640)], 3, "orb back at its place")
+    assert not off.exists()
+    time.sleep(0.3)
+    picture("on")
+
+    pr.replies = [lambda _: ed.typing("too late")]
+    pr.release.clear()
+    app.submit("type something")
+    accept_share()
+    wait_for(lambda: pr.requests, 15, "request at the provider")
+    wait_for(lambda: not orb_process(app), 3, "the orb makes room for the one of the service")
+    time.sleep(0.3)
+    picture("task")
+    assert orbs() == [(700, 640)], orbs()
+    click(700 + 41, 640 + 52)
+    wait_for(lambda: app.state() == "idle", 5, "the orb ends the task")
+    wait_for(lambda: orb_process(app), 5, "the orb of the window is back")
+    pr.release.set()
+    time.sleep(1)
+    assert orbs() == [(700, 640)] and ed.text() == ""
+
+    ticks = lambda: sum(map(int, Path(f"/proc/{orb_process(app)[0]}/stat").read_text().split()[13:15]))
+    before = ticks()
+    time.sleep(5)
+    log("waiting orb used", (ticks() - before) * 10, "ms of 5000")
+    assert ticks() - before < 10
+    os.kill(app.p.pid, 9)
+    wait_for(lambda: not orbs(), 3, "no orb without its window")
+    app.p.wait(5)
 
 
 def orb(app, ed, pr):
@@ -503,8 +559,8 @@ def orb(app, ed, pr):
     time.sleep(0.5)
     picture("thinking")
     assert app.away()
-    w = wait_for(orb_window, 5, "orb")
-    click(w["x"] + 34 + 41, w["y"] + 34 + 52)  # its middle, then the stop
+    (x, y), = wait_for(orbs, 5, "orb")
+    click(x + 41, y + 52)
     wait_for(lambda: app.state() == "idle", 5, "the orb ends the task")
     time.sleep(2.5)
     picture("stopped")
@@ -514,6 +570,7 @@ def orb(app, ed, pr):
     assert ed.text() == ""
 
 
+ORB_SWITCH = (213, 323)
 APP_ID = "io.github.kingpinisroot.bloody_stoopd.desktop"
 
 
@@ -606,7 +663,7 @@ log("open")
 picture("open")
 try:
     {"task": task, "deny": deny, "noshare": noshare, "stop": stop, "close": close, "lock": lock,
-     "setup": setup, "keys": keys, "timing": timing, "consent": consent, "look": look, "launcher": launcher, "outdated": outdated, "orb": orb, "wait": wait, "instant": instant}[NAME](window, editor, provider)
+     "setup": setup, "keys": keys, "timing": timing, "consent": consent, "look": look, "launcher": launcher, "outdated": outdated, "orb": orb, "float": float_, "wait": wait, "instant": instant}[NAME](window, editor, provider)
 except BaseException:
     picture("failed")
     raise

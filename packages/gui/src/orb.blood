@@ -107,6 +107,21 @@ pub fn Mood.moves(m: Mood) -> bool {
     }
 }
 
+// The name the floating orb knows this mood by.
+pub fn Mood.id(m: Mood) -> str {
+    match m {
+        .Offline => "offline",
+        .Idle => "idle",
+        .Listening => "listening",
+        .Thinking => "thinking",
+        .Acting => "acting",
+        .Asking => "asking",
+        .Paused => "paused",
+        .Speaking => "speaking",
+        .Locked => "locked",
+    }
+}
+
 pub fn Mood.activity(m: Mood) -> str {
     match m {
         .Listening => "Listening",

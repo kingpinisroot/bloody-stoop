@@ -133,10 +133,14 @@ priv struct OrbFixture {
     moved_window: std.sync.Atomic<u64>,
     moved_handle: std.sync.Atomic<u64>,
     windows: std.sync.Atomic<u64>,
+    place: std.sync.Atomic<u64>,
     interaction: bool = false,
+    saved: bool = false,
 }
 
 priv layer MockOrb(f: OrbFixture): OrbHostIO {
+    fn load_place() -> Option<(i32,i32)> { if f.saved { .Some((500,380)) } else { .None } }
+    fn save_place(x: i32, y: i32) { f.place.store(x.to_u64()*10000+y.to_u64(),.Release) }
     fn clock_monotonic_us() -> u64 { f.time.load(.Acquire)*1000 }
     fn wall_ms() -> u64 { f.time.load(.Acquire) }
     fn fd_set_nonblocking(fd: i32, nonblock: i32) -> i32 { 0 }
@@ -243,7 +247,7 @@ test "r4_orb_processes_stop_and_drag_during_each_marker_and_acknowledges_once" {
             input: "$look\n$line\n", read: std.sync.Atomic.new(0u64), time: std.sync.Atomic.new(0u64),
             events: std.sync.Atomic.new(0u64), stop_at: std.sync.Atomic.new(900u64),
             moved_window: std.sync.Atomic.new(0u64), moved_handle: std.sync.Atomic.new(0u64),
-            windows: std.sync.Atomic.new(0u64),
+            windows: std.sync.Atomic.new(0u64), place: std.sync.Atomic.new(0u64),
         }, if to == "null" { 160 } else { 400 })
     }
 }
@@ -251,7 +255,9 @@ test "r4_orb_processes_stop_and_drag_during_each_marker_and_acknowledges_once" {
 
 priv fn verify_orb_interaction(f: OrbFixture) {
     provide { std.sys.Stdio.Capture, MockOrb(f) } {
-        assert run_orb_subprocess(orb_arg_position(["orb","500","380"])) == 0
+        // Without a place on the command line it starts where it was left.
+        assert run_orb_subprocess(if f.saved { .None } else { orb_arg_position(["orb","500","380"]) }) == 0
+        assert f.place.load(.Acquire) == 420*10000+380
         let events = (std.sys.Stdio.Capture.stdout_text() ?? "").lines()
         assert events.len() == 7
         assert events[0] == "\"hold\""
@@ -265,9 +271,15 @@ priv fn verify_orb_interaction(f: OrbFixture) {
 
 test "r4_orb_hold_release_drag_and_dismiss_follow_oracle_events" {
     let look = r#"{"mood":"listening","still":true,"level":0.5,"text":"caption","answer":{"id":7,"text":"answer"}}"#
-    verify_orb_interaction(OrbFixture {
-        input: "$look\n", interaction: true, read: std.sync.Atomic.new(0u64), time: std.sync.Atomic.new(0u64),
+    for saved in [false,true] { verify_orb_interaction(OrbFixture {
+        input: "$look\n", interaction: true, saved, read: std.sync.Atomic.new(0u64), time: std.sync.Atomic.new(0u64),
         events: std.sync.Atomic.new(0u64), stop_at: std.sync.Atomic.new(0u64),
-        moved_window: std.sync.Atomic.new(0u64), moved_handle: std.sync.Atomic.new(0u64), windows: std.sync.Atomic.new(0u64),
-    })
+        moved_window: std.sync.Atomic.new(0u64), moved_handle: std.sync.Atomic.new(0u64), windows: std.sync.Atomic.new(0u64), place: std.sync.Atomic.new(0u64),
+    }) }
+}
+
+test "the_place_of_the_orb_is_two_numbers_on_a_screen_or_nothing" {
+    assert parse_orb_place("1832 992") == .Some((1832,992))
+    assert parse_orb_place("-1200 40") == .Some((-1200,40))
+    for bad in ["","12","1 2 3","a b","1  2","99999 1"] { assert parse_orb_place(bad) is .None }
 }

@@ -130,10 +130,12 @@ test "provider_save_validation_order_and_messages" {
     }
 }
 
-priv layer ConfigStore.AlwaysFail: ConfigStore {
+pub layer ConfigStore.AlwaysFail: ConfigStore {
     fn load_config() -> StoredConfig fails { ConfigError } { fail .IoFailed }
     fn save_provider(_req: SaveRequest) -> SaveResult fails { ConfigError } { fail .IoFailed }
     fn clear_key(_field: Field) -> ClearResult fails { ConfigError } { fail .IoFailed }
+    fn orb_wanted() -> bool { true }
+    fn want_orb(_on: bool) fails { ConfigError } { fail .IoFailed }
 }
 
 test "saved_key_never_in_state_debug_or_feedback" {

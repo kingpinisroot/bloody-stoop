@@ -26,6 +26,10 @@ priv layer ModelBackend.Script: ModelBackend {
     fn hush(mut b: ModelState) { b.calls.push("hush") }
     fn come_back(mut b: ModelState) { b.calls.push("come back") }
     fn notify(mut b: ModelState, title: str, text: str) { b.calls.push("notify $title/$text") }
+    fn orb(mut b: ModelState, mood: str) -> bool {
+        b.orb = mood.clone()
+        true
+    }
     fn close(mut b: ModelState) { b.calls.push("close") }
     fn voices() -> DiscoverySnapshot {
         let snap = DiscoverySnapshot.empty()
@@ -871,5 +875,89 @@ test "reduced_motion_keeps_the_orb_still" {
         assert !s.orb.is_moving()
         at(mut s, 4u64 * SEC, [.Phase { phase: .Asking }])
         assert !s.orb.is_moving() && s.orb.mood == .Asking
+    }
+}
+
+test "the_orb_is_on_the_desktop_and_makes_room_for_the_one_of_the_service" {
+    provide { bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, ModelBackend.Script, ConfigStore.Fs } {
+        let s = AppState {}
+        at(mut s, SEC, [idle()])
+        assert s.model_state.orb == "idle"
+        send(mut s, .DraftChanged { text: "open calendar" })
+        send(mut s, .Submit)
+        assert s.model_state.orb == "thinking"
+        at(mut s, 2u64 * SEC, [.Phase { phase: .Sharing }])
+        assert s.model_state.orb == "asking"
+        at(mut s, 3u64 * SEC, [busy(), .Orb { shown: true }, .Phase { phase: .Looking }])
+        assert s.model_state.orb == ""
+        at(mut s, 4u64 * SEC, [ended("done", "ok")])
+        assert s.model_state.orb == ""
+        at(mut s, 5u64 * SEC, [idle(), .Orb { shown: false }])
+        assert s.model_state.orb == "idle"
+
+        // Sharing one window has no orb of the service, so this one keeps its stop on the screen.
+        send(mut s, .DraftChanged { text: "once more" })
+        send(mut s, .Submit)
+        at(mut s, 6u64 * SEC, [busy(), .Phase { phase: .Acting }])
+        assert s.model_state.orb == "acting"
+        at(mut s, 7u64 * SEC, [.OrbStop])
+        assert called(s, "cancel") == 1u64
+        assert !s.run_active && s.cancelling
+    }
+}
+
+test "a_click_on_the_orb_opens_the_window_but_never_during_a_task" {
+    provide { bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, ModelBackend.Script, ConfigStore.Fs } {
+        let s = AppState {}
+        at(mut s, SEC, [idle(), .OrbTap])
+        assert called(s, "come back") == 1u64
+        // Nothing to stop: nothing happens.
+        at(mut s, SEC, [.OrbStop])
+        assert called(s, "cancel") == 0u64
+
+        send(mut s, .DraftChanged { text: "open calendar" })
+        send(mut s, .Submit)
+        at(mut s, 2u64 * SEC, [.Phase { phase: .Acting }, .OrbTap])
+        assert called(s, "come back") == 1u64
+        at(mut s, 3u64 * SEC, [ended("done", "ok")])
+        at(mut s, 60u64 * SEC, [busy(), .OrbTap])
+        assert s.foreign_run && called(s, "come back") == 1u64
+
+        at(mut s, 61u64 * SEC, [idle()])
+        s.speaking = true
+        at(mut s, 62u64 * SEC, [.OrbTap])
+        assert called(s, "hush") == 1u64 && called(s, "come back") == 1u64
+        at(mut s, 63u64 * SEC, [dead(.Some(1u64)), .OrbTap])
+        assert s.model_state.orb == "locked" && called(s, "come back") == 2u64
+    }
+}
+
+test "the_orb_switch_is_on_at_first_and_remembered" {
+    provide { bloody_stoop.HardGuard.Strict, std.sys.SystemFs, std.sys.Env.Test, std.os.Libc, ModelBackend.Script, ConfigStore.Fs } {
+        let root = mk_temp_root("orb-switch")?
+        defer { let _ = rm_temp_root(root) }
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", root)
+        let s = AppState.boot()
+        assert s.show_orb
+        at(mut s, SEC, [idle()])
+        send(mut s, .ShowOrb { on: false })
+        assert s.model_state.orb == "" && s.ticker.is_empty()
+        send(mut s, .ShowOrb { on: false })
+        assert !AppState.boot().show_orb
+        send(mut s, .ShowOrb { on: true })
+        assert s.model_state.orb == "idle"
+        assert AppState.boot().show_orb
+
+        // An orb that went away is off until the user turns it on, but only for this time.
+        at(mut s, 2u64 * SEC, [.OrbLost])
+        assert !s.show_orb && s.model_state.orb == ""
+        assert last_line(s).contains("could not stay")
+        assert AppState.boot().show_orb
+    }
+    provide { bloody_stoop.HardGuard.Strict, ModelBackend.Script, ConfigStore.AlwaysFail } {
+        let s = AppState {}
+        send(mut s, .ShowOrb { on: false })
+        assert !s.show_orb
+        assert last_line(s).contains("Could not remember")
     }
 }

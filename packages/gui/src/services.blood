@@ -47,6 +47,10 @@ pub enum HostEvent {
     Service { state: ServiceState, killed_by: str, generation: Option<u64> },
     // Whether the floating orb with its stop is on the screen.
     Orb { shown: bool },
+    // The orb of this window: a click on it, its stop, and that it is no longer there.
+    OrbTap,
+    OrbStop,
+    OrbLost,
     // GNOME asks for reduced motion.
     Motion { calm: bool },
     // The window was put away so that it covers nothing during the task.
@@ -66,6 +70,8 @@ pub enum HostEvent {
 pub struct ModelState {
     pub workers: Vec<u64> = [],
     pub watch_pause: u64 = 0u64,
+    // What the floating orb of this window shows; empty without one.
+    pub orb: str = "",
     // Scripted layers in tests answer from `feed` and note their calls.
     pub feed: Vec<HostEvent> = [],
     pub calls: Vec<str> = [],
@@ -93,6 +99,8 @@ pub service ModelBackend default ModelBackend.Stub {
     // Shows a window that stepped aside again. It gets the keyboard too.
     fn come_back(mut b: ModelState);
     fn notify(mut b: ModelState, title: str, text: str);
+    // Shows the floating orb in this mood, or takes it away. False if it cannot be shown.
+    fn orb(mut b: ModelState, mood: str) -> bool;
     fn close(mut b: ModelState);
     fn voices() -> DiscoverySnapshot;
     fn recipients() -> Vec<Recipient>;
@@ -110,6 +118,10 @@ pub layer ModelBackend.Stub: ModelBackend {
     fn hush(mut _b: ModelState) {}
     fn come_back(mut _b: ModelState) {}
     fn notify(mut _b: ModelState, _title: str, _text: str) {}
+    fn orb(mut b: ModelState, mood: str) -> bool {
+        b.orb = mood.clone()
+        true
+    }
     fn close(mut _b: ModelState) {}
     fn voices() -> DiscoverySnapshot { DiscoverySnapshot.empty() }
     fn recipients() -> Vec<Recipient> { [] }
@@ -160,6 +172,8 @@ pub service ConfigStore default ConfigStore.Fs {
     fn load_config() -> StoredConfig fails { ConfigError };
     fn save_provider(req: SaveRequest) -> SaveResult fails { ConfigError };
     fn clear_key(field: Field) -> ClearResult fails { ConfigError };
+    fn orb_wanted() -> bool;
+    fn want_orb(on: bool) fails { ConfigError };
 }
 
 priv const PROVIDER_ENV_KEY: str = "BLOODY_STOOP_PROVIDER"
@@ -701,6 +715,24 @@ priv fn write_env_atomic(dir: str, entries: [(str, str)]) needs { std.sys.Fs, st
     }
 }
 
+// An empty file next to the keys means "no orb". Keeps this choice out of the file with the secrets.
+priv const ORB_OFF_FILE: str = "orb-off"
+
+priv fn orb_is_off(dfd: std.os.DirFd) -> bool needs { std.os.Libc } {
+    (try dfd.fstatat_bytes(str_to_bytes(ORB_OFF_FILE).view_of(), std.os.AT_SYMLINK_NOFOLLOW)) is .Ok(_)
+}
+
+priv fn mark_orb_off(dfd: std.os.DirFd) -> bool needs { std.os.Libc } {
+    let flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.o_nofollow() | std.os.O_CLOEXEC
+    match move try dfd.open_at_bytes(str_to_bytes(ORB_OFF_FILE).view_of(), flags, MODE_FILE_0600) {
+        .Ok(fd) => {
+            std.os.close_quiet(move fd)
+            true
+        },
+        .Err(std.os.Errno { code }) => code == std.os.EEXIST,
+    }
+}
+
 priv fn sanitize_env_value(raw: str) -> str {
     raw.trim().replace("\n", "").replace("\r", "")
 }
@@ -771,5 +803,23 @@ pub layer ConfigStore.Fs: ConfigStore needs { std.sys.Fs, std.sys.Env, std.os.Li
             "Key removed."
         }
         ClearResult { config: move cfg, feedback: move msg }
+    }
+
+    fn orb_wanted() -> bool {
+        let .Ok(dir) = try config_dir() else { return true }
+        let found = open_anchored_config_dir_ro(dir) catch { _ => return true }
+        let .Some(dfd) = move found else { return true }
+        let off = orb_is_off(dfd)
+        dfd.close_quiet()
+        !off
+    }
+
+    fn want_orb(on: bool) fails { ConfigError } {
+        let dir = config_dir()?
+        let dfd = ensure_anchored_config_dir(dir)?
+        if on { let _ = unlink_quiet_at(dfd, str_to_bytes(ORB_OFF_FILE).view_of()) } else { let _ = mark_orb_off(dfd) }
+        let done = orb_is_off(dfd) != on
+        dfd.close_quiet()
+        if !done { fail .IoFailed }
     }
 }

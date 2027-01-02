@@ -26,11 +26,13 @@ priv fn worker_args(kind: WorkerKind) -> Vec<str> {
         .Speak => [WORKER_FLAG, "speak"],
         .Hush => [WORKER_FLAG, "hush"],
         .Notify => [WORKER_FLAG, "notify"],
+        .Orb => ["orb"],
     }
 }
 
 priv fn spawn_worker(mut b: bloody_stoop_gui.ModelState, kind: WorkerKind, request: str) -> bool needs { std.sys.Process } {
-    let .Ok(program) = try std.sys.Process.self_path() else { return false }
+    let found = if kind == .Orb { desktop_program() } else { (try std.sys.Process.self_path()).ok() }
+    let .Some(program) = found else { return false }
     let cmd = std.sys.command(program)
     cmd.args = worker_args(kind)
     cmd.cwd = "/"
@@ -49,7 +51,8 @@ priv fn spawn_worker(mut b: bloody_stoop_gui.ModelState, kind: WorkerKind, reque
             return false
         }
     }
-    child.close_stdin()
+    // The orb takes a new line for every look and ends with this pipe, however the window ends.
+    if kind != .Orb { child.close_stdin() }
     let w = GuiWorker { child: move child, kind, buf: std.bytes.Bytes.new(), done: false }
     match move std.hot.try_box_new(move w) {
         .Ok(h) => {
@@ -90,6 +93,27 @@ priv fn stop_workers(mut b: bloody_stoop_gui.ModelState, kind: WorkerKind) -> bo
     found
 }
 
+// One more line for a worker that keeps its input; false if there is none that takes it.
+priv fn tell_worker(mut b: bloody_stoop_gui.ModelState, kind: WorkerKind, line: str) -> bool needs { std.sys.Process } {
+    let kept: Vec<u64> = []
+    let told = false
+    for h in b.workers {
+        let taken: Option<GuiWorker> = std.hot.try_box_into_inner<GuiWorker>(h)
+        match move taken {
+            .Some(w) => {
+                if w.kind != kind { keep_worker(mut kept, move w) }
+                else if (try w.child.write_all(std.bytes.of_str("$line\n").view_of())) is .Ok(_) {
+                    told = true
+                    keep_worker(mut kept, move w)
+                } else { end_worker(move w) }
+            },
+            .None => {},
+        }
+    }
+    b.workers = move kept
+    told
+}
+
 priv fn keep_worker(mut into: Vec<u64>, move w: GuiWorker) needs { std.sys.Process } {
     match move std.hot.try_box_new(move w) {
         .Ok(h) => into.push(h),
@@ -124,6 +148,7 @@ priv fn service_named(state: str) -> bloody_stoop_gui.ServiceState {
 pub fn host_event(kind: WorkerKind, line: str) -> Option<bloody_stoop_gui.HostEvent> {
     let .Ok(doc) = try std.json.Doc.parse(line) else { return .None }
     let root = doc.root()
+    if kind == .Orb { return orb_event(root) }
     if !root.is_object() { return .None }
     let ev = text_field(root, "ev")
     match kind {
@@ -155,6 +180,14 @@ pub fn host_event(kind: WorkerKind, line: str) -> Option<bloody_stoop_gui.HostEv
     }
 }
 
+priv fn orb_event(root: std.json.DocNode) -> Option<bloody_stoop_gui.HostEvent> {
+    match root.as_str() ?? "" {
+        "tap" | "release" => .Some(.OrbTap),
+        "stop" => .Some(.OrbStop),
+        _ => if root.is_object() && root.get("gone") is .Some(_) { .Some(.OrbLost) } else { .None },
+    }
+}
+
 priv fn result_event(kind: WorkerKind, ok: bool, text: str) -> Option<bloody_stoop_gui.HostEvent> {
     match kind {
         .Kill => .Some(.KillDone { confirmed: ok }),
@@ -162,13 +195,13 @@ priv fn result_event(kind: WorkerKind, ok: bool, text: str) -> Option<bloody_sto
         .Unlock(_) => .Some(.UnlockDone { confirmed: ok }),
         .Speak => .Some(.SpeechDone { problem: text.clone() }),
         .Notify => .Some(.NotifyDone { shown: ok }),
-        .Watch | .Job | .Hush => .None,
+        .Watch | .Job | .Hush | .Orb => .None,
     }
 }
 
 priv fn is_final(ev: bloody_stoop_gui.HostEvent) -> bool {
     match ev {
-        .Service { .. } | .Orb { .. } | .Motion { .. } | .Aside | .Phase { .. } | .Step { .. } | .Said { .. } => false,
+        .Service { .. } | .Orb { .. } | .Motion { .. } | .Aside | .Phase { .. } | .Step { .. } | .Said { .. } | .OrbTap | .OrbStop => false,
         _ => true,
     }
 }
@@ -183,6 +216,7 @@ pub fn lost_event(kind: WorkerKind) -> Option<bloody_stoop_gui.HostEvent> {
             consent: .None,
         }),
         .Speak => .Some(.SpeechDone { problem: "The speech output ended unexpectedly." }),
+        .Orb => .Some(.OrbLost),
         _ => result_event(kind, false, ""),
     }
 }
@@ -330,6 +364,16 @@ pub layer GuiHostLive: bloody_stoop_gui.ModelBackend
             match move taken { .Some(w) => finish_worker(move w), .None => {} }
         }
         b.workers = []
+    }
+
+    fn orb(mut b: bloody_stoop_gui.ModelState, mood: str) -> bool {
+        b.orb = mood.clone()
+        if mood.is_empty() {
+            let _ = stop_workers(mut b, .Orb)
+            return true
+        }
+        let look = "{\"mood\":${escape_json(mood)}}"
+        tell_worker(mut b, .Orb, look) || spawn_worker(mut b, .Orb, look)
     }
 
     fn voices() -> bloody_stoop_gui.DiscoverySnapshot { live_voices() }

@@ -113,6 +113,7 @@ pub enum Msg {
     Turbo { on: bool },
     WindowOnly { on: bool },
     Speak { on: bool },
+    ShowOrb { on: bool },
     DraftChanged { text: str },
     Submit,
     Consent { allow: bool },
@@ -143,6 +144,10 @@ pub struct AppState {
     turbo: bool = false,
     window_only: bool = false,
     speak_results: bool = false,
+    // The orb on the desktop, there as long as this window runs.
+    show_orb: bool = true,
+    // The service shows its own orb, with the stop that ends the session.
+    session_orb: bool = false,
     // The task this window started, from Submit until its worker ended.
     run_active: bool = false,
     phase: Phase = .Starting,
@@ -208,6 +213,7 @@ pub fn AppState.boot() -> AppState needs { ModelBackend, ConfigStore, std.sys.En
     s.discovery = ModelBackend.voices()
     if !s.discovery.has_piper { s.voice_engine = .System }
     s.recipients = ModelBackend.recipients()
+    s.show_orb = ConfigStore.orb_wanted()
     let cfg = ConfigStore.load_config() catch {
         ConfigError.MissingHome | ConfigError.InvalidPath | ConfigError.InsecurePath | ConfigError.MalformedConfig | ConfigError.IoFailed => StoredConfig {},
     }
@@ -354,6 +360,45 @@ priv fn sync_orb(mut s: AppState, mut cmds: ui.Cmds<Msg>) {
         }
     } else {
         s.orb_tick_scheduled = false
+    }
+}
+
+// One orb at a time: during a session that is the one of the service, whatever the switch says.
+priv fn sync_desktop_orb(mut s: AppState) needs { ModelBackend } {
+    let want = if s.show_orb && !s.session_orb { s.mood().id() } else { "" }
+    if want == s.model_state.orb { return }
+    if !ModelBackend.orb(mut s.model_state, want) { orb_lost(mut s) }
+}
+
+priv fn orb_lost(mut s: AppState) {
+    s.model_state.orb = ""
+    if !s.show_orb { return }
+    s.show_orb = false
+    s.push_line(.Failure, "The orb could not stay on the desktop. Turn it on again with its switch")
+}
+
+// A click on the orb. With a task running nothing opens: a window that pops up
+// would take the input meant for another app. The orb has its stop for that.
+priv fn on_orb_tap(mut s: AppState) needs { ModelBackend } {
+    if s.speaking { silence(mut s) }
+    else if !s.run_active && !s.foreign_run {
+        ModelBackend.come_back(mut s.model_state)
+        s.aside = false
+    }
+}
+
+priv fn cancel_now(mut s: AppState) needs { ModelBackend } {
+    silence(mut s)
+    if s.is_down() { return }
+    if s.consent_ask is .Some(_) {
+        s.consent_ask = .None
+        s.push_line(.Stopped, "Not started")
+    } else if (s.run_active || s.foreign_run) && !s.cancelling {
+        ModelBackend.cancel(mut s.model_state)
+        if s.run_active { show_result(mut s, .Cancelled, "You ended the task.") } else { s.result = .None }
+        end_run(mut s)
+        s.foreign_run = false
+        s.cancelling = true
     }
 }
 
@@ -565,7 +610,13 @@ priv fn on_host_event(mut s: AppState, move ev: HostEvent) needs { ModelBackend 
                 if result == "Done." { s.push_line(.Step, label) } else { s.push_line(.Failure, "$label: $result") }
             }
         },
-        .Orb { shown } => if shown { s.orb_gone_ns = 0u64 } else if s.orb_gone_ns == 0u64 { s.orb_gone_ns = s.now_ns },
+        .Orb { shown } => {
+            s.session_orb = shown
+            if shown { s.orb_gone_ns = 0u64 } else if s.orb_gone_ns == 0u64 { s.orb_gone_ns = s.now_ns }
+        },
+        .OrbTap => on_orb_tap(mut s),
+        .OrbStop => cancel_now(mut s),
+        .OrbLost => orb_lost(mut s),
         .Motion { calm } => s.orb.set_calm(calm),
         .Aside => {
             s.aside = true
@@ -624,6 +675,7 @@ pub fn on(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>)
 {
     apply(mut s, move msg, mut cmds)
     sync_orb(mut s, mut cmds)
+    sync_desktop_orb(mut s)
 }
 
 priv fn apply(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>)
@@ -679,26 +731,17 @@ priv fn apply(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>)
                 lift_lock(mut s)
             }
         },
-        .Cancel => {
-            silence(mut s)
-            if s.is_down() { return }
-            if s.consent_ask is .Some(_) {
-                s.consent_ask = .None
-                s.push_line(.Stopped, "Not started")
-            } else if (s.run_active || s.foreign_run) && !s.cancelling {
-                ModelBackend.cancel(mut s.model_state)
-                if s.run_active { show_result(mut s, .Cancelled, "You ended the task.") } else { s.result = .None }
-                end_run(mut s)
-                s.foreign_run = false
-                s.cancelling = true
-            }
-        },
+        .Cancel => cancel_now(mut s),
         .Access { mode } => if !s.is_locked() { s.access = mode },
         .Turbo { on } => if !s.is_locked() { s.turbo = on },
         .WindowOnly { on } => if !s.is_locked() { s.window_only = on },
         .Speak { on } => {
             s.speak_results = on && s.can_speak()
             if !on { silence(mut s) }
+        },
+        .ShowOrb { on } => {
+            s.show_orb = on
+            if (try ConfigStore.want_orb(on)) is .Err(_) { s.push_line(.Failure, "Could not remember this for the next start") }
         },
         .DraftChanged { text } => if !s.is_locked() { s.draft = move text },
         .Submit => {
