@@ -132,7 +132,10 @@ int32_t bsa_window_away(int32_t pid, int32_t away) {
                                     .type = atom(c, away ? "WM_CHANGE_STATE" : "_NET_ACTIVE_WINDOW"),
                                     .data.data32 = {away ? ICONIC : FROM_USER}};
     xcb_send_event(c, 0, root, XCB_EVENT_MASK_SUBSTRUCTURE_REDIRECT | XCB_EVENT_MASK_SUBSTRUCTURE_NOTIFY, (char *)&e);
-    done = xcb_flush(c) > 0;
+    // The answer says that the server has the request. Hanging up right after sending can lose it.
+    xcb_get_input_focus_reply_t *got = xcb_get_input_focus_reply(c, xcb_get_input_focus(c), NULL);
+    done = got != NULL;
+    free(got);
     for (int i = 0; away && done && i < 20; i++) {
         struct timespec wait = {.tv_nsec = 25000000};
         nanosleep(&wait, NULL);
