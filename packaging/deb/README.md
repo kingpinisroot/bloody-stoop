@@ -6,7 +6,7 @@ Rechner zugeschnitten und kein allgemeines Release.
 ## Installieren
 
 ```sh
-sudo apt install ./target/bloody-stoop_0.2.0~blood+local.20270101.1_amd64.deb
+sudo apt install ./target/bloody-stoop_0.2.0~blood+local.20270102.1_amd64.deb
 ```
 
 Das aktualisiert auch eine vorhandene Version 0.1.0. Läuft deren Dienst noch,
