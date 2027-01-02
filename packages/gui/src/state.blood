@@ -61,6 +61,8 @@ pub fn TickerRole.color(r: TickerRole) -> ui.Color {
 }
 
 pub struct TickerLine {
+    // Grows with every line, so a selection keeps its place when old lines go.
+    id: u64,
     role: TickerRole,
     text: str,
 }
@@ -130,6 +132,13 @@ pub enum Msg {
     ChooseVoice { ix: u64 },
     Preview { sample: Option<Sample> },
     DismissResult,
+    Pick { from: Spot, to: Spot },
+    PickTo { to: Spot },
+    PickDone,
+    CopyPicked,
+    Copied { ok: bool },
+    PasteDraft,
+    Pasted,
     Focused { on: bool },
     Quit,
 }
@@ -184,6 +193,13 @@ pub struct AppState {
     previous_outcome: str = "",
     previous_at_ns: u64 = 0u64,
     ticker: Vec<TickerLine> = [],
+    ticker_lines: u64 = 0u64,
+    // The selection in the history, from where the button went down to where the pointer is.
+    pick: Option<(Spot, Spot)> = .None,
+    picking: bool = false,
+    copy_note: str = "",
+    // For the main loop, which has the window and with it the clipboard.
+    clip: Option<ClipRequest> = .None,
     orb: OrbState = OrbState.new(.Offline),
     orb_tick_gen: u64 = 0u64,
     orb_tick_scheduled: bool = false,
@@ -316,6 +332,7 @@ pub fn AppState.hint(s: AppState) -> str {
     if s.consent_ask is .Some(_) { return "Your answer is needed below" }
     if s.speaking { return "Press Esc for silence" }
     if s.foreign_run { return "A task from a terminal or another app is running" }
+    if s.picked() is .Some(_) { return if s.copy_note.is_empty() { "Ctrl+C or a right click copies this" } else { s.copy_note.clone() } }
     match s.service {
         .Starting => "Starting the desktop service",
         .Offline => "The desktop service does not start. See the README",
@@ -335,7 +352,8 @@ pub fn AppState.push_line(mut s: AppState, role: TickerRole, text: str) {
     let words = text.split_whitespace()
     if words.is_empty() { return }
     let norm = std.text.join(words, " ")
-    s.ticker.push(TickerLine { role: role, text: move norm })
+    s.ticker_lines += 1u64
+    s.ticker.push(TickerLine { id: s.ticker_lines, role: role, text: move norm })
     while s.ticker.len() > TICKER_CAP {
         let _ = s.ticker.remove(0u64) catch { std.NotFound { .. } => return }
     }
@@ -753,6 +771,7 @@ priv fn apply(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>)
             }
             s.consent_ask = .None
             s.task = move task
+            s.pick = .None
             if s.is_ready() {
                 s.push_line(.Task, s.task.clone())
                 s.draft = ""
@@ -891,6 +910,22 @@ priv fn apply(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>)
             }
         },
         .DismissResult => s.result = .None,
+        .Pick { from, to } => {
+            s.pick = .Some((from, to))
+            s.picking = true
+            s.copy_note = ""
+        },
+        .PickTo { to } => if s.pick is .Some((from, _)) { s.pick = .Some((from, to)) },
+        .PickDone => {
+            // The keys belong to the task field again; without a selection of its own it leaves Ctrl+C to this one.
+            s.picking = false
+            cmds.focus(task_field())
+        },
+        .CopyPicked => if s.picked() is .Some(_) { s.clip = .Some(.Copy { text: s.picked_text() }) },
+        .Copied { ok } => s.copy_note = if ok { "Copied" } else { "Could not copy. Try again" },
+        .PasteDraft => if !s.is_locked() { s.clip = .Some(.Paste) },
+        // Only now: taking the focus again would move the caret away from where the text belongs.
+        .Pasted => cmds.focus(task_field()),
         .Focused { on } => {
             s.focused = on
             if on { s.aside = false }

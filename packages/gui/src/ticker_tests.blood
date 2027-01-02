@@ -1,0 +1,145 @@
+namespace bloody_stoop_gui
+
+// Every character is ten points wide here, apart from the umlaut.
+priv fn even(text: str) -> Advances {
+    let w = Advances { of: Map.new() }
+    let at: u64 = 0u64
+    while at < text.len() {
+        let next = text.next_grapheme(at)
+        w.of.insert_str_view(text[at..next], if text[at..next] == "ö" { 20.0 } else { 10.0 })
+        at = next
+    }
+    w
+}
+
+priv fn broken(text: str, room: f32) -> Vec<str> {
+    let out: Vec<str> = []
+    for (a, b) in wrap_rows(text, even(text), room) { out.push(text[a..b].clone()) }
+    out
+}
+
+test "history_lines_break_after_spaces_and_lose_nothing" {
+    assert broken("one two three", 80.0) == ["one two ", "three"]
+    assert broken("one two", 70.0) == ["one two"]
+    // The space at the end of a row needs no room.
+    assert broken("one two", 30.0) == ["one ", "two"]
+    assert broken("a verylongword b", 50.0) == ["a ", "veryl", "ongwo", "rd b"]
+    assert broken("öö öö", 40.0) == ["öö ", "öö"]
+    assert broken("", 40.0) == [""]
+    assert broken("👩‍🚀👩‍🚀", 1.0) == ["👩‍🚀", "👩‍🚀"]
+}
+
+priv fn history() -> AppState {
+    let s = AppState {}
+    s.push_line(.Task, "schöne neue Welt")
+    s.push_line(.Step, "Click")
+    s.push_line(.Answer, "It is open.")
+    s
+}
+
+priv fn spot(line: u64, at: u64) -> Spot { Spot { line, at } }
+
+priv fn find(s: AppState, laid: [Laid], w: Advances, x: f32, y: f32) -> Spot { spot_at(s, laid, w, ROLE_W + ROLE_GAP + x, y) }
+
+test "the_pointer_finds_the_nearest_place_in_the_history" {
+    let s = history()
+    let w = even("schöne neue WeltClickIt is open.")
+    let laid = lay_out(s, w, 90.0)
+    // The umlaut is two bytes and twenty points.
+    assert laid[0].rows.view_of() == [(0u64, 8u64), (8u64, 17u64)]
+    assert find(s, laid.view_of(), w, 0.0, 5.0) == spot(1u64, 0u64)
+    assert find(s, laid.view_of(), w, -500.0, -500.0) == spot(1u64, 0u64)
+    assert find(s, laid.view_of(), w, 39.0, 5.0) == spot(1u64, 3u64)
+    assert find(s, laid.view_of(), w, 41.0, 5.0) == spot(1u64, 5u64)
+    assert find(s, laid.view_of(), w, 4.0, 20.0) == spot(1u64, 8u64)
+    assert find(s, laid.view_of(), w, 900.0, 20.0) == spot(1u64, 17u64)
+    assert find(s, laid.view_of(), w, 11.0, 2.0 * LINE_PT + LINE_GAP + 1.0) == spot(2u64, 1u64)
+    assert find(s, laid.view_of(), w, 900.0, 900.0) == spot(3u64, 11u64)
+}
+
+test "a_selection_copies_what_is_marked_with_the_names_across_lines" {
+    let s = history()
+    assert s.picked_text() == ""
+    s.pick = .Some((spot(1u64, 8u64), spot(1u64, 12u64)))
+    assert s.picked_text() == "neue"
+    s.pick = .Some((spot(3u64, 2u64), spot(1u64, 8u64)))
+    assert s.picked_text() == "You: neue Welt\nDone: Click\nbloody-stoop: It"
+    s.pick = .Some((spot(2u64, 2u64), spot(2u64, 2u64)))
+    assert s.picked() is .None && s.picked_text() == ""
+
+    // Old lines leave at the top, the rest of the selection stays where it was.
+    s.pick = .Some((spot(2u64, 1u64), spot(3u64, 2u64)))
+    for i in 0u64..TICKER_CAP - 1u64 { s.push_line(.Step, "step $i") }
+    assert s.picked_text() == "bloody-stoop: It"
+    s.push_line(.Step, "one more")
+    assert s.picked_text() == ""
+}
+
+priv fn taken(at: u64, clicks: u32) -> str {
+    let s = history()
+    if pick_from(s, spot(1u64, at), clicks) is .Pick { from, to } { s.pick = .Some((from, to)) }
+    s.picked_text()
+}
+
+test "two_clicks_take_the_word_and_three_the_line" {
+    assert taken(10u64, 1u32) == ""
+    assert taken(10u64, 2u32) == "neue"
+    assert taken(3u64, 2u32) == "schöne"
+    assert taken(3u64, 3u32) == "schöne neue Welt"
+}
+
+test "the_history_is_drawn_whole_and_read_as_one_line" {
+    provide { bloody_stoop.HardGuard.Strict, ModelBackend.Stub, ConfigStore.AlwaysFail } {
+        let long = "word ".repeat(60)
+        let s = history()
+        s.push_line(.Answer, long)
+        s.pick = .Some((spot(1u64, 0u64), spot(4u64, 100u64)))
+        let w = ui.Scene.open<Msg>(1024u64, 400.0, 700.0)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        let shown = std.text.from_utf8_lossy(w.slab.v.decl.bytes.view_of())
+        assert shown.contains("schöne") && shown.contains(long.trim())
+
+        let cmds = ui.Cmds.new<Msg>()
+        assert s.hint().contains("copies this")
+        on(mut s, .CopyPicked, mut cmds)
+        match std.mem.take(mut s.clip) { .Some(.Copy { text }) => assert text.starts_with("You: schöne"), _ => assert false }
+        on(mut s, .Copied { ok: true }, mut cmds)
+        assert s.hint() == "Copied"
+        on(mut s, .Pick { from: spot(1u64, 0u64), to: spot(1u64, 2u64) }, mut cmds)
+        on(mut s, .Copied { ok: false }, mut cmds)
+        assert s.hint().contains("Could not copy")
+
+        on(mut s, .PasteDraft, mut cmds)
+        assert s.clip == .Some(.Paste)
+        s.clip = .None
+        s.foreign_run = true
+        on(mut s, .PasteDraft, mut cmds)
+        assert s.clip is .None
+    }
+}
+
+priv fn pasted(mut s: AppState, mut w: ui.Scene<Msg>, text: str) -> str {
+    let sent = paste_into(mut w, mut s, text)
+    assert sent.len() == 1u64
+    if sent[0] is .DraftChanged { text } { text.clone() } else { "" }
+}
+
+test "a_right_click_pastes_like_ctrl_v_and_also_without_the_focus" {
+    let s = AppState { draft: "open" }
+    let w = ui.Scene.open<Msg>(1024u64, 400.0, 700.0)
+    let sh = ui.Window.headless(.Dark)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert pasted(mut s, mut w, " the\ncalendar") == "open the calendar"
+
+    provide { bloody_stoop.HardGuard.Strict, ModelBackend.Stub, ConfigStore.AlwaysFail } {
+        w.input_with(mut s, .Focus(task_field()), draw, { mut s, move msg, move cmds =>
+            on(mut s, move msg, mut cmds)
+            cmds
+        })
+    }
+    assert w.eph.focus == task_field()
+    let _ = w.eph.caret_to(task_field(), 0u32)
+    assert pasted(mut s, mut w, "please ") == "please open"
+    assert s.draft == "please open"
+}

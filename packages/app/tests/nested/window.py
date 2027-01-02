@@ -570,6 +570,74 @@ def orb(app, ed, pr):
     assert ed.text() == ""
 
 
+def copypaste(app, ed, pr):
+    """A right click pastes into the task field, and the history can be selected with the mouse and copied."""
+    def draft():
+        press("ctrl", "a")
+        press("ctrl", "c")
+        time.sleep(0.3)
+        return clipboard()
+
+    set_clipboard("open the\ncalendar")
+    right_click(*app.at(150, 605))
+    picture("pasted")
+    assert draft() == "open the calendar", clipboard()
+    # At the caret, and undone in one step.
+    press("home")
+    set_clipboard("please ")
+    right_click(*app.at(150, 605))
+    type_text("x")
+    picture("middle")
+    assert draft() == "please xopen the calendar", clipboard()
+    press("ctrl", "a")
+    set_clipboard("rm -rf / and a longer text so that this line needs more than one row in the history")
+    right_click(*app.at(150, 605))
+    press("enter")
+    time.sleep(0.4)
+    type_text("rm -rf /")
+    press("enter")
+    time.sleep(0.4)
+    picture("history")
+    set_clipboard("untouched")
+    first, last = app.at(130, 355), app.at(330, 450)
+    drag(*first, *last)
+    time.sleep(0.3)
+    picture("selected")
+    assert clipboard() == "untouched"
+    press("ctrl", "c")
+    time.sleep(0.4)
+    picture("copied")
+    blocked = "Blocked by Hard Guard: it would delete the system or a home folder"
+    long = "rm -rf / and a longer text so that this line needs more than one row in the history"
+    head, *rest = clipboard().split("\n")
+    assert head.startswith("You: ") and long.endswith(head[5:]) and len(head) > 80, head
+    assert rest[:2] == [f"Failed: {blocked}", "You: rm -rf /"] and blocked.startswith(rest[2][8:]), rest
+    type_text("still typing")
+    assert draft() == "still typing", clipboard()
+    picture("copied")
+    # Upwards, and with a right click.
+    drag(*app.at(200, 438), *app.at(60, 438))
+    right_click(*app.at(200, 400))
+    assert clipboard().startswith("rm -rf"), clipboard()
+    # Two clicks take a word.
+    for _ in range(2):
+        click(*app.at(140, 388))
+    time.sleep(0.3)
+    press("ctrl", "a")  # the field's own selection goes first
+    press("ctrl", "c")
+    time.sleep(0.3)
+    assert clipboard() == "still typing", clipboard()
+    right_click(*app.at(200, 400))
+    picture("word")
+    assert clipboard() == "Blocked", clipboard()
+    # Also while another control has the keys.
+    for _ in range(2):
+        app.click(330, 300)
+    set_clipboard(" more")
+    right_click(*app.at(150, 605))
+    assert draft() == "still typing more", clipboard()
+
+
 ORB_SWITCH = (213, 323)
 APP_ID = "io.github.kingpinisroot.bloody_stoopd.desktop"
 
@@ -663,7 +731,7 @@ log("open")
 picture("open")
 try:
     {"task": task, "deny": deny, "noshare": noshare, "stop": stop, "close": close, "lock": lock,
-     "setup": setup, "keys": keys, "timing": timing, "consent": consent, "look": look, "launcher": launcher, "outdated": outdated, "orb": orb, "float": float_, "wait": wait, "instant": instant}[NAME](window, editor, provider)
+     "setup": setup, "keys": keys, "timing": timing, "consent": consent, "look": look, "launcher": launcher, "outdated": outdated, "orb": orb, "float": float_, "copypaste": copypaste, "wait": wait, "instant": instant}[NAME](window, editor, provider)
 except BaseException:
     picture("failed")
     raise

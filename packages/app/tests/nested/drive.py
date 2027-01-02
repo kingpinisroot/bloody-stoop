@@ -9,7 +9,7 @@ from gi.repository import Gio, GLib
 
 ROOT = Path(os.environ["NESTED_ROOT"])
 
-KEYS = {"enter": 0xFF0D, "escape": 0xFF1B, "space": 0x20, "tab": 0xFF09, "ctrl": 0xFFE3, "shift": 0xFFE1}
+KEYS = {"enter": 0xFF0D, "escape": 0xFF1B, "space": 0x20, "tab": 0xFF09, "ctrl": 0xFFE3, "shift": 0xFFE1, "home": 0xFF50}
 
 
 # One lasting connection. A short-lived `gdbus` per call leaves the bus right after each
@@ -58,6 +58,25 @@ def click(x, y):
 def button(down, number=1):
     js(SETUP + f"global._drv.p.notify_button(now(), {number}, C.ButtonState.{'PRESSED' if down else 'RELEASED'});")
     time.sleep(0.05)
+
+
+def right_click(x, y):
+    move(x, y)
+    button(True, 3)
+    button(False, 3)
+    time.sleep(0.4)
+
+
+def set_clipboard(text):
+    js(f"const S = imports.gi.St; S.Clipboard.get_default().set_text(S.ClipboardType.CLIPBOARD, {json.dumps(text)});")
+    time.sleep(0.2)
+
+
+def clipboard():
+    js("const S = imports.gi.St; global._clip = null;"
+       "S.Clipboard.get_default().get_text(S.ClipboardType.CLIPBOARD, (c, t) => { global._clip = t ?? ''; });")
+    wait_for(lambda: js("return global._clip !== null;"), 5, "clipboard")
+    return js("return global._clip;")
 
 
 def drag(x, y, to_x, to_y):

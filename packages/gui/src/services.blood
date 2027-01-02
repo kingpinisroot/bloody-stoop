@@ -807,7 +807,9 @@ pub layer ConfigStore.Fs: ConfigStore needs { std.sys.Fs, std.sys.Env, std.os.Li
 
     fn orb_wanted() -> bool {
         let .Ok(dir) = try config_dir() else { return true }
-        let found = open_anchored_config_dir_ro(dir) catch { _ => return true }
+        let found = open_anchored_config_dir_ro(dir) catch {
+            ConfigError.MissingHome | ConfigError.InvalidPath | ConfigError.InsecurePath | ConfigError.MalformedConfig | ConfigError.IoFailed => return true,
+        }
         let .Some(dfd) = move found else { return true }
         let off = orb_is_off(dfd)
         dfd.close_quiet()

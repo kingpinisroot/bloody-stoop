@@ -141,8 +141,6 @@ priv fn draw_control_tab(s: AppState, mut v: ui.View<Msg>) {
         clip_children: true,
     })
     let empty_st = v.style(text_style(12.5, false, color_muted(), .Center))
-    let body_norm_st = v.style(ui.Style { color: .Some(color_text()), font: font_line(12.5, 19.0, false) })
-    let body_muted_st = v.style(ui.Style { color: .Some(color_muted()), font: font_line(12.5, 19.0, false) })
 
     if s.consent_ask is .Some(r) { draw_consent_card(mut v, r) }
     else if s.result is .Some(r) { draw_result_card(mut v, r) }
@@ -153,21 +151,7 @@ priv fn draw_control_tab(s: AppState, mut v: ui.View<Msg>) {
                 v.text("ticker-empty", "What the agent does shows up here", empty_st)
             }
         } else {
-            v.col("ticker-lines", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
-                for i in 0u64..s.ticker.len() {
-                    if s.ticker.get_view(i) is .Some(line) {
-                        let role_st = v.style(ui.Style {
-                            color: .Some(line.role.color()),
-                            font: font_line(11.5, 19.0, true),
-                        })
-                        let txt_st = if line.role == .Step { body_muted_st } else { body_norm_st }
-                        v.row_ix(i, ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Start }) { mut v =>
-                            v.text_box("role", line.role.label(), .Fixed { pt: 88.0 }, .Hug, role_st)
-                            v.text_box("body", line.text, .Fill, .Hug, txt_st)
-                        }
-                    }
-                }
-            }
+            draw_history(s, mut v)
         }
     }
 
@@ -191,14 +175,17 @@ priv fn draw_control_tab(s: AppState, mut v: ui.View<Msg>) {
     let placeholder = if running { "Working on it" } else { "Type a task" }
 
     v.row("cmd-row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
-        v.field(
-            "task-draft",
-            placeholder,
-            s.draft,
-            ui.FieldSpec { w: .Fill, h: .Fixed { pt: 38.0 }, style: field_st },
-            { move text => .DraftChanged { text: move text } },
-        )
-        v.on_key(.Enter, ui.Mods {}, .Submit)
+        v.col("draft-box", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+            v.field(
+                "task-draft",
+                placeholder,
+                s.draft,
+                ui.FieldSpec { w: .Fill, h: .Fixed { pt: 38.0 }, style: field_st },
+                { move text => .DraftChanged { text: move text } },
+            )
+            v.on_key(.Enter, ui.Mods {}, .Submit)
+        }
+        v.on_right_click(.PasteDraft)
         if running {
             v.button_box("btn-cancel", "Stop", .Fixed { pt: 52.0 }, .Fixed { pt: 38.0 }, send_st, .Cancel)
         } else {
@@ -207,7 +194,7 @@ priv fn draw_control_tab(s: AppState, mut v: ui.View<Msg>) {
     }
 }
 
-priv fn task_field() -> ui.Id { ui.key("root").child("tab-body").child("cmd-row").child("task-draft") }
+priv fn task_field() -> ui.Id { ui.key("root").child("tab-body").child("cmd-row").child("draft-box").child("task-draft") }
 
 // How the task ended, in words and not only in colour. Screen readers hear it by itself.
 priv fn draw_result_card(mut v: ui.View<Msg>, r: RunResult) {
@@ -597,6 +584,7 @@ pub fn draw(s: AppState, mut v: ui.View<Msg>) {
         // The toolkit reports the Linux Ctrl key as `cmd`, its primary modifier.
         v.key(.Char { ch: 107u32 }, ui.Mods { cmd: true }, .Kill)
         v.key(.Escape, ui.Mods {}, .Cancel)
+        if s.tab == .Control && s.picked() is .Some(_) { v.key(.Char { ch: 99u32 }, ui.Mods { cmd: true }, .CopyPicked) }
 
         draw_header(s, mut v)
 

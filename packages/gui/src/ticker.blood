@@ -1,0 +1,231 @@
+namespace bloody_stoop_gui
+
+// The history on the Control tab. The toolkit selects text only inside a field,
+// so this file breaks the lines itself and knows what lies under the pointer.
+
+priv const LINE_PT: f32 = 19.0
+priv const LINE_GAP: f32 = 2.0
+priv const ROLE_W: f32 = 88.0
+priv const ROLE_GAP: f32 = 6.0
+// Everything beside the text: the margins of the tab and the card, and room for kerning.
+priv const AROUND_TEXT: f32 = 158.0
+
+// A place in the history: a byte offset in one line.
+@derive(Copy, Eq, Show)
+pub struct Spot {
+    line: u64,
+    at: u64,
+}
+
+// What the window asks of the clipboard. Only the main loop has the window for it.
+@derive(Eq, Show)
+pub enum ClipRequest {
+    Copy { text: str },
+    Paste,
+}
+
+priv fn Spot.before(a: Spot, b: Spot) -> bool { a.line < b.line || (a.line == b.line && a.at < b.at) }
+
+// The selection from its start to its end; nothing if it is empty.
+pub fn AppState.picked(s: AppState) -> Option<(Spot, Spot)> {
+    let (a, b) = s.pick?
+    if a == b { return .None }
+    .Some(if b.before(a) { (b, a) } else { (a, b) })
+}
+
+// The selected bytes of one line. Across lines the names in front belong to it.
+priv fn picked_in(line: TickerLine, a: Spot, b: Spot) -> Option<(u64, u64)> {
+    if line.id < a.line || line.id > b.line { return .None }
+    let from = if line.id == a.line { a.at } else { 0u64 }
+    let to = if line.id == b.line { b.at } else { line.text.len() }
+    .Some((from, to))
+}
+
+pub fn AppState.picked_text(s: AppState) -> str {
+    let .Some((a, b)) = s.picked() else { return "" }
+    let out = ""
+    for line in s.ticker {
+        let .Some((from, to)) = picked_in(line, a, b) else { continue }
+        if !out.is_empty() { out.push("\n") }
+        if a.line != b.line { out.push("${line.role.label()}: ") }
+        out.push(line.text[from..to])
+    }
+    out
+}
+
+// Width of every character that occurs, in the font of the history.
+priv struct Advances {
+    of: std.Map<str, f32>,
+}
+
+priv fn Advances.read(mut w: Advances, mut v: ui.View<Msg>, text: str) {
+    let at: u64 = 0u64
+    while at < text.len() {
+        let next = text.next_grapheme(at)
+        if !w.of.contains_str(text[at..next]) {
+            let wide = v.measure_text(text[at..next], history_font())
+            w.of.insert_str_view(text[at..next], wide)
+        }
+        at = next
+    }
+}
+
+priv fn Advances.width(w: Advances, text: str) -> f32 {
+    let sum: f32 = 0.0
+    let at: u64 = 0u64
+    while at < text.len() {
+        let next = text.next_grapheme(at)
+        sum += w.of.get_cloned_str(text[at..next]) ?? 0.0
+        at = next
+    }
+    sum
+}
+
+priv fn history_font() -> ui.Font { font_line(12.5, LINE_PT, false) }
+
+// Breaks after spaces, and inside a word only if it is longer than a whole row.
+priv fn wrap_rows(text: str, w: Advances, room: f32) -> Vec<(u64, u64)> {
+    let rows: Vec<(u64, u64)> = []
+    let start: u64 = 0u64
+    let gap: u64 = 0u64
+    let used: f32 = 0.0
+    let at: u64 = 0u64
+    while at < text.len() {
+        let next = text.next_grapheme(at)
+        let space = text[at..next] == " "
+        let wide = w.width(text[at..next])
+        if !space && used + wide > room && at > start {
+            let cut = if gap > start { gap } else { at }
+            rows.push((start, cut))
+            start = cut
+            used = w.width(text[start..at])
+        }
+        used += wide
+        at = next
+        if space { gap = at }
+    }
+    rows.push((start, text.len()))
+    rows
+}
+
+// One line of the history as it is on the screen.
+priv struct Laid {
+    line: u64,
+    top: f32,
+    rows: Vec<(u64, u64)>,
+}
+
+priv fn lay_out(s: AppState, w: Advances, room: f32) -> Vec<Laid> {
+    let out: Vec<Laid> = []
+    let top: f32 = 0.0
+    for line in s.ticker {
+        let rows = wrap_rows(line.text, w, room)
+        let high = rows.len().to_f32() * LINE_PT + LINE_GAP
+        out.push(Laid { line: line.id, top, rows: move rows })
+        top += high
+    }
+    out
+}
+
+// The place nearest to a point of the history.
+priv fn spot_at(s: AppState, laid: [Laid], w: Advances, x: f32, y: f32) -> Spot {
+    let ix: u64 = 0u64
+    for i in 1u64..laid.len() { if y >= laid[i].top { ix = i } }
+    let text = s.ticker[ix].text.clone()
+    let row: u64 = 0u64
+    for r in 1u64..laid[ix].rows.len() { if y >= laid[ix].top + r.to_f32() * LINE_PT { row = r } }
+    let (at, end) = laid[ix].rows[row]
+    let left = ROLE_W + ROLE_GAP
+    while at < end {
+        let next = text.next_grapheme(at)
+        let wide = w.width(text[at..next])
+        if x < left + wide / 2.0 { break }
+        left += wide
+        at = next
+    }
+    Spot { line: laid[ix].line, at }
+}
+
+// One press starts a selection, two take the word, three the line.
+priv fn pick_from(s: AppState, spot: Spot, clicks: u32) -> Msg {
+    if clicks < 2u32 { return .Pick { from: spot, to: spot } }
+    for line in s.ticker {
+        if line.id != spot.line { continue }
+        let from = spot.at
+        let to = spot.at
+        if clicks > 2u32 {
+            from = 0u64
+            to = line.text.len()
+        } else {
+            while from > 0u64 && line.text.byte(from - 1u64) != 32u8 { from -= 1u64 }
+            while to < line.text.len() && line.text.byte(to) != 32u8 { to += 1u64 }
+        }
+        return .Pick { from: Spot { line: line.id, at: from }, to: Spot { line: line.id, at: to } }
+    }
+    .Pick { from: spot, to: spot }
+}
+
+priv fn paint_picked(mut v: ui.View<Msg>, text: str, rows: [(u64, u64)], from: u64, to: u64) {
+    for i in 0u64..rows.len() {
+        let (start, end) = rows[i]
+        let lo = if from > start { from } else { start }
+        let hi = if to < end { to } else { end }
+        if lo >= hi { continue }
+        let x0 = v.measure_text(text[start..lo], history_font())
+        let x1 = v.measure_text(text[start..hi], history_font())
+        let _ = v.paint_rect(ui.PaintRect {
+            at: ui.Rect { x: x0, y: i.to_f32() * LINE_PT, w: x1 - x0, h: LINE_PT },
+            fill: picked_ink(),
+        })
+    }
+}
+
+priv fn picked_ink() -> ui.Color { color_accent().with_alpha(0.32) }
+
+pub fn draw_history(s: AppState, mut v: ui.View<Msg>) {
+    let w = Advances { of: Map.new() }
+    for line in s.ticker { w.read(mut v, line.text) }
+    let laid = lay_out(s, w, v.width() - AROUND_TEXT)
+    let norm_st = v.style(ui.Style { color: .Some(color_text()), font: history_font() })
+    let muted_st = v.style(ui.Style { color: .Some(color_muted()), font: history_font() })
+    let span = s.picked()
+
+    v.col("ticker-lines", ui.Box { w: .Fill, h: .Hug, gap: LINE_GAP }) { mut v =>
+        for i in 0u64..s.ticker.len() {
+            let .Some(line) = s.ticker.get_view(i) else { continue }
+            let mine: Option<(u64, u64)> = match span { .Some((a, b)) => picked_in(line, a, b), .None => .None }
+            let named = mine is .Some(_) && span is .Some((a, b)) && a.line != b.line
+            let role_st = v.style(ui.Style { color: .Some(if named { color_text() } else { line.role.color() }), font: font_line(11.5, LINE_PT, true) })
+            let txt_st = if line.role == .Step { muted_st } else { norm_st }
+            let high = laid[i].rows.len().to_f32() * LINE_PT
+            v.row_ix(i, ui.Box { w: .Fill, h: .Hug, gap: ROLE_GAP, align: .Start }) { mut v =>
+                v.col("role-box", ui.Box { w: .Fixed { pt: ROLE_W }, h: .Fixed { pt: LINE_PT } }) { mut v =>
+                    if named {
+                        let wide = v.measure_text(line.role.label(), font_line(11.5, LINE_PT, true))
+                        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0, y: 0.0, w: wide, h: LINE_PT }, fill: picked_ink() })
+                    }
+                    v.text_box("role", line.role.label(), .Fill, .Hug, role_st)
+                }
+                v.col("body", ui.Box { w: .Fill, h: .Fixed { pt: high } }) { mut v =>
+                    if mine is .Some((from, to)) { paint_picked(mut v, line.text, laid[i].rows.view_of(), from, to) }
+                    for r in 0u64..laid[i].rows.len() {
+                        let (start, end) = laid[i].rows[r]
+                        v.text_box("row-$r", line.text[start..end], .Fill, .Fixed { pt: LINE_PT }, txt_st)
+                        v.decorative()
+                    }
+                }
+                // Screen readers hear the line as one, not as the rows it is broken into.
+                v.describe_label(line.text)
+            }
+        }
+    }
+    v.on_input_masked(ui.InputMask.of(.Down).with(.Move).with(.Up)) { move ev =>
+        match ev.kind {
+            .Down { button: .Left, clicks } => .Send(pick_from(s, spot_at(s, laid.view_of(), w, ev.x, ev.y), clicks)),
+            .Down { button: .Right, .. } => if s.picked() is .Some(_) { .Send(.CopyPicked) } else { .Pass },
+            .Move => if s.picking { .Send(.PickTo { to: spot_at(s, laid.view_of(), w, ev.x, ev.y) }) } else { .Pass },
+            .Up { button: .Left } => if s.picking { .Send(.PickDone) } else { .Pass },
+            _ => .Pass,
+        }
+    }
+}

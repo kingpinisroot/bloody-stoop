@@ -279,6 +279,58 @@ priv fn render_headless_preview(out_path: str) -> u8
     code
 }
 
+// What Ctrl+V does, for a right click: at the caret, over the selection, and undone in one step.
+priv fn paste_draft(mut r: ui.app.Runner<ui.app.Main, Msg>, mut state: AppState)
+    needs { ui.WindowHost, ModelBackend, ConfigStore, bloody_stoop.HardGuard }
+{
+    let .Some(text) = ui.engine.host_clipboard_read(r.window_handle(ui.app.MAIN)) else { return }
+    if state.is_locked() || text.is_empty() { return }
+    let .Some(ix) = r.find_slot(ui.app.MAIN) else { return }
+    let .Some(slot) = move r.take_slot(ix) else { return }
+    let sent = paste_into(mut slot.session.scene, mut state, text)
+    r.restore_slot(ix, move slot)
+    sent.push(.Pasted)
+    for msg in move sent {
+        let _ = r.send(mut state, ui.app.MAIN, move msg, { mut s, move msg, mut cmds => on(mut s, move msg, mut cmds) })
+    }
+    r.invalidate(ui.app.MAIN)
+}
+
+priv struct PasteHost {
+    s: AppState,
+    sent: Vec<Msg> = [],
+}
+
+priv fn paste_into(mut w: ui.Scene<Msg>, mut state: AppState, text: str) -> Vec<Msg> {
+    // A field of its own knows valid places in the text; without a caret that is the end.
+    let f = ui.TextField {}
+    f.set(state.draft)
+    let _ = ui.engine.flush_deferred_selection(mut w)
+    if w.eph.selection is .Some(held) && held.field == task_field() { f.select(held.anchor.to_u64(), held.head.to_u64()) }
+    else if w.eph.caret is .Some(c) && c.field == task_field() { f.select(c.at.to_u64(), c.at.to_u64()) }
+    // The field answers with the message it would send for Ctrl+V.
+    let host = PasteHost { s: std.mem.replace(mut state, AppState {}) }
+    let _ = w.edit_field_with(
+        mut host,
+        task_field(),
+        ui.FieldChange { operation: .Paste, selection: f.selection, text: text.clone() },
+        { h, mut v => draw(h.s, mut v) },
+        { mut h, move msg, move cmds =>
+            if msg is .DraftChanged { text } { h.s.draft = text.clone() }
+            h.sent.push(move msg)
+            cmds
+        },
+    )
+    let PasteHost { s, sent } = move host
+    state = move s
+    if sent.is_empty() {
+        // Without the focus the field takes no edit.
+        let _ = f.paste(text)
+        sent.push(.DraftChanged { text: f.value.clone() })
+    }
+    sent
+}
+
 // One window. The poll timer drives everything that arrives from the workers and
 // also bounds how long the toolkit may leave input lying in the X11 queue
 // (Vulkan drains that socket behind its back, and it would sleep for up to 2 s).
@@ -303,6 +355,14 @@ pub fn run_app() -> u8
         if !opened {
             if !r.is_open(ui.app.MAIN) { break }
             opened = true
+        }
+        match move std.mem.take(mut state.clip) {
+            .Some(.Copy { text }) => {
+                let ok = ui.engine.host_clipboard_write(r.window_handle(ui.app.MAIN), text)
+                let _ = r.send(mut state, ui.app.MAIN, .Copied { ok }, { mut s, move msg, mut cmds => on(mut s, move msg, mut cmds) })
+            },
+            .Some(.Paste) => paste_draft(mut r, mut state),
+            .None => {},
         }
     }
     // Ends an own task and its session; a kill lock stays.
