@@ -6,6 +6,7 @@ namespace bloody_stoop_app
 // One outstanding call per socket. No retry after an ambiguous send.
 priv extern service HostSocket {
     fn connect(runtime: [u8]) -> i32 = "bsa_connect"
+    fn end_service(fd: i32, wait_ms: i32) -> i32 = "bsa_end_service"
     fn now() -> u64 = "bsa_now"
     fn send(fd: i32, buf: [u8], deadline: u64) -> i64 = "bsa_send"
     fn recv(fd: i32, mut buf: [u8], deadline: u64) -> i64 = "bsa_recv"
@@ -21,6 +22,7 @@ priv const HOST_RPC_MAX_METHOD: u64 = 64u64
 priv const HOST_RPC_MAX_PATH: u64 = 100u64
 
 priv const HOST_RPC_READ_CHUNK: u64 = 8192u64
+priv const SERVICE_END_MS: i32 = 3000i32
 
 @derive(Eq, Show)
 pub enum HostRpcError {
@@ -193,6 +195,21 @@ priv fn close_conn(mut c: DaemonConn) needs { std.sys.Fs, std.os.Libc } {
         std.sys.Fs.close_quiet(move fd)
     }
 
+}
+
+// Ends the service of an earlier package. Its answer and the signal go through the
+// same connection, so a service that started in between is never hit.
+priv fn end_old_service() -> bool needs { DaemonRpc, HostSocket, std.sys.Env } {
+    let .Some(path) = host_daemon_path() else { return false }
+    let conn = DaemonConn.new()
+    let gone = false
+    if DaemonRpc.connect(mut conn, path) is .Ok(_) {
+        if DaemonRpc.call(mut conn, "daemon.status", "{}") is .Ok(status) && service_replaceable(status) {
+            gone = HostSocket.end_service(conn.raw, SERVICE_END_MS) == 1
+        }
+    }
+    DaemonRpc.close(move conn)
+    gone
 }
 
 pub layer DaemonRpc.Live: DaemonRpc needs { HostSocket, std.sys.Fs, std.os.Libc } {

@@ -2,12 +2,14 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
@@ -54,6 +56,33 @@ done:
     if (dir >= 0) close(dir);
     if (rt >= 0) close(rt);
     return fd;
+}
+
+// Asks the service at the other end of this connection to quit, and waits until it is gone.
+// The kernel names that process, and only our own program is asked. 1: gone.
+int32_t bsa_end_service(int32_t fd, int32_t wait_ms) {
+    static const char name[] = "/bloody-stoop-desktop", replaced[] = " (deleted)";
+    struct ucred peer;
+    socklen_t size = sizeof peer;
+    int pidfd = -1;
+    if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &size) || size != sizeof peer ||
+        peer.uid != geteuid() || peer.pid <= 1) return 0;
+    size = sizeof pidfd;
+    if (getsockopt(fd, SOL_SOCKET, SO_PEERPIDFD, &pidfd, &size) || pidfd < 0) return 0;
+    char link[32], path[4096];
+    snprintf(link, sizeof link, "/proc/%d/exe", peer.pid);
+    ssize_t n = readlink(link, path, sizeof path - 1);
+    size_t len = n > 0 ? (size_t)n : 0, end = sizeof replaced - 1;
+    path[len] = 0;
+    // A package update takes the running program off the disk.
+    if (len > end && !strcmp(path + len - end, replaced)) path[len -= end] = 0;
+    struct pollfd p = {.fd = pidfd, .events = POLLIN};
+    end = sizeof name - 1;
+    // The number could belong to another process by now, the pidfd never does.
+    int32_t gone = len > end && !strcmp(path + len - end, name) &&
+                   !syscall(SYS_pidfd_send_signal, pidfd, SIGTERM, NULL, 0) && poll(&p, 1, wait_ms) == 1;
+    close(pidfd);
+    return gone;
 }
 
 uint64_t bsa_now(void) {

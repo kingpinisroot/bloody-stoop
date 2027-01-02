@@ -653,15 +653,18 @@ def launcher(app, ed, pr):
 
 
 def outdated(app, ed, pr):
-    """The service of the previous package (OLD=dir) still runs after an update."""
-    # With a working provider only the old service can be the reason to refuse.
-    app.submit("type something")
-    for _ in range(20):
-        time.sleep(0.1)
-        assert not pr.requests and app.state() == "idle", app.state()
-    picture("refused")
+    """The service of the previous package (OLD=dir) still runs after an update, locked. The window
+    keeps that lock, replaces the service once it is lifted, and works without a new login."""
+    time.sleep(1)
+    assert app.state() == "killed" and old.poll() is None
+    picture("still-locked")
     app.stop_everything()
-    wait_for(lambda: app.state() == "killed", 5, "stop reaches the old service too")
+    wait_for(lambda: old.poll() is not None, 10, "the old service makes room")
+    assert old.returncode == 0, old.returncode
+    wait_for(lambda: app.state() == "idle", 10, "the new service")
+    time.sleep(1)
+    picture("renewed")
+    task(app, ed, pr)
 
 
 def consent(app, ed, pr):
@@ -726,6 +729,7 @@ editor = Editor()
 if NAME == "outdated":
     old = subprocess.Popen([Path(os.environ["OLD"]) / "bloody-stoop-desktop", "daemon"])
     time.sleep(1)
+    subprocess.run([Path(os.environ["OLD"]) / "bloody-stoop-app", "kill"], check=True, stdout=subprocess.DEVNULL)
 window = App(provider)
 log("open")
 picture("open")

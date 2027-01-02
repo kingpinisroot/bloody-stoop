@@ -7,7 +7,7 @@ namespace bloody_stoop_app
 
 pub const WORKER_FLAG: str = "--gui-worker"
 // DAEMON_VERSION of the desktop package this app ships with. Raise both with every change to the service:
-// after an update the old one keeps running until the user logs out, and only this tells.
+// after an update the old one still runs, and only this tells that it has to be replaced.
 priv const SERVICE_VERSION: str = "0.2.2"
 priv const WORKER_LINE_MAX: u64 = 262_144u64
 priv const WATCH_EVERY_MS: i64 = 200
@@ -196,6 +196,29 @@ priv fn wants_calm() -> bool needs { std.sys.Process } {
     out.stdout.trim() != "true"
 }
 
+// A number for "major.minor.patch", so that versions compare.
+priv fn version_rank(version: str) -> Option<u64> {
+    let parts = version.split(".")
+    if parts.len() != 3u64 { return .None }
+    let rank: u64 = 0
+    for part in parts {
+        let n: Option<u64> = try std.num.parse_u64(part)
+        let .Some(value) = n else { return .None }
+        if value >= 1000u64 { return .None }
+        rank = rank * 1000u64 + value
+    }
+    .Some(rank)
+}
+
+// Only an idle service that is older than this app may be ended: no task, no
+// question and no lock would be lost with it.
+pub fn service_replaceable(status: str) -> bool {
+    let .Ok(doc) = try std.json.Doc.parse(status) else { return false }
+    let .Some(theirs) = version_rank(text_field(doc.root(), "version")) else { return false }
+    let .Some(ours) = version_rank(SERVICE_VERSION) else { return false }
+    text_field(doc.root(), "state") == "idle" && theirs < ours
+}
+
 pub fn watch_line(status: Option<str>) -> str {
     let off = "{\"ev\":\"daemon\",\"state\":\"unavailable\"}"
     let .Some(raw) = status else { return off }
@@ -204,7 +227,7 @@ pub fn watch_line(status: Option<str>) -> str {
     let state = text_field(root, "state")
     if state != "idle" && state != "active" && state != "busy" && state != "killed" { return off }
     // After an update the old service keeps running, and with it perhaps a lock.
-    // It is never ended from here: an older one would forget that lock.
+    // The watch worker replaces it as soon as it is idle.
     if state != "killed" && text_field(root, "version") != SERVICE_VERSION { return "{\"ev\":\"daemon\",\"state\":\"outdated\"}" }
     let gen = match root.get("kill_generation") {
         .Some(n) => match n.as_u64() { .Some(g) => std.json.encode(g), .None => "null" },
@@ -214,14 +237,20 @@ pub fn watch_line(status: Option<str>) -> str {
 }
 
 // Reports changes at once and a heartbeat every second, so a closed window ends it.
-priv fn run_watch_worker() -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Env, DaemonRpc } {
+priv fn run_watch_worker() -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Env, DaemonRpc, HostSocket } {
     let last = ""
     let quiet: u64 = 0
     let tries: u64 = 0
     let missing: u64 = 0
     let calm = false
+    let renewed = false
     loop {
         let status = control_rpc("daemon.status")
+        // Once only: should the new one not come up, two programs never take turns.
+        if !renewed && status is .Some(raw) && service_replaceable(raw) {
+            renewed = true
+            if end_old_service() { status = .None }
+        }
         let line = watch_line(status)
         if status is .Some(_) {
             tries = 0

@@ -6,12 +6,12 @@ Rechner zugeschnitten und kein allgemeines Release.
 ## Installieren
 
 ```sh
-sudo apt install ./target/bloody-stoop_0.2.0~blood+local.20270102.1_amd64.deb
+sudo apt install ./target/bloody-stoop_0.2.0~blood+local.20270102.2_amd64.deb
 ```
 
-Das aktualisiert auch eine vorhandene Version 0.1.0. Läuft deren Dienst noch,
-zeigt das Fenster „Log out and back in to finish the update“ und nimmt bis zur
-nächsten Anmeldung keine Aufgaben an. „Stop everything“ wirkt trotzdem.
+Das aktualisiert auch eine ältere Version. Danach das Fenster schließen und
+wieder öffnen, Abmelden ist nicht nötig: Das neue Fenster ersetzt den noch
+laufenden alten Dienst, sobald er nichts tut und nicht gesperrt ist.
 Entfernen: `sudo apt remove bloody-stoop`. Einstellungen unter
 `~/.config/bloody-stoop` bleiben dabei liegen.
 

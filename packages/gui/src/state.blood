@@ -336,7 +336,7 @@ pub fn AppState.hint(s: AppState) -> str {
     match s.service {
         .Starting => "Starting the desktop service",
         .Offline => "The desktop service does not start. See the README",
-        .Outdated => "Log out and back in to finish the update",
+        .Outdated => "Another version of the desktop service is still at work",
         _ => "Type a task below",
     }
 }
@@ -777,7 +777,7 @@ priv fn apply(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>)
                 s.draft = ""
                 start_run(mut s, .None)
             } else {
-                s.push_line(.Failure, if s.service == .Outdated { "An older desktop service still runs. Log out and back in to finish the update" } else { "The desktop service is not running yet" })
+                s.push_line(.Failure, if s.service == .Outdated { "Another version of the desktop service is still at work. Wait until it is done, or close this window and open it again" } else { "The desktop service is not running yet" })
             }
         },
         .Consent { allow } => {

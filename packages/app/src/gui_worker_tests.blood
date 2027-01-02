@@ -34,6 +34,20 @@ test "gui_watch_reports_only_known_daemon_states" {
     assert host_event(.Watch, old) == .Some(.Service { state: .Outdated, killed_by: "", generation: .None })
 }
 
+test "gui_only_an_idle_older_service_is_replaced" {
+    for version in ["0.1.0", "0.2.0", "0.2.1", "0.1.99"] {
+        assert service_replaceable("{\"state\":\"idle\",\"version\":\"$version\"}")
+        for state in ["active", "busy", "killed", ""] {
+            assert !service_replaceable("{\"state\":\"$state\",\"version\":\"$version\"}")
+        }
+    }
+    for version in [SERVICE_VERSION, "0.3.0", "0.10.0", "1.0.0", "", "0.2", "0.2.1.0", "0.2.x", "-1.0.0", "0.0.1000"] {
+        assert !service_replaceable("{\"state\":\"idle\",\"version\":\"$version\"}")
+    }
+    assert !service_replaceable("broken")
+    assert !service_replaceable(r#"{"state":"idle","version":21}"#)
+}
+
 test "gui_the_orb_counts_as_shown_only_when_the_service_says_so" {
     assert orb_shown(.Some(r#"{"state":"active","orb":true}"#))
     // An older service says nothing about it: then the window stays.
